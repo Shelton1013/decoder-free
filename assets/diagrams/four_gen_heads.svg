@@ -1,0 +1,117 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 430" width="1080" height="430">
+
+  <style>
+    .bg { fill: #f8fafc; }
+    .card { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; }
+    .title { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 16px; font-weight: 700; fill: #0f172a; }
+    .sub { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 12px; fill: #475569; }
+    .lbl { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 13px; font-weight: 700; fill: #0f172a; }
+    .txt { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 11.5px; fill: #334155; }
+    .sm { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 10.5px; fill: #64748b; }
+    .badge { font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; font-size: 10px; font-weight: 700; }
+    .arrow { fill: none; stroke: #475569; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .arrow-accent { fill: none; stroke: #2563eb; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .arrow-purple { fill: none; stroke: #7c3aed; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .arrow-dash { fill: none; stroke: #64748b; stroke-width: 1.6; stroke-dasharray: 5 4; stroke-linecap: round; }
+  </style>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#7c3aed"/>
+    </marker>
+    <marker id="arr-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d97706"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1080" height="430" rx="16"/>
+  <text class="title" x="28" y="34">连续语音输出头的四代演进：如何同时拿到“扩散级高音质”与“全双工 1 步毫秒级延迟”？</text>
+  <text class="sub" x="28" y="55">从 MELLE 单步高斯发糊 → KALL-E 纯 KL → VibeVoice 逐帧扩散 → Haru-4B MeanFlow 1 步直达</text>
+
+  <!-- Gen 1 -->
+  <rect x="24" y="76" width="242" height="205" rx="12" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.6"/>
+  <text class="badge" x="40" y="98" fill="#1d4ed8">第 1 代 · MELLE / Mel-LLM</text>
+  <text class="lbl" x="40" y="118">单步对角高斯 VAE + PostNet</text>
+  <text class="txt" x="40" y="142">• 映射: h_t → (μ_t, σ_t) → z_t</text>
+  <text class="txt" x="40" y="162">• 步数: 1 步采样（快）</text>
+  <text class="txt" x="40" y="182">• 依赖: L1/L2回归 + KL + Flux</text>
+  <text class="txt" x="40" y="202">  + 5层 Conv1D Post-Net</text>
+  <rect x="38" y="220" width="214" height="48" rx="8" fill="#ffffff" stroke="#bfdbfe"/>
+  <text class="sm" x="48" y="239" fill="#b91c1c" font-weight="700">瓶颈：单峰独立高斯近似太弱，</text>
+  <text class="sm" x="48" y="256" fill="#b91c1c">高频偏糊，非因果 PostNet 难流式</text>
+
+  <!-- Gen 2 -->
+  <rect x="286" y="76" width="242" height="205" rx="12" fill="#ecfeff" stroke="#06b6d4" stroke-width="1.6"/>
+  <text class="badge" x="302" y="98" fill="#0e7490">第 2 代 · KALL-E</text>
+  <text class="lbl" x="302" y="118">Flow-VAE + 纯 KL 分布预测</text>
+  <text class="txt" x="302" y="142">• 映射: h_t → 分布 p_θ(z_t)</text>
+  <text class="txt" x="302" y="162">• 步数: 1 步分布采样（快）</text>
+  <text class="txt" x="302" y="182">• 突破: 删掉 L1/L2 回归、Flux</text>
+  <text class="txt" x="302" y="202">  与 PostNet，纯 KL 对齐分布</text>
+  <rect x="300" y="220" width="214" height="48" rx="8" fill="#ffffff" stroke="#a5f3fc"/>
+  <text class="sm" x="310" y="239" fill="#0e7490" font-weight="700">定位：简洁且无扩散迭代开销，</text>
+  <text class="sm" x="310" y="256" fill="#0e7490">但高度依赖强 Flow-VAE 潜空间</text>
+
+  <!-- Gen 3 -->
+  <rect x="548" y="76" width="242" height="205" rx="12" fill="#ecfdf5" stroke="#10b981" stroke-width="1.6"/>
+  <text class="badge" x="564" y="98" fill="#047857">第 3 代 · VibeVoice</text>
+  <text class="lbl" x="564" y="118">4 层逐帧 Diffusion Head</text>
+  <text class="txt" x="564" y="142">• 外循环: LLM 每133ms跑 1 次</text>
+  <text class="txt" x="564" y="162">• 内循环: 4层头去噪 K 步</text>
+  <text class="txt" x="564" y="182">• 底座: 7.5Hz σ-VAE 防塌缩</text>
+  <text class="txt" x="564" y="202">• 突破: 多峰高保真音质封神！</text>
+  <rect x="562" y="220" width="214" height="48" rx="8" fill="#ffffff" stroke="#a7f3d0"/>
+  <text class="sm" x="572" y="239" fill="#047857" font-weight="700">余留痛点：每帧仍需多次去噪，</text>
+  <text class="sm" x="572" y="256" fill="#047857">放到低延迟全双工仍有算力负担</text>
+
+  <!-- Gen 4 -->
+  <rect x="810" y="76" width="246" height="205" rx="12" fill="#fdf2f8" stroke="#ec4899" stroke-width="2"/>
+  <text class="badge" x="826" y="98" fill="#be185d">第 4 代 · Haru-4B（当前最优）</text>
+  <text class="lbl" x="826" y="118">4 层 MLP + MeanFlow 1 步</text>
+  <text class="txt" x="826" y="142">• 训练: Flow Matching → MeanFlow</text>
+  <text class="txt" x="826" y="162">• 步数: 仅 1 步！（耗时 ~1-2ms）</text>
+  <text class="txt" x="826" y="182">• 引导: CFG 默认 1.5 提纯清晰度</text>
+  <text class="txt" x="826" y="202">• 效果: 扩散级音质 + 单步极速</text>
+  <rect x="824" y="220" width="218" height="48" rx="8" fill="#ffffff" stroke="#fbcfe8"/>
+  <text class="sm" x="834" y="239" fill="#be185d" font-weight="700">全双工终极形态：12GB显卡本地</text>
+  <text class="sm" x="834" y="256" fill="#be185d">实时边听边说，零离散码本！</text>
+
+  <!-- Bottom comparison: Flow Matching 20 steps vs MeanFlow 1 step -->
+  <rect class="card" x="24" y="298" width="1032" height="112" rx="12"/>
+  <text class="lbl" x="42" y="322">为什么 MeanFlow 1 步不会像普通 1 步 MSE 那样画糊？（“弯曲公路”直觉对比）</text>
+
+  <!-- Left curve: Flow Matching -->
+  <circle cx="80" cy="376" r="10" fill="#94a3b8"/>
+  <text class="sm" x="80" y="399" text-anchor="middle">随机噪声 z₁</text>
+  <path d="M 92 372 Q 170 326 245 352 T 410 344" fill="none" stroke="#64748b" stroke-width="2" stroke-dasharray="4 3"/>
+  <circle cx="140" cy="350" r="3.5" fill="#475569"/>
+  <circle cx="200" cy="342" r="3.5" fill="#475569"/>
+  <circle cx="265" cy="355" r="3.5" fill="#475569"/>
+  <circle cx="335" cy="358" r="3.5" fill="#475569"/>
+  <circle cx="418" cy="344" r="10" fill="#10b981"/>
+  <text class="sm" x="418" y="399" text-anchor="middle">清晰语音帧 s_t</text>
+  <text class="txt" x="250" y="388" text-anchor="middle">普通 Flow Matching：学瞬时速度 v(z_τ, τ)，沿弯路挪 10~20 步</text>
+
+  <!-- Divider -->
+  <line x1="518" y1="330" x2="518" y2="398" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Right straight arrow: MeanFlow -->
+  <circle cx="578" cy="376" r="10" fill="#ec4899"/>
+  <text class="sm" x="578" y="399" text-anchor="middle">随机噪声 z₁</text>
+  <path d="M 590 372 Q 700 328 790 352 T 968 344" fill="none" stroke="#cbd5e1" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <line x1="590" y1="373" x2="956" y2="346" stroke="#be185d" stroke-width="3" marker-end="url(#arr-purple)"/>
+  <circle cx="976" cy="344" r="10" fill="#10b981"/>
+  <text class="sm" x="976" y="399" text-anchor="middle">清晰语音帧 s_t</text>
+  <rect x="674" y="320" width="212" height="22" rx="6" fill="#ffffff" opacity="0.92"/>
+  <text class="txt" x="780" y="335" text-anchor="middle" fill="#be185d" font-weight="700">1 步直达：ŝ_t = z₁ - u(z₁, 0, 1)</text>
+  <text class="txt" x="780" y="388" text-anchor="middle">MeanFlow：直接学全程平均速度 u(z_τ, r, τ)；每个随机 z₁ 绑定独立清晰分支，绝不求平均！</text>
+</svg>

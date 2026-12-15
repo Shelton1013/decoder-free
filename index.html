@@ -1,0 +1,1013 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>从去离散化到连续全双工与 JEPA：Encoder-free &amp; Decoder-free 语音大模型深度报告</title>
+  <link rel="stylesheet" href="./assets/style.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
+</head>
+<body>
+  <div id="progress-bar"></div>
+
+  <!-- Mobile Top Bar -->
+  <div class="mobile-topbar">
+    <button class="menu-btn" type="button">☰ 目录导航</button>
+    <span style="font-weight:700;font-size:0.9rem;">Encoder/Decoder-free 全双工报告</span>
+    <button class="theme-btn" type="button">☾ 暗色</button>
+  </div>
+
+  <div class="layout">
+    <!-- Sticky Sidebar TOC -->
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div>
+          <div class="brand-title">Decoder-free 语音全景</div>
+          <div class="brand-sub">连续语音 · JEPA · 全双工</div>
+        </div>
+        <button class="theme-btn" type="button">☾ 暗色</button>
+      </div>
+
+      <nav>
+        <div class="toc-group">
+          <div class="toc-group-label">总览与基础</div>
+          <a class="toc-link" href="#overview">全景演进接力图</a>
+          <a class="toc-link" href="#ch0">第 0 章 · 零基础语音核心课</a>
+          <a class="toc-link sub" href="#ch0-mel">80 维 Log-Mel 与帧率公式</a>
+          <a class="toc-link sub" href="#ch0-rvq">Neural Codec LM、RVQ 与 AR/NAR</a>
+          <a class="toc-link sub" href="#ch0-loss">CE vs 扩散 MSE 为何不糊</a>
+        </div>
+
+        <div class="toc-group">
+          <div class="toc-group-label">一篇一篇精读（含承上启下）</div>
+          <a class="toc-link" href="#p1-melle">① MELLE (24.07) · 去 VQ 破冰</a>
+          <a class="toc-link" href="#p2-transfusion">② Transfusion (24.08) · 混合单主干</a>
+          <a class="toc-link" href="#p3-kalle">③ KALL-E (24.12) · Flow-VAE 纯 KL</a>
+          <a class="toc-link" href="#p4-vibevoice">④ VibeVoice (25.08) · 7.5 Hz 扩散</a>
+          <a class="toc-link" href="#p5-melllm">⑤ Mel-LLM (26.06) · 真 Encoder-free</a>
+          <a class="toc-link" href="#p6-haru4b">⑥ Haru-4B (2026) · MeanFlow 全双工</a>
+        </div>
+
+        <div class="toc-group">
+          <div class="toc-group-label">JEPA 与终极全双工收束</div>
+          <a class="toc-link" href="#ch7-jepa">⑦ JEPA 与 Audio/Speech JEPA 家族</a>
+          <a class="toc-link sub" href="#jepa-core">I-JEPA / EMA 防塌缩与代码</a>
+          <a class="toc-link sub" href="#jepa-audio">A-JEPA / Audio-JEPA / WavJEPA / Tokenizer</a>
+          <a class="toc-link sub" href="#jepa-vs-flowvae">Flow-VAE vs JEPA 深度辨析</a>
+          <a class="toc-link" href="#ch8-synthesis">⑧ 七大范式总表与 JEPA-Duplex 蓝图</a>
+          <a class="toc-link sub" href="#two-decoder-free">两种 Decoder-free 的本质关系</a>
+          <a class="toc-link sub" href="#blueprint">JEPA-Duplex 终极架构与 4 课题</a>
+        </div>
+      </nav>
+    </aside>
+
+    <!-- Main Article -->
+    <main class="main">
+      <div class="container">
+
+        <!-- Hero -->
+        <header class="hero">
+          <span class="hero-eyebrow">Research Synthesis · 2024 – 2026</span>
+          <h1>从去离散化到连续全双工与 JEPA：<br/>Encoder-free &amp; Decoder-free 语音大模型深度研读报告</h1>
+          <p class="hero-desc">
+            整合系统梳理 <strong>MELLE、Transfusion、KALL-E、VibeVoice、Mel-LLM、Haru-4B</strong> 以及 <strong>JEPA / 语音 JEPA 家族</strong>（I-JEPA、A-JEPA、Audio-JEPA、WavJEPA、JEPA-Tokenizer、S-JEPA / AV-JEPA）。每篇均附<strong>论文官方原图</strong>、逐步骤张量方法剖析、PyTorch 核心伪代码与<strong>“上一篇 → 下一篇”的演化接力棒</strong>，并最终落脚于 <strong>JEPA 赋能的真 Encoder-free + Decoder-free 全双工架构设计</strong>。
+          </p>
+          <div class="pill-row">
+            <a class="pill" href="#ch0">零基础音频课</a>
+            <a class="pill" href="#p1-melle">MELLE</a>
+            <a class="pill" href="#p2-transfusion">Transfusion</a>
+            <a class="pill" href="#p3-kalle">KALL-E</a>
+            <a class="pill" href="#p4-vibevoice">VibeVoice</a>
+            <a class="pill" href="#p5-melllm">Mel-LLM</a>
+            <a class="pill" href="#p6-haru4b">Haru-4B</a>
+            <a class="pill" href="#ch7-jepa">Audio/Speech JEPA</a>
+            <a class="pill" href="#ch8-synthesis">JEPA-Duplex 全双工蓝图</a>
+          </div>
+        </header>
+
+        <!-- Overview -->
+        <section id="overview">
+          <h2>全景导览：这七大范式是如何一棒接一棒走到今天的？</h2>
+          <p>
+            过去三年，语音大模型完成了一场从底向上的范式迁徙：早期以 <strong>VALL-E / Moshi</strong> 为代表的 <strong>Neural Codec LM</strong> 必须靠 RVQ 把连续语音强行切成多层离散整数 ID 去迁就纯文本 GPT；而今天最前沿的探索则沿<strong>两条并行主线</strong>突围——
+          </p>
+          <ul>
+            <li><strong>生成主线（去离散 VQ → 单主干连续发声）</strong>：<strong>MELLE → Transfusion → KALL-E → VibeVoice → Haru-4B</strong>，一步步解决了“没有离散词表怎么采样、怎么不发糊、怎么压到 7.5 Hz 极低帧率、怎么把多步扩散压回 1 步跑进实时全双工”。</li>
+            <li><strong>理解与预判主线（去重型编码器 &amp; 去重建解码器）</strong>：<strong>Mel-LLM</strong> 把输入侧语音编码器彻底砍掉（真 Encoder-free），而 <strong>JEPA / Audio-JEPA / WavJEPA</strong> 则在另一条路上把预训练重建解码器彻底砍掉（真 Decoder-free 隐空间世界模型）。</li>
+          </ul>
+
+          <figure class="fig-card">
+            <div class="fig-stage">
+              <img src="./assets/diagrams/evolution_roadmap.svg" alt="七大核心范式演进接力图" />
+            </div>
+            <figcaption>
+              <span class="fig-tag custom">自绘全景图</span>
+              <strong>图 0-1：七大核心范式演化接力路线图（点击图片可放大）。</strong>
+              注意一条有趣的研发血脉：MELLE (24.07)、VibeVoice (25.08)、Mel-LLM (26.06) 均出自微软语音团队；开源全双工标杆 Haru-4B (2026) 则直接借用了 VibeVoice 的 7.5 Hz 因果声学 Tokenizer 与 MeanFlow 单步采样；而 JEPA 家族补上了“不重建波形也能极强听懂与预判打断”的最后一块拼图。
+            </figcaption>
+          </figure>
+        </section>
+
+        <!-- ============================================================== -->
+        <!-- CHAPTER 0: BEGINNER FOUNDATIONS -->
+        <!-- ============================================================== -->
+        <section id="ch0" class="chapter">
+          <span class="chapter-badge amber">前置基础 · 零门槛打通底层直觉</span>
+          <h2>第 0 章：读懂这七篇论文必须掌握的 3 块音频与生成基石</h2>
+          <p>
+            在进入逐篇拆解前，我们先用 3 分钟把所有高频术语、帧率换算、RVQ 机制和 Loss 数学直觉彻底讲透。后面看任何一篇论文时，随时可以点开左侧目录回查这一章。
+          </p>
+
+          <div id="ch0-mel" class="anchor-target"></div>
+          <h3>0.1 传统模型 1 秒语音怎么变成 80 维 Log-Mel？帧率与 LLM Token 的换算关系</h3>
+          <p>
+            很多人刚接触语音时都会疑惑：<em>“1 秒语音到底对应多少帧 Mel-spec？每帧那 80 个浮点数是从哪来的？”</em>
+            答案完全不是黑盒，而是 <strong>4 步纯数学确定性变换（0 个神经网络参数）</strong>：
+          </p>
+          <ol>
+            <li><strong>切帧加窗</strong>：以经典 ASR 采样率 \(sr = 16{,}000\text{ Hz}\)（1 秒 16,000 个波形点）为例，每次截取 <strong>25 ms（400 个点）</strong>乘上汉宁窗，窗口每次向右滑动一个<strong>帧移步长 <code>hop_length = 160</code>（10 ms）</strong>。</li>
+            <li><strong>STFT / FFT（扔掉相位！）</strong>：对每帧补零做 512 点 FFT，得到 <strong>257 个复数</strong>（均匀覆盖 \(0\sim 8{,}000\text{ Hz}\)），取模平方 \(|X(f)|^2\) 成为 257 个线性频率功率值——<strong>注意：这一步永久丢弃了波形相位</strong>，所以预测出梅尔谱后必须靠神经 Vocoder 把相位猜回来！</li>
+            <li><strong>乘上 80 个梅尔三角形滤波器（<code>80</code> 的真正来历！）</strong>：人耳对低频极敏感（能听出 200 Hz 和 300 Hz 音高差）、对高频很迟钝（4000 Hz 和 4100 Hz 几乎无差）。工程师按人耳梅尔刻度 \(m(f) = 2595\log_{10}(1 + f/700)\) 铺设 <strong>80 个重叠三角形滤波器</strong>（低频切得极密、高频合并得极宽），构成固定数学矩阵 \((257 \times 80)\)。一次矩阵乘法 \((1\times 257)\times(257\times 80)\to 80\) 维梅尔能量。</li>
+            <li><strong>Log 对数压缩</strong>：模拟人耳分贝响度感知，对 80 个能量取 \(\log(\cdot + \epsilon)\)，得到最终每帧 <strong>80 个浮点数</strong>——物理上就像音乐播放器里从低音到高音的 <strong>80 根跳动音量柱</strong>（80 是语音界几十年试出的甜点，Whisper-large-v3 则扩展到 128 维）。</li>
+          </ol>
+
+          <div class="math-box">
+            $$\text{每秒 Mel 帧数 (Hz)} = \frac{\text{采样率 } sr}{\text{帧移 } hop\_length} = \frac{1000\text{ ms}}{\text{帧移毫秒数}}, \qquad \text{进 LLM 的 Token 帧率} = \frac{\text{Mel 帧率}}{\text{下采样倍率（或 } r\text{）}}$$
+          </div>
+
+          <figure class="fig-card">
+            <div class="fig-stage">
+              <img src="./assets/diagrams/mel_and_rvq_primer.svg" alt="80维Mel计算与RVQ三层手算原理图" />
+            </div>
+            <figcaption>
+              <span class="fig-tag custom">自绘双原理图</span>
+              <strong>图 0-2：(上) 1 秒原始波形到 80 维 Log-Mel 与 LLM 下采样全流程；(下) 3 层 RVQ 残差向量量化手算示例。</strong>
+              注意窗口长度 <code>win_length</code>（如 25 ms）决定每帧看多宽波形，但<strong>真正决定 1 秒切出多少帧的只有步长 <code>hop_length</code></strong>（如 10 ms → 100 Hz）。
+            </figcaption>
+          </figure>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>模型 / 范式</th>
+                  <th>原始采样率</th>
+                  <th>中间 Mel 帧率</th>
+                  <th>时间压缩 / 合并方式</th>
+                  <th>进 LLM 最终帧率</th>
+                  <th>每 1 Token 时长</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td><strong>Whisper（传统 ASR）</strong></td><td>16,000 Hz</td><td>100 Hz (<code>hop=160</code>)</td><td>2× 步进卷积</td><td><strong>50 Hz</strong></td><td>20 ms</td></tr>
+                <tr><td><strong>Mel-LLM（Encoder-free）</strong></td><td>16,000 Hz</td><td>100 Hz (<code>hop=160</code>)</td><td>8× 轻卷积下采样</td><td><strong>12.5 Hz</strong></td><td>80 ms</td></tr>
+                <tr><td><strong>MELLE (<code>r=1</code> / <code>R4</code>)</strong></td><td>16k / 24k Hz</td><td>~80–94 Hz</td><td>Reduction Factor \(r\) 拼帧</td><td><strong>80 Hz / 20 Hz</strong></td><td>12.5 ms / 50 ms</td></tr>
+                <tr><td><strong>KALL-E（Flow-VAE）</strong></td><td>16k / 24k Hz</td><td>不走 Mel（直压波形）</td><td>Flow-VAE 卷积下采样</td><td><strong>12.5 Hz</strong></td><td>80 ms</td></tr>
+                <tr><td><strong>VibeVoice / Haru-4B</strong></td><td>24,000 Hz</td><td>不走 Mel（直压波形）</td><td>7 级 ConvNeXt（3200×）</td><td><strong>7.5 Hz</strong></td><td>133.3 ms</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div id="ch0-rvq" class="anchor-target"></div>
+          <h3>0.2 Neural Codec LM、RVQ 残差量化与 AR / NAR 两阶段</h3>
+          <p>
+            <strong>Neural Codec LM</strong>（代表作 VALL-E、AudioLM、Moshi）的核心思路是“<strong>音频版 GPT</strong>”：不只是 TTS，只要写成“输入前文（文字或声音）→ 续写接下来的声音”，就能做零样本声音克隆、语音续写、语音编辑乃至全双工对话。
+          </p>
+          <p>
+            为什么非要先 <strong>Encode 压缩成离散 Token → 自回归预测 Token → 再 Decode 合成波形</strong>？
+          </p>
+          <ul>
+            <li><strong>原始波形太长且无语义</strong>：每秒 24,000 点，10 秒就是 24 万长度，Transformer \(O(L^2)\) 直接爆显存；Codec Encoder 把序列缩短 300–1000 倍并提炼高层声音积木。</li>
+            <li><strong>训练与推理都需要 Encode</strong>：哪怕做纯 TTS，<strong>训练期</strong>必须把海量人类录音编成离散 ID 当作交叉熵标准答案；<strong>推理期</strong>做零样本克隆（VALL-E）或听懂用户说话（Moshi）也必须先把参考音/用户声音 Encode 成前缀 Token。</li>
+            <li><strong>为什么单层 VQ 不够，要用 RVQ？</strong> 1 本 1024 词表的词典太粗糙（全是电音），而 <strong>RVQ 用 \(K=8\) 本小词典层层补残差</strong>（如图 0-2 下半所示：第 1 层记语义与发音大轮廓，第 2–3 层补音色语调，第 4–8 层补唇齿音、呼吸与高频细节）。仅需学习 \(8 \times 1024 = 8{,}192\) 个向量，即可组合出 \(1024^8 \approx 1.2\times 10^{24}\) 种状态！</li>
+            <li><strong>为什么 VALL-E 被迫拆成 AR + NAR 两阶段？</strong>
+              <ul>
+                <li><strong>AR（自回归，串行一帧帧吐）</strong>：第 1 层 RVQ 决定说话长度、断句与语气，必须用 AR 逐帧生成；</li>
+                <li><strong>NAR（非自回归，整段并行吐）</strong>：第 1 层生完后总长度已锁死，第 2–8 层只是在同样长度的网格上补音色细节，用 NAR 一整层一整层并行刷完（7 步搞定几百帧）才不会慢到爆炸！</li>
+              </ul>
+            </li>
+          </ul>
+
+          <div id="ch0-loss" class="anchor-target"></div>
+          <h3>0.3 两个最核心的数学直觉：交叉熵 vs 扩散 MSE 为何不把“猫和老虎”画糊？</h3>
+
+          <details class="qa" open>
+            <summary>Q1：文本分类头为什么要算 Cross-Entropy（而不是 MSE）？交叉熵越小越好吗？</summary>
+            <div class="qa-body">
+              <p>因为真实下一词是 One-Hot（只有正确答案如“猫”是 1，其余 49,999 个词全是 0），交叉熵直接退化成 \(\mathcal{L}_{\text{CE}} = -\log P(\text{真实下一词})\)：</p>
+              <ul>
+                <li><strong>绝不梯度消失</strong>：哪怕猜得极惨（\(P=0.0001\)），\(-\log P\) 也会施以重罚，且配合 Softmax 求导后梯度极简干净：\(\frac{\partial \mathcal{L}_{\text{CE}}}{\partial z_i} = P_i - y_i\)；而 MSE 过 Softmax 在 0/1 两端极其平坦，错得越离谱反而学不动，且会被 49,999 个 0 稀释。</li>
+                <li><strong>并非训练集越近 0 越好</strong>：验证集 CE 越低越好（困惑度 \(\text{PPL}=e^{\mathcal{L}_{\text{CE}}}\) 越低），但训练集强压到 0 会过拟合死记硬背；况且语言天生多解（“画一只__”可以是猫/狗/老虎），理论信息熵下界严格大于 0。</li>
+                <li><strong>概率论大一统</strong>：离散选词的最大似然估计 \(\iff\) <strong>Cross-Entropy</strong>；连续高斯去噪的最大似然估计 \(\iff\) <strong>MSE</strong>！</li>
+              </ul>
+            </div>
+          </details>
+
+          <details class="qa" open>
+            <summary>Q2：既然一步 MSE 会求平均变糊，为什么扩散模型用 MSE 预测噪声却不把“猫和老虎”画糊，也不怕拟合噪声？</summary>
+            <div class="qa-body">
+              <ul>
+                <li><strong>预测噪声不是“画噪声”，而是“擦泥巴”</strong>：带噪图 \(x_\tau = \sqrt{\bar{\alpha}_\tau}x_0 + \sqrt{1-\bar{\alpha}_\tau}\epsilon\) 是泼了泥巴的猫照片；能精准猜出哪像素是泥巴 \(\hat{\epsilon}\) 好做减法擦掉，数学上就必须先彻底看懂泥巴下面猫的毛发和轮廓！</li>
+                <li><strong>一步 MSE vs 多步扩散 MSE 的“分岔路口魔法”</strong>：如果只给 1 步且输入没随机噪声，面对模糊提示“画一只动物”，模型只能交出 \(0.5\times\text{猫}+0.5\times\text{老虎}\) 的糊图。而多步扩散从随机高斯雪花 \(\mathbf{z}_1\) 出发，高噪声阶段先勾出大概轮廓，中段借随机起伏<strong>走进“猫”或“老虎”的某一条具体岔路</strong>；一旦草图定型，后期低噪声精修面对的是<strong>唯一确定的单峰分布</strong>——此时 MSE 不再和老虎求平均，而是把每根猫毛修得纤毫毕现！</li>
+                <li><strong>那为什么 Haru-4B 的 MeanFlow 1 步也不糊？</strong> 因为它的输入带着随机起点 \(\mathbf{z}_1\)，连续流场早已把每个不同的 \(\mathbf{z}_1\) 一对一绑定到清晰分支（噪声点 A → 清晰橘猫，噪声点 B → 清晰老虎），MeanFlow 只是把那条已选好路的弯曲轨迹压成了 1 步直达平均速度。</li>
+              </ul>
+            </div>
+          </details>
+        </section>
+
+        <!-- ============================================================== -->
+        <!-- PAPER 1: MELLE -->
+        <!-- ============================================================== -->
+        <section id="p1-melle" class="chapter">
+          <span class="chapter-badge">第 1 篇 · 2024.07 · Microsoft &amp; CUHK</span>
+          <h2>① MELLE：扔掉 RVQ 与 AR+NAR，单阶段直接自回归生成连续梅尔谱</h2>
+          <div class="meta-bar">
+            <span><strong>论文</strong>：<em>Autoregressive Speech Synthesis without Vector Quantization</em></span>
+            <span><strong>arXiv</strong>：<a href="https://arxiv.org/abs/2407.08551" target="_blank">2407.08551</a></span>
+            <span><strong>核心定位</strong>：首次在零样本 TTS 上打破离散 VQ 垄断的破冰里程碑</span>
+          </div>
+
+          <div class="fig-grid-2">
+            <figure class="fig-card">
+              <div class="fig-stage">
+                <img src="./assets/figures/melle_fig1.png" alt="MELLE Figure 1 Overview" />
+              </div>
+              <figcaption>
+                <span class="fig-tag official">论文原图 Fig. 1</span>
+                <strong>MELLE 整体架构</strong>：直接用 Text Tokenizer + 纯数学 Mel 提取（零 Codec Encoder、零 RVQ）喂入单阶段 AR Transformer，经 Latent Sampling + Post-Net + Vocoder 输出个性化语音。
+              </figcaption>
+            </figure>
+            <figure class="fig-card">
+              <div class="fig-stage">
+                <img src="./assets/figures/melle_fig2.png" alt="MELLE Figure 2 Detailed Modules" />
+              </div>
+              <figcaption>
+                <span class="fig-tag official">论文原图 Fig. 2</span>
+                <strong>三大核心输出模块解剖</strong>：(左) Latent Sampling Module（重参数化采样 + 残差 MLP）；(中) Stop Prediction 二分类头；(右) 多层残差卷积 Post-Net 精修梅尔谱。
+              </figcaption>
+            </figure>
+          </div>
+
+          <h3>1.1 为什么扔掉 RVQ 后，VALL-E 的 NAR 第二阶段自动消失了？</h3>
+          <p>
+            VALL-E 之所以需要“Stage 1 AR + Stage 2 NAR”，纯粹是因为 8 层 RVQ 把一帧声音拆成了 8 个离散整数（第 1 层只有粗糙轮廓，必须靠 NAR 补第 2–8 层）。而 MELLE 改为直接预测<strong>连续浮点梅尔向量</strong>（例如每帧 80 维浮点数）——单一步骤吐出的连续向量已经同时包含了语义、音色与高频轮廓，二维 \(T \times 8\) 离散网格瞬间坍缩回一维 \(T \times 1\) 连续序列，<strong>整个系统缩减为单一 AR Decoder-only Transformer</strong>！
+          </p>
+
+          <h3>1.2 新手逐模块拆解：Pre-Net、Reduction Factor 与 Latent Sampling</h3>
+          <div class="card-grid-2">
+            <div class="mini-card">
+              <h4>① Pre-Nets 的三重职责（不止对齐维度！）</h4>
+              <ul>
+                <li><strong>维度对齐</strong>：Text Pre-Net（词嵌入）与 Acoustic Pre-Net（MLP）把文本 ID 和 \(80\times r\) 维梅尔帧统一映射到 LM 隐藏维度（如 1024 维），拼成 <code>[文本, 参考3秒Mel, 已生成Mel]</code> 靠 In-Context Learning 零样本克隆音色，<strong>无需独立音色编码器</strong>。</li>
+                <li><strong>非线性预处理</strong>：把物理对数能量翻译成注意力更容易消化的特征。</li>
+                <li><strong>高比例 Dropout 防“抄上一帧”</strong>：相邻 12.5 ms 梅尔帧几乎一样，故意用 Dropout 把喂回来的上一帧弄残缺，迫使模型必须去读文本注意力往前推进！</li>
+              </ul>
+            </div>
+            <div class="mini-card">
+              <h4>② 为什么需要 Reduction Factor (\(r\))？</h4>
+              <ul>
+                <li>它是可选加速开关（原版 \(r=1\) 也能跑，`MELLE-R2/R4` 对应 \(r=2,4\)）。</li>
+                <li><strong>1 行 <code>reshape</code> 提速 4 倍</strong>：10 秒语音若每秒 80 帧，\(r=1\) 要串行跑 800 步；设 \(r=4\) 直接把连续 4 帧 80 维拼成 1 个 <strong>320 维</strong> Token，步数砍到 200 步，注意力 \(O(L^2)\) 计算量直接缩到 <strong>1/16</strong>！</li>
+                <li>跨度从 12.5 ms 拉大到 50 ms 后，帧间变化更明显，顺带缓解了原地复读卡死。</li>
+              </ul>
+            </div>
+          </div>
+
+          <h4>③ 核心引擎：Latent Sampling Module（在连续空间里造一颗“可求导的骰子”）</h4>
+          <p>
+            单论把 1024 维转成 80 维，一个 <code>nn.Linear(1024, 80)</code> 就够了；但确定性回归遇到同一字的不同清脆/低沉合法发音时会求平均变糊，且毫无多样性。<strong>Latent Sampling</strong> 借鉴 VAE 变分推断：每步从隐状态 \(\mathbf{e}_t\) 预测对角高斯均值 \(\boldsymbol{\mu}_t\) 和对数方差 \(\log\boldsymbol{\sigma}_t^2\)，通过<strong>重参数化技巧</strong>把随机性剥离到外部常量噪声 \(\boldsymbol{\epsilon} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})\)：
+          </p>
+          <div class="math-box">
+            $$\mathbf{z}_t = \boldsymbol{\mu}_t + \boldsymbol{\sigma}_t \odot \boldsymbol{\epsilon} \quad\xrightarrow{\text{残差 MLP}}\quad \mathbf{y}'_t \quad\xrightarrow{\text{整句 Post-Net}}\quad \mathbf{y}''_t = \mathbf{y}'_t + \Delta\mathbf{y}_t$$
+          </div>
+          <p>
+            梯度可顺着加乘法直接传回 \(\boldsymbol{\mu}_t, \boldsymbol{\sigma}_t\) 与 Transformer；生成的粗梅尔帧 \(\mathbf{y}'_t\) 一边喂回下一步 Pre-Net 构成自回归闭环，整句触发 Stop Head 后再经 Post-Net 精修并送进 Vocoder 变回波形。
+          </p>
+
+          <div class="code-wrap">
+            <div class="code-header">
+              <span>PyTorch 核心伪代码 · MELLE Latent Sampling + 四项损失 + 推理闭环</span>
+              <button class="copy-btn" type="button">复制代码</button>
+            </div>
+            <pre><code>class LatentSamplingModule(nn.Module):
+    def __init__(self, d_model=1024, mel_dim=80, r=1):
+        super().__init__()
+        out_dim = mel_dim * r
+        self.fc_mu = nn.Linear(d_model, out_dim)
+        self.fc_logvar = nn.Linear(d_model, out_dim)
+        self.res_mlp = ResidualMLP(out_dim)          # 见 Fig. 2(左)：z_t 经残差 MLP 输出粗梅尔 y'_t
+
+    def forward(self, e_t):                          # e_t: [B, 1024]
+        mu_t = self.fc_mu(e_t)                       # [B, 80*r]
+        logvar_t = self.fc_logvar(e_t)               # [B, 80*r]
+        sigma_t = torch.exp(0.5 * logvar_t)
+        z_t = mu_t + sigma_t * torch.randn_like(sigma_t)  # 重参数化采样（可导骰子）
+        y_coarse_t = self.res_mlp(z_t)               # 粗梅尔帧 y'_t, [B, 80*r]
+        return y_coarse_t, mu_t, logvar_t
+
+# --- 训练期 4 项联合损失 ---
+loss_reg  = (F.l1_loss(y_coarse, y) + F.mse_loss(y_coarse, y)
+           + F.l1_loss(y_refined, y) + F.mse_loss(y_refined, y))
+loss_kl   = 0.5 * (torch.exp(logvar) + (mu - y)**2 - 1.0 - logvar).mean()  # 先验中心锚定真值 y!
+loss_flux = -torch.abs(mu[:, 1:] - y[:, :-1]).mean()                       # 负号! 推离上一帧防卡死
+loss_stop = F.binary_cross_entropy_with_logits(stop_logits, stop_labels)
+loss_all  = loss_reg + lam * loss_kl + beta * loss_flux + gamma * loss_stop</code></pre>
+          </div>
+
+          <h3>1.3 四项联合损失的排错视角 &amp; 黄金消融结论</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>损失项</th><th>数学形式</th><th>核心作用</th><th>去掉它会出什么事故？</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><strong>① \(\mathcal{L}_{\text{reg}}\)</strong></td><td>粗/精梅尔双路 \(L_1 + L_2\)</td><td>确保频谱轮廓与能量精准</td><td>完全学不会合法梅尔数值</td></tr>
+                <tr><td><strong>② \(\mathcal{L}_{\text{KL}}\)</strong></td><td>\(D_{\text{KL}}\!\big(\mathcal{N}(\boldsymbol{\mu}_t,\boldsymbol{\sigma}_t^2)\,\|\,\mathcal{N}(\mathbf{y}_t,\mathbf{I})\big)\)</td><td>先验锚定在真实梅尔帧 \(\mathbf{y}_t\) 上，同时稳住方差在 1 附近</td><td><strong>SIM（音色相似度）与韵律多样性大幅掉点</strong>，方差塌缩成死板确定回归</td></tr>
+                <tr><td><strong>③ \(\mathcal{L}_{\text{flux}}\)</strong></td><td>\(-\sum_{t=1}^{T-1}\|\boldsymbol{\mu}_t - \mathbf{y}_{t-1}\|_1\)</td><td>前导负号鼓励预测均值远离上一帧真值，对抗自回归惰性</td><td><strong>WER 暴涨！</strong> 模型学会抄上一帧，推理时拖长音、原地卡死复读</td></tr>
+                <tr><td><strong>④ \(\mathcal{L}_{\text{stop}}\)</strong></td><td>加权二元交叉熵（BCE）</td><td>替代离散词表的 <code>&lt;EOS&gt;</code></td><td>说完话不会闭嘴，持续吐底噪直到最大长度</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="bridge-card">
+            <div class="bridge-label">承上启下 · 演化接力棒（① MELLE → ② Transfusion）</div>
+            <div class="bridge-title">MELLE 证明了“连续自回归可行”，但它留下了一个致命上限：单步对角高斯分布还是太弱！</div>
+            <p style="margin-bottom:0;">
+              MELLE 假设当前帧 80 个频带彼此条件独立且呈单峰高斯分布，面对细腻高频、突发情绪和复杂多峰声学纹理时仍略显发闷，不得不外挂非因果 Conv Post-Net 打补丁。<strong>下一篇 Meta 的 Transfusion（仅晚 1 个月发表）</strong>从第一性原理给出破局答案：<strong>别再委屈连续模态用单步高斯或 VQ，直接让同一个共享 Transformer 同时运行“离散文本自回归 + 高保真连续扩散（Diffusion）”！</strong>
+            </p>
+          </div>
+        </section>
+
+        <!-- ============================================================== -->
+        <!-- PAPER 2: TRANSFUSION -->
+        <!-- ============================================================== -->
+        <section id="p2-transfusion" class="chapter">
+          <span class="chapter-badge purple">第 2 篇 · 2024.08 · Meta AI</span>
+          <h2>② Transfusion：单一共享 Transformer 统一离散 AR 与连续 Diffusion</h2>
+          <div class="meta-bar">
+            <span><strong>论文</strong>：<em>Transfusion: Predict the Next Token and Diffuse Images with One Multi-Modal Model</em></span>
+            <span><strong>arXiv</strong>：<a href="https://arxiv.org/abs/2408.11039" target="_blank">2408.11039</a></span>
+            <span><strong>核心定位</strong>：确立“文本走交叉熵 + 连续模态走扩散、共用一套主干权重”的多模态母范式</span>
+          </div>
+
+          <div class="fig-grid-2">
+            <figure class="fig-card">
+              <div class="fig-stage">
+                <img src="./assets/figures/transfusion_fig1.png" alt="Transfusion Figure 1 Sequence Diagram" />
+              </div>
+              <figcaption>
+                <span class="fig-tag official">论文原图 Fig. 1</span>
+                <strong>单一共享 Transformer 处理混排序列</strong>：注意 <code>&lt;BOI&gt;</code> 上方是虚线空框（不算文本 CE）；4 个带噪猫图 Patch 原地预测去噪结果（红框）；前后干净文字照常错位预测下一词。
+              </figcaption>
+            </figure>
+            <figure class="fig-card">
+              <div class="fig-stage">
+                <img src="./assets/figures/transfusion_mask.png" alt="Transfusion Hybrid Attention Mask" />
+              </div>
+              <figcaption>
+                <span class="fig-tag official">论文原图 · 混合掩码</span>
+                <strong>Hybrid Attention Mask</strong>：文本位置严格下三角因果，同一张图像内的 4 个 Patch 形成<strong>正方形全亮双向注意力区</strong>（等价于在主干内部嵌入了一个 DiT）。
+              </figcaption>
+            </figure>
+          </div>
+
+          <h3>2.1 “共享 Transformer”到底共享什么？怎么合在一起传入？</h3>
+          <p>
+            所谓<strong>共享 Transformer</strong>，指全场只有<strong>唯一一套 Transformer 层权重</strong>（所有层的 \(W_Q, W_K, W_V, W_O\) 和 FFN 矩阵完全共享），而不是“文本 LLM + 独立 DiT”的拼装车。唯一不共享的只有极薄的<strong>入口</strong>（文本查词表 Embedding，图像过 Patch Encoder 统一映射到 <code>d_model</code>）和<strong>出口</strong>（文本走 <code>lm_head</code>，图像走 <code>img_head</code>）。转成统一维度后，直接用 <code>torch.cat([text_emb, img_emb], dim=1)</code> <strong>沿序列拼成唯一一个总张量 <code>X</code> 一起喂进共享主干</strong>！
+          </p>
+
+          <h3>2.2 为什么必须用 Hybrid Attention Mask？三句话彻底讲透</h3>
+          <ul>
+            <li><strong>文本开双向会直接作弊</strong>：文本任务是用位置 \(i\) 猜位置 \(i+1\) 的干净真值；开了双向就能直接把右边的标准答案原样抄过来，训练作弊、推理没后文可抄而瘫痪。</li>
+            <li><strong>图像开单向会“盲画”变糊</strong>：图像是 2D 空间整体，去噪画左上角猫耳时如果看不到右下角猫脸与光源，两耳不对称、构图崩坏（论文消融证实纯因果掩码下 FID 显著变差）。</li>
+            <li><strong>为什么图像块内开双向却不会作弊？</strong> 因为扩散输入里的 4 个图像 Patch <strong>全部被泼了随机高斯噪声（序列里根本没有干净答案可抄！）</strong>，模型要原地猜的是泼在每个位置上的噪声 \(\epsilon_k\)——互相看见周围的带噪草图反而能协同对齐全局结构！</li>
+          </ul>
+
+          <h3>2.3 精细走查：只给图像加噪 + 错位 CE / 原地 MSE 联合反传</h3>
+          <p>
+            拿一条长度为 11（索引 <code>0..10</code>）的混排样本手把手核对：<code>["画"(0), "一只"(1), "猫"(2), "&lt;BOI&gt;"(3), P1(4), P2(5), P3(6), P4(7), "&lt;EOI&gt;"(8), "很"(9), "可爱"(10)]</code>：
+          </p>
+          <ul>
+            <li><strong>只给图像块（<code>4..7</code>）加随机噪声</strong> \(x_\tau = \sqrt{\bar{\alpha}_\tau}x_0 + \sqrt{1-\bar{\alpha}_\tau}\boldsymbol{\epsilon}\) 并注入时间步 \(\tau\) 嵌入；<strong>所有文本与控制符全程 100% 干净</strong>（文字是画图指令，绝不能加噪糊掉）。</li>
+            <li><strong>为什么文本只挑索引 <code>[0, 1, 2, 8, 9]</code> 算 CE，跳过 <code>3</code> 和 <code>10</code>？</strong> 因为 Next-Token Prediction 永远是用位置 \(i\) 预测位置 \(i+1\)：位置 <code>3 ("&lt;BOI&gt;")</code> 的下一位是图像 <code>P1</code> 不是词表；位置 <code>10 ("可爱")</code> 已是序列末尾没有索引 <code>11</code>（实际工程会在 11 位补 <code>&lt;EOS&gt;</code>，届时 10 预测 11、丢弃 11）。所以 <code>[0,1,2,8,9]</code> 全部 <code>+1</code> 正好对齐真实下一词 <code>["一只", "猫", "&lt;BOI&gt;", "很", "可爱"]</code>！</li>
+            <li><strong>跨模态梯度合流的威力</strong>：\(\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{LM}} + \lambda \mathcal{L}_{\text{DDPM}}\)（论文常用 \(\lambda=5\) 拉平量纲）。反向传播时，画猫的误差梯度会顺着 Attention 倒流回前面的“画一只猫”，逼着文字表示更懂视觉；而“很可爱”的文字梯度也会倒流回猫图像，逼着主干看懂图像语义！</li>
+          </ul>
+
+          <div class="code-wrap">
+            <div class="code-header">
+              <span>PyTorch 训练步伪代码 · Transfusion 混合序列联合前向与梯度合流</span>
+              <button class="copy-btn" type="button">复制代码</button>
+            </div>
+            <pre><code># 1. 文本保持干净；仅对连续图像块加随机扩散噪声 eps
+text_emb  = text_embedding(text_ids)                                  # 干净文本嵌入
+eps       = torch.randn_like(clean_img_patches)                       # 真实噪声 (标准答案)
+noisy_img = alpha_bar.sqrt() * clean_img_patches + (1 - alpha_bar).sqrt() * eps
+img_emb   = img_patch_encoder(noisy_img, tau)                         # 带噪图像 + 时间步嵌入
+
+# 2. 合并成唯一张量 X [B, 11, d_model]，配合混合掩码一次跑完共享主干
+X = concat_by_order(text_emb, img_emb)
+H = shared_transformer(X, attn_mask=hybrid_mask)                      # [B, 11, d_model]
+
+# 3. 文本位错位算 CE（跳过位置3 &lt;BOI&gt; 与最末位置10）
+text_logits  = lm_head(H[:, [0, 1, 2, 8, 9], :])                      # [B, 5, V]
+text_targets = text_ids[:, [1, 2, 3, 9, 10]]                          # ["一只","猫","&lt;BOI&gt;","很","可爱"]
+loss_lm      = F.cross_entropy(text_logits.reshape(-1, V), text_targets.reshape(-1))
+
+# 4. 图像位原地猜自己的噪声算 MSE（索引 4..7 不错位）
+pred_eps  = img_head(H[:, 4:8, :])                                    # [B, 4, patch_dim]
+loss_ddpm = F.mse_loss(pred_eps, eps)
+
+# 5. 加权相加，一次反传同时更新双头与共享主干权重
+(loss_lm + 5.0 * loss_ddpm).backward()</code></pre>
+          </div>
+
+          <div class="callout purple">
+            <div class="callout-title">关键工程消融（Linear Projection vs 轻量 U-Net）</div>
+            Transfusion 对比了把连续图像压成 Patch 的两种接口：当压缩比极高（如整张图只剩 16 个 Patch）时，<strong>简单 Linear 线性投影会严重掉点，必须靠轻量 U-Net 上下采样块兜底</strong>。这条规律后来原封不动在语音界重演：Mel-LLM 裸线性投影极限停在 12.5 Hz，而 VibeVoice 靠 7 级 ConvNeXt 连续 Tokenizer 才压到了 7.5 Hz！
+          </div>
+
+          <div class="bridge-card">
+            <div class="bridge-label">承上启下 · 演化接力棒（② Transfusion → ③ KALL-E）</div>
+            <div class="bridge-title">扩散画质确实极高，但在语音里必须为此背上“多步迭代去噪”的沉重包袱吗？</div>
+            <p style="margin-bottom:0;">
+              Transfusion 的块内双向扩散无法实时流式，且多步去噪推理慢；而 MELLE 虽然不用扩散，却要在原始梅尔谱上拼凑 4 项 Loss 和 Post-Net。<strong>2024 年底西工大的 KALL-E</strong> 向三大阵营同时叫板：能不能<strong>既不要 VQ（比 VALL-E）、也不要点回归和 Post-Net（比 MELLE）、还不要扩散组件（比 Transfusion / AR+Diffusion）</strong>，只靠单步纯 KL 分布预测走出第四条极简之路？
+            </p>
+          </div>
+        </section>
+
+        <!-- ============================================================== -->
+        <!-- PAPER 3: KALL-E -->
+        <!-- ============================================================== -->
+        <section id="p3-kalle" class="chapter">
+          <span class="chapter-badge emerald">第 3 篇 · 2024.12 · 西工大 ASLP@NPU</span>
+          <h2>③ KALL-E：Flow-VAE + Next-Distribution 纯 KL 预测（无 VQ、无点回归、无扩散）</h2>
+          <div class="meta-bar">
+            <span><strong>论文</strong>：<em>KALL-E: Autoregressive Speech Synthesis with Next-Distribution Prediction</em></span>
+            <span><strong>arXiv</strong>：<a href="https://arxiv.org/abs/2412.16846" target="_blank">2412.16846</a></span>
+            <span><strong>核心定位</strong>：把 GPT 的“预测下一个离散词”优雅平移成连续世界的“预测下一个概率分布”</span>
+          </div>
+
+          <figure class="fig-card">
+            <div class="fig-stage">
+              <img src="./assets/figures/kalle_fig2.png" alt="KALL-E Model Architecture" />
+            </div>
+            <figcaption>
+              <span class="fig-tag official">论文原图 Fig. 2</span>
+              <strong>KALL-E 完整两阶段架构</strong>：(左) 阶段 1 预训练 Flow-VAE（Encoder 出 \((Z_\mu, Z_\sigma)\)，重参数化采 \(Z\) 进 Decoder 重建波形，同时 \(Z\) 过 Normalizing Flow 计算先验 KL）；(右) 阶段 2 冻结 Flow-VAE，单阶段 AR LM 输入声学提示 + 文本 + 历史潜变量 \(Z\)，输出预测分布直接与 \((Z_\mu, Z_\sigma)\) 算 KL 散度，并用预定义分布 \(\mathcal{N}_{\text{end}}\) 判停。
+            </figcaption>
+          </figure>
+
+          <div class="callout warn">
+            <div class="callout-title">先拆掉新手最容易踩的两个“撞名陷阱”！</div>
+            <ul style="margin-bottom:0;">
+              <li><strong>陷阱 ①：“不要回归” ≠ “不是自回归（AR）”！</strong> KALL-E 的主干<strong>依然是标准的 AR（Auto-Regressive，自回归）Transformer</strong>；它不要的是 MELLE 里的 <strong>点回归损失（No Regression Loss，即不用 L1/L2 直接拿点减点）</strong>。</li>
+              <li><strong>陷阱 ②：“Flow-VAE 里的 Flow” ≠ “Diffusion / Flow Matching 扩散组件”！</strong> Flow-VAE 里的 Flow 是 <strong>Normalizing Flow（标准化流）</strong>——几层严格可逆的确定性变换层，1 次前向直接算完，完全不需要扩散模型的多步迭代去噪！</li>
+            </ul>
+          </div>
+
+          <h3>3.1 Normalizing Flow 到底是怎么实现的？（Affine Coupling 拦腰切两半！）</h3>
+          <p>
+            Normalizing Flow 想把简单高斯分布无损扭曲成复杂的真实语音分布，又要求每层<strong>100% 严格可逆</strong>且<strong>雅可比行列式（衡量空间拉伸倍数）\(O(D)\) 极快算完</strong>。它的核心魔法叫 <strong>Affine Coupling Layer（仿射耦合层）</strong>：把 64 维向量拦腰切成前 32 维 \(\mathbf{x}_a\) 和后 32 维 \(\mathbf{x}_b\)，前半段完全不动直接抄过去，只把前半段喂进一个<strong>任意复杂的普通网络 <code>NN</code>（完全不要求 <code>NN</code> 自身可逆！）</strong>算出缩放 \(\log \mathbf{s}\) 和平移 \(\mathbf{t}\) 去变换后半段；每过一层再把两半翻面（Flip）交替叠加 4~8 层！
+          </p>
+
+          <figure class="fig-card">
+            <div class="fig-stage">
+              <img src="./assets/diagrams/normalizing_flow_coupling.svg" alt="Normalizing Flow Affine Coupling Layer" />
+            </div>
+            <figcaption>
+              <span class="fig-tag custom">自绘原理图</span>
+              <strong>图 3-1：Affine Coupling Layer 正向变换与 100% 无损逆向还原原理。</strong>
+              因为 \(\mathbf{y}_a = \mathbf{x}_a\) 不依赖 \(\mathbf{x}_b\)，雅可比矩阵呈完美下三角，对数行列式直接退化成 1 行求和 \(\sum_i \log s_i\)！
+            </figcaption>
+          </figure>
+
+          <div class="code-wrap">
+            <div class="code-header">
+              <span>PyTorch 可运行实现 · Normalizing Flow（Affine Coupling + Flip 堆叠）</span>
+              <button class="copy-btn" type="button">复制代码</button>
+            </div>
+            <pre><code>class AffineCouplingLayer(nn.Module):
+    def __init__(self, dim=64, hidden=128):
+        super().__init__()
+        half = dim // 2
+        self.net = nn.Sequential(nn.Linear(half, hidden), nn.GELU(), nn.Linear(hidden, half * 2))
+
+    def forward(self, x):                            # 正向：x -&gt; y
+        x_a, x_b = x.chunk(2, dim=-1)
+        log_s, t = self.net(x_a).chunk(2, dim=-1)    # net 无需可逆！语音中常换为 WaveNet/Conv1D
+        y_b = x_b * torch.exp(log_s) + t
+        return torch.cat([x_a, y_b], dim=-1), log_s.sum(dim=-1)  # 1行算完 log|det J|
+
+    def inverse(self, y):                            # 逆向：100% 精确无损还原 x
+        y_a, y_b = y.chunk(2, dim=-1)
+        log_s, t = self.net(y_a).chunk(2, dim=-1)    # x_a == y_a，跑同一个 net 拿回一样的 (s,t)
+        x_b = (y_b - t) * torch.exp(-log_s)          # 先减后除，零误差还原
+        return torch.cat([y_a, x_b], dim=-1)</code></pre>
+          </div>
+
+          <h3>3.2 两阶段核心方法与 Loss 深度对比（彻底分清阶段 1 与阶段 2！）</h3>
+          <ol>
+            <li><strong>阶段 1：纯音频预训练 Flow-VAE（又名 WaveVAE，不看任何文字）</strong>
+              <ul>
+                <li>把原始波形下采样压缩到 <strong>12.5 Hz</strong>（每帧 80 ms），编码器输出每帧的真实后验分布 \(q_\phi(\mathbf{z}_t\mid\mathbf{x})\)，经 Decoder 直接重建原始波形。</li>
+                <li>用经典的 <strong>4 项 GAN-VAE 声码器损失</strong>训练：<code>多分辨率频谱重建 + GAN 判别器对抗 + 特征匹配 + 刻意偏强的 KL 正则</code>。论文发现一个关键工程诀窍：<strong>绝不能像纯重建 VAE 那样把 KL 权重压到接近 0</strong>，故意维持较强 KL（配 Normalizing Flow 保持灵活性）才能换来一个宽广平滑、让第 2 阶段 LM 特别好学的潜空间！训完后整个 Flow-VAE <strong>完全冻结</strong>。</li>
+              </ul>
+            </li>
+            <li><strong>阶段 2：单阶段 AR Transformer（仅用「分布 KL + 停帧」！）</strong>
+              <ul>
+                <li><strong>为什么输入喂采样出的历史潜变量 \(\mathbf{z}_{<t}\) 而不是 Mel-spec？</strong> ① 自回归闭环要求“输出什么、输入就必须喂什么”；② 12.5 Hz 序列极短；③ 保留了完整波形相位可重建性且分布规整；④ 推理必须顺着上一步已敲定掷骰子选出的具体发音 \(\hat{\mathbf{z}}_{t-1}\) 往下接话，才不会音调断裂。</li>
+                <li><strong>极简训练目标（对比 MELLE 少了一整串补丁！）</strong>：
+                  <div class="math-box">
+                    $$\mathcal{L}_{\text{KALL-E LM}} = \sum_{t=1}^{T} D_{\text{KL}}\!\Big( q_\phi(\mathbf{z}_t \mid \mathbf{x}) \;\Big\|\; p_\theta(\mathbf{z}_t \mid \mathbf{z}_{<t}, \text{text}) \Big) + \lambda_{\text{end}} D_{\text{KL}}\!\big(\mathcal{N}_{\text{end}} \,\|\, p_\theta(\mathbf{e}\mid\dots)\big)$$
+                  </div>
+                  不仅彻底砍掉了 MELLE 的 <code>L_reg</code>、<code>L_flux</code> 和 <code>Post-Net</code>，连 <code>KL</code> 本身也从“对齐人为硬设的固定方差 \(\mathcal{N}(\mathbf{y}_t,\mathbf{I})\)”进化成了“对齐 Flow-VAE 动态学出的真实声学后验分布 \(q_\phi\)”！本质上，它就是把复杂度前置消化在了阶段 1 的 Flow-VAE 里，换来阶段 2 语言模型的极致纯粹。
+                </li>
+              </ul>
+            </li>
+          </ol>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>四方擂台对比</th><th>离散 Codec (VALL-E)</th><th>连续梅尔回归 (MELLE)</th><th>AR + 扩散 (Transfusion/VibeVoice)</th><th>KALL-E</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><strong>是否用 VQ 码本</strong></td><td>是（有量化损耗）</td><td>否</td><td>否</td><td><strong>否</strong></td></tr>
+                <tr><td><strong>是否用点回归 + PostNet</strong></td><td>否</td><td>是（4 项 Loss 调参重）</td><td>否</td><td><strong>否（LM 只用纯 KL + Stop）</strong></td></tr>
+                <tr><td><strong>是否用 Diffusion 组件</strong></td><td>否</td><td>否</td><td>是（需多步迭代去噪）</td><td><strong>否（1 步分布采样）</strong></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="bridge-card">
+            <div class="bridge-label">承上启下 · 演化接力棒（③ KALL-E → ④ VibeVoice）</div>
+            <div class="bridge-title">如果任务升级成“一口气生成 90 分钟 4 人播客对话”，12.5 Hz 与单步分布够扛吗？</div>
+            <p style="margin-bottom:0;">
+              KALL-E 的 12.5 Hz 在常规单句 TTS 上很爽，但面对 1 小时超长多人对话仍会产生近 5 万帧；而且在极限压缩的潜空间里，单步分布拟合呼吸、笑声、多人无缝抢话的音质天花板依然拼不过扩散模型。<strong>2025 年微软的 VibeVoice</strong> 于是把两股力量合二为一：一边用 <strong>\(\sigma\)-VAE + 7 级 ConvNeXt</strong> 把帧率暴力再压到极限 <strong>7.5 Hz（3200×）</strong>，一边把 Transfusion 的扩散思想流式化，请回一个极轻的 <strong>4 层逐帧 Diffusion Head</strong>！
+            </p>
+          </div>
+        </section>
+
+        <!-- ============================================================== -->
+        <!-- PAPER 4: VIBEVOICE -->
+        <!-- ============================================================== -->
+        <section id="p4-vibevoice" class="chapter">
+          <span class="chapter-badge emerald">第 4 篇 · 2025.08 · Microsoft Research</span>
+          <h2>④ VibeVoice：3200× 暴力压缩到 7.5 Hz + \(\sigma\)-VAE + 4 层逐帧扩散头</h2>
+          <div class="meta-bar">
+            <span><strong>论文</strong>：<em>VibeVoice Technical Report</em>（含 1.5B 长播客 TTS、Realtime-0.5B 流式 TTS 与 60 分钟长音频 ASR）</span>
+            <span><strong>arXiv</strong>：<a href="https://arxiv.org/abs/2508.19205" target="_blank">2508.19205</a></span>
+            <span><strong>核心定位</strong>：工业级连续低帧率 Tokenizer 与 Next-Token Diffusion 标杆（Haru-4B 的直接声学底座）</span>
+          </div>
+
+          <figure class="fig-card">
+            <div class="fig-stage">
+              <img src="./assets/figures/vibevoice_fig2.png" alt="VibeVoice Architecture Figure 2" />
+            </div>
+            <figcaption>
+              <span class="fig-tag official">论文原图 Fig. 2</span>
+              <strong>VibeVoice Next-Token Diffusion 架构</strong>：输入多说话人声音提示（经声学 Tokenizer <code>A</code>）与多角色对话脚本；每一步主干输出驱动轻量扩散头 <code>D</code> 生成 7.5 Hz 连续声学向量，经声学解码器 <code>A</code> 输出波形，并同步经语义 Tokenizer <code>S</code> 与声学潜向量相加喂回下一步，支持一口气合成长达 90 分钟的 4 人播客！
+            </figcaption>
+          </figure>
+
+          <h3>4.1 深度解谜：为什么把 24 kHz 暴力压缩 3200× 到 7.5 Hz 仍然不糊、依然生效？</h3>
+          <p>
+            很多新手一听“把每秒 24,000 个采样点压成仅 7.5 帧（每帧 133.3 ms）”，第一反应是“信息肯定丢光了”。其实背后没有任何玄学，全靠 <strong>5 大物理与工程支柱</strong> 严丝合缝撑住：
+          </p>
+          <ol>
+            <li><strong>信息论“以空间换时间”</strong>：决定保真度的是“帧率 × 单帧容量”。离散单码本压到 7.5 Hz 每秒只剩 75 bits 肯定崩；而 VibeVoice 每一帧不是整数 ID，而是 <strong>64 维连续浮点向量</strong>！把 133.3 ms 内的基频曲线、共振峰演变、气声和混响全折叠进这 64 个连续维度里，单帧自由度极大。</li>
+            <li><strong>踩在人类发声的生理自然节拍上</strong>：人类声带与舌唇肌肉运动速度有限，正常说话每秒只吐 <strong>3~5 个汉字 / 4~6 个英语音节</strong>；每帧 133.3 ms 正好对应半个音节到 1 个音素！24 kHz 波形里 99% 以上都是声带周期振动的高频冗余，真正有效声学事件本来就在 5~10 Hz 量级。</li>
+            <li><strong>7 级层次化 ConvNeXt 1D 因果卷积（绝非一刀切线性投影）</strong>：用纯深度可分离因果卷积（无笨重 Self-Attention，流式极快），像剥洋葱一样分 7 级把 3,200 个波形点逐级浓缩成 64 维，解码端再对称 7 级上采样 + GAN 重建展开回 24 kHz 波形。</li>
+            <li><strong>\(\sigma\)-VAE 根除“方差塌缩”</strong>：常规 VAE 在接自回归/扩散模型时，编码器为压低重建误差会把方差学成接近 0，潜空间退化成一堆尖锐死点，后端扩散一加噪就找不回原路。VibeVoice 借鉴 LatentLM 采用 <strong>\(\sigma\)-VAE</strong>——<strong>不让编码器自由学方差，而是从预定义分布中采样/给定方差</strong>，把 64 维潜空间铺成均匀平滑的“好画布”。</li>
+            <li><strong>镜像双路 Tokenizer 补齐语义</strong>：同在 7.5 Hz 网格上额外配一个 <strong>7 级 Semantic Tokenizer</strong>（去掉 VAE，用 ASR 语音识别代理任务训练）。<strong>声学路（A）管“说得极真”，语义路（S）管“听得极准”</strong>！</li>
+          </ol>
+
+          <h3>4.2 “外慢内快”双循环：把 Transfusion 的整块扩散改成逐帧流式</h3>
+          <ul>
+            <li><strong>外循环（大模型主干，每 133 ms 只跑 1 次）</strong>：Qwen2.5 等大 LLM 主干吃进上下文文本与历史双路语音特征，吐出本帧条件向量 \(h_t\)（决定这 133 ms 谁说话、说什么字、带不带笑意）。</li>
+            <li><strong>内循环（仅在 4 层轻量 Diffusion Head 里去噪 \(K\) 步）</strong>：从纯高斯噪声 \(\epsilon\) 出发，条件于 \(h_t\)，只在极小的 4 层扩散头里迭代去噪雕琢出清晰 64 维声学帧——<strong>几十层的大模型主干完全不用重复跑</strong>，兼得扩散级高保真音质与流式扩展性！</li>
+          </ul>
+
+          <div class="bridge-card">
+            <div class="bridge-label">承上启下 · 演化接力棒（④ VibeVoice → ⑤ Mel-LLM）</div>
+            <div class="bridge-title">KALL-E 和 VibeVoice 在输出侧甩掉了 RVQ，但输入侧却重新背上了厚重的 7 级连续神经编码器！</div>
+            <p style="margin-bottom:0;">
+              微软同一研究团队在做出 MELLE 与 VibeVoice 后，提出了更彻底的架构追问：<strong>为什么语音大模型非要外挂 Whisper（600M+）或 7 级神经声学编码器才能听懂声音？如果把输入侧的语音编码器也 100% 砍掉，只喂纯数学的裸梅尔频谱（真 Encoder-free），LLM 自己能不能学会“看图识字”，甚至用同一个主干反过来“写梅尔谱”？</strong> 这就是 2026 年的 <strong>Mel-LLM</strong>！
+            </p>
+          </div>
+        </section>
+
+        <!-- ============================================================== -->
+        <!-- PAPER 5: MEL-LLM -->
+        <!-- ============================================================== -->
+        <section id="p5-melllm" class="chapter">
+          <span class="chapter-badge amber">第 5 篇 · 2026.06 · Microsoft CoreAI</span>
+          <h2>⑤ Mel-LLM：彻底砍掉语音编码器（真 Encoder-free）与统一 TTS 上限实测</h2>
+          <div class="meta-bar">
+            <span><strong>论文</strong>：<em>LLM can Read Spectrogram: Encoder-free Speech-Language Modeling</em></span>
+            <span><strong>arXiv</strong>：<a href="https://arxiv.org/abs/2606.10231" target="_blank">2606.10231</a></span>
+            <span><strong>核心定位</strong>：首次大规模实证“真 Encoder-free 读裸梅尔”的帧率甜点、层级分工与 VAE 发声天花板</span>
+          </div>
+
+          <figure class="fig-card">
+            <div class="fig-stage">
+              <img src="./assets/figures/mel_llm_fig1.png" alt="Mel-LLM Figure 1 Speech Understanding and Speech Generation" />
+            </div>
+            <figcaption>
+              <span class="fig-tag official">论文原图 Fig. 1</span>
+              <strong>Mel-LLM 统一架构双视图（高分辨率 PDF 原图裁剪）</strong>：
+              <strong>(左) 语音理解分支</strong>：<code>mel input (m1..mT)</code> 仅经可选轻卷积下采样 <code>Conv ↓ r</code> 与 <code>Linear Proj</code> 直接进 Phi-4-MM LLM（32L + LoRA），拼接指令 <code>prompt (p)</code>，自回归生成 <code>text response (AR)</code> 并算 \(\mathcal{L}_{\text{CE}}\)；
+              <strong>(右) 探索性 TTS 分支</strong>：共享同一 LLM 底座 + LoRA，输入 <code>text input + &lt;s&gt;</code>，经 Speech Head（VAE Decoder: \(\mu/\sigma \to \text{reparam} \to \text{MLP} \to \text{Postnet}\)）与 Stop 头自回归输出连续梅尔帧 \(\hat{m}_1, \hat{m}_2\dots\)。
+            </figcaption>
+          </figure>
+
+          <h3>5.1 读懂 Fig. 1(a)：<code>text response (AR)</code> 是什么？</h3>
+          <p>
+            图 1(a) 底部序列分为三段：<code>[m1..mT (mel input)] + [p (prompt)] + [t1, t2, t3... (text response (AR))]</code>。
+            这里的 <code>text response</code> 就是这段音频对应的<strong>“参考答案 / 模型文字回复”</strong>（因为论文不只做 ASR，还涵盖情绪、副语言与 Spoken QA，所以泛称为回复）：
+          </p>
+          <ul>
+            <li><strong>训练期</strong>：它是数据集配好的 <strong>Reference（标准答案）</strong>——ASR 里是真实字幕，情绪识别里是标签，Spoken QA 里是问答答案；交叉熵 \(\mathcal{L}_{\text{CE}}\) 只算在这段回复上（前面的 <code>mel input</code> 和 <code>prompt</code> 只当条件上下文）。</li>
+            <li><strong>推理期</strong>：该段初始为空，由模型看完 <code>mel input + prompt</code> 后逐词<strong>自回归（AR）</strong>吐出预测答案。</li>
+          </ul>
+
+          <h3>5.2 理解侧（真 Encoder-free）的 4 大硬核实验发现</h3>
+          <div class="card-grid-2">
+            <div class="mini-card">
+              <h4>① 黄金甜点：8× 下采样 = 12.5 Hz（提速 1.57×）</h4>
+              <p>系统消融 100 / 50 / 25 / 12.5 Hz 后发现：100 Hz Log-Mel 经 <strong>8× 轻卷积下采样压成 12.5 Hz（80 ms/Patch）</strong>性价比最高——在 OpenASR 和生产级数据上对比重型编码器基线只有极小退化，训练直接<strong>提速 1.57×</strong>；且帧率需对齐初始化底座（Phi-4-MM 原生 12.5 Hz）。</p>
+            </div>
+            <div class="mini-card">
+              <h4>② 多模态底座初始化在低数据下救命</h4>
+              <p>数据受限时，纯文本 LLM 从零硬学“看频谱”极易掉点；从 <strong>Phi-4-MM</strong> 这类多模态检查点初始化（即使扔掉它原来的语音编码器）是保住性能的关键。</p>
+            </div>
+            <div class="mini-card">
+              <h4>③ 逐层 LoRA 冻结揭秘：浅中层自动变成编码器！</h4>
+              <p>冻住顶层 LoRA（如第 28–31 层甚至第 24–31 层）几乎不掉点！这直接证明：<strong>LLM 浅中层自发演化成了“内置隐式语音编码器”</strong>，负责从频谱提炼音素语义；<strong>顶层继续专心干高级语义推理</strong>。</p>
+            </div>
+            <div class="mini-card">
+              <h4>④ 声学-语义权衡（Acoustic-Semantic Trade-off）</h4>
+              <p><strong>赢在副语言与非 ASR 声学</strong>：没被重型 ASR 编码器滤掉细节，情绪、语气、说话人与环境音反超传统方案；<strong>弱在知识型 Spoken QA</strong>：浅中层分神扛声学解码，复杂知识问答仍逊于强编码器锚定方案。</p>
+            </div>
+          </div>
+
+          <h3>5.3 重点解剖 Fig. 1(b)：TTS 生成分支的完整实现与最诚实的结论</h3>
+          <p>
+            为了探索“输入读裸 Mel、输出写裸 Mel”的完全统一建模，作者在<strong>同一个共享 LLM 底座（+ LoRA）</strong>上直接承袭前作 <strong>MELLE</strong> 搭了一条 TTS 分支：
+          </p>
+          <ul>
+            <li><strong>极简发声头结构（精确到层与维度）</strong>：每步 LLM 隐状态 \(h_t \to\) 变分投影 \((\boldsymbol{\mu}_t, \log\boldsymbol{\sigma}_t^2)\) 重参数采样 \(\mathbf{z}_t \to\) <strong>3 层 Residual MLP（隐藏维度 256）</strong> 输出粗梅尔帧 \(\hat{m}_t\) 喂回下一步；整句触发 <strong>Stop Predictor</strong> 后经 <strong>5 层 Conv1D Post-Net</strong> 残差精修，送入预训练 <strong>HiFi-GAN</strong> 还原波形。</li>
+            <li><strong>训练 Loss 与评测</strong>：沿用 MELLE 四项损失（Reconstruction + KL + Flux + Stop-Token）；在 LibriSpeech test-clean 上用 Whisper-large-v3 测 WER、用 UTMOS 测自然度。</li>
+            <li><strong>极其诚实的结论</strong>：概念验证跑通了“无编码器 + 无 RVQ”直接梅尔听说的可行性，但作者直言——<strong>这种 Next-Token VAE 直接连续梅尔发声在音质保真度上依然明显落后于 Latent Diffusion 路线</strong>！</li>
+          </ul>
+
+          <div class="bridge-card">
+            <div class="bridge-label">承上启下 · 演化接力棒（⑤ Mel-LLM → ⑥ Haru-4B）</div>
+            <div class="bridge-title">两块拼图已经明朗：VAE 发声上限打不过扩散（Mel-LLM 证实），但扩散多步采样又太慢（VibeVoice 痛点）——怎么一步跑进实时全双工？</div>
+            <p style="margin-bottom:0;">
+              如果能把 <strong>VibeVoice 的 7.5 Hz 因果连续潜空间</strong>搬到 <strong>边听边说的原生全双工</strong> 上，再把 VibeVoice 那个需要迭代十几步的 4 层扩散头，用前沿流匹配蒸馏技术<strong>压缩成“仅需 1 步采样”</strong>，不就能兼得扩散级高音质与全双工毫秒级延迟了吗？<strong>开源界的 Haru-4B（2026）正是这样做的！</strong>
+            </p>
+          </div>
+        </section>
+
+        <!-- ============================================================== -->
+        <!-- PAPER 6: HARU-4B -->
+        <!-- ============================================================== -->
+        <section id="p6-haru4b" class="chapter">
+          <span class="chapter-badge rose">第 6 篇 · 2026 · higurashi-ai（Apache 2.0 开源）</span>
+          <h2>⑥ Haru-4B：7.5 Hz 单位置三流相加 + MeanFlow 1 步采样原生全双工</h2>
+          <div class="meta-bar">
+            <span><strong>项目</strong>：<a href="https://huggingface.co/higurashi-ai/Haru-4B" target="_blank">higurashi-ai/Haru-4B</a>（基于 Qwen3.5-4B，32 层，2560 维，9 语种 4000 万小时音频预训练）</span>
+            <span><strong>部署门槛</strong>：仅 12 GB 消费级显卡 / Apple Silicon MLX 本地流畅跑通全双工通话</span>
+          </div>
+
+          <figure class="fig-card">
+            <div class="fig-stage">
+              <img src="./assets/figures/haru4b_arch.svg" alt="Haru-4B Official Animated Full-Duplex Architecture" />
+            </div>
+            <figcaption>
+              <span class="fig-tag official">官方动态原图</span>
+              <strong>Haru-4B 官方动态全双工架构图（含帧级动画，点击可放大）</strong>：
+              每 133 ms（7.5 Hz）同步接收一帧用户声音、与模型上帧声音和内心文本（如 <code>EOP</code> → <code>Hi</code>）<strong>相加进入同一 LLM 位置</strong>；单次输出同时分叉出 Text head 与 Speech head（4 层 MeanFlow 1 步采样），结果立即成为下一帧的输入！
+            </figcaption>
+          </figure>
+
+          <h3>6.1 三大核心机制：如何做到“边听边说、随时打断、12 GB 显存实时跑”？</h3>
+          <ol>
+            <li><strong>直接复用 7.5 Hz 因果版 VibeVoice 24 kHz 声学 Tokenizer</strong>：每 3,200 个采样点（133 ms）映射成 <strong>1 个 64 维连续潜向量</strong>——<strong>无离散音频 Token、无独立 Audio Transformer</strong>。</li>
+            <li><strong>单位置三流相加融合（Single-Position Summing）</strong>：
+              每个 133 ms 时钟槽，把 <strong>用户音频 \(u_t\)</strong> + <strong>模型上一帧音频 \(s_{t-1}\)</strong> + <strong>模型内心文本 \(z_{t-1}\)</strong> 各自投影到 2560 维后<strong>逐元素相加，只占 Qwen3.5-4B 的 1 个位置</strong>！
+              <ul>
+                <li>静默倾听时文本流吐 <code>&lt;padding&gt;</code>、开口前吐 <code>&lt;EOP&gt;</code>（end-of-padding）、开口时按块吐词；</li>
+                <li>序列不翻倍、听与说互不阻塞——AI 说话途中若用户强打断，下一槽（133 ms 后）主干立刻从相加向量里看见 \(u_t\)，瞬间切回倾听或自然附和（“mm-hm”）。</li>
+              </ul>
+            </li>
+            <li><strong>4 层 MLP + MeanFlow 单步采样（终结扩散延迟！）</strong>：
+              先用 Flow Matching 训练那 4 层轻量声学头，再通过 <strong>MeanFlow</strong> 直接学习从噪声起点 \(\tau=1\) 到清晰终点 \(r=0\) 的<strong>区间平均速度场</strong> \(u(\mathbf{z}_\tau, r, \tau) = \frac{1}{\tau-r}\int_r^\tau v(\mathbf{z}_s, s)\,ds\)——推理时一步公式 \(\hat{\mathbf{s}}_t = \mathbf{z}_1 - u(\mathbf{z}_1, 0, 1)\)（默认 CFG guidance scale = 1.5）<strong>跑 1 次 4 层小 MLP（~1–2 ms）直接出清晰 64 维音频帧</strong>！
+            </li>
+          </ol>
+
+          <figure class="fig-card">
+            <div class="fig-stage">
+              <img src="./assets/diagrams/four_gen_heads.svg" alt="连续语音输出头四代演进与MeanFlow原理图" />
+            </div>
+            <figcaption>
+              <span class="fig-tag custom">自绘对比图</span>
+              <strong>图 6-1：从 MELLE → KALL-E → VibeVoice → Haru-4B，连续输出头的四代演进，以及 MeanFlow 1 步直达的物理直觉。</strong>
+            </figcaption>
+          </figure>
+
+          <h3>6.2 为什么 VibeVoice 和 Haru-4B 都在疯狂强调 <code>at 7.5 Hz</code>？四大工程意义</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>核心意义</th><th>传统 50–75 Hz（或 8 层 RVQ 600 tok/s）</th><th>7.5 Hz（133.3 ms / 帧）的质变</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><strong>① 上下文长度天花板</strong></td><td>64K 窗口在 600 tok/s 下仅装 &lt;2 分钟（50 Hz 约 21 分钟）</td><td>64K 窗口可装 <strong>2.4 小时（8,738 秒）</strong>！撑起 90 分钟播客与超长通话</td></tr>
+                <tr><td><strong>② 实时全双工算力预算</strong></td><td>50 Hz 每 20 ms 必须跑完一整轮 4B 模型，消费级卡直接卡爆</td><td>每秒只需跑 <strong>7.5 次前向</strong>，KV Cache 省 7–10 倍，Attention 算力省 50–100 倍，<strong>12 GB 显卡/MacBook 轻松本地跑</strong></td></tr>
+                <tr><td><strong>③ 与文字密度 1:1 对齐</strong></td><td>说 1 个字配十几个音频 Token，文本与语音严重失衡</td><td>人类语速 ~4–8 文本 Token/秒 \(\approx\) <strong>7.5 音频 Token/秒</strong>，成就 Haru-4B 单位置三流相加！</td></tr>
+                <tr><td><strong>④ 千万小时预训练效率</strong></td><td>4000 万小时音频总 Token 量天文级</td><td>Token 数直接砍掉近 1 个数量级，且自回归步数短，长句极难漂移</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="sub" style="font-size:0.88rem;color:var(--text-muted);">
+            <em>客观代价：7.5 Hz 锁定了 133.3 ms 单帧物理长度（比 12.5 Hz 的 80 ms 打断粒度略粗），且两端仍紧耦合着 7 级 Causal VibeVoice 神经编解码器。</em>
+          </p>
+
+          <div class="bridge-card">
+            <div class="bridge-label">承上启下 · 演化接力棒（⑥ Haru-4B → ⑦ JEPA 与 Audio/Speech JEPA 家族）</div>
+            <div class="bridge-title">如果想把 Haru-4B 推向真正的“Encoder-free + Decoder-free”，还缺最后一块关键拼图！</div>
+            <p style="margin-bottom:0;">
+              回顾前六篇：如果我们把 Haru-4B 输入侧的 VibeVoice Encoder 换成 Mel-LLM 的 <strong>12.5 Hz 真 Encoder-free 裸梅尔</strong>，立刻会撞上 Mel-LLM 暴露的 <strong>Spoken QA 智商退化</strong>，而且全双工还极度需要<strong>提前预判用户下一秒是否停顿、抢话或情绪转折</strong>。怎么在不外挂重型 Whisper 编码器、也不浪费算力重建用户波形的前提下，让模型练出超强听觉语义与交互预判能力？——答案正是另一条 <strong>100% Decoder-free</strong> 的巨流：<strong>JEPA 与语音 JEPA 家族！</strong>
+            </p>
+          </div>
+        </section>
+
+        <!-- ============================================================== -->
+        <!-- CHAPTER 7: JEPA & AUDIO/SPEECH JEPA FAMILY -->
+        <!-- ============================================================== -->
+        <section id="ch7-jepa" class="chapter">
+          <span class="chapter-badge purple">第 7 章 · 2023 – 2026 · Meta &amp; 语音表征前沿</span>
+          <h2>⑦ JEPA 与 Audio/Speech JEPA 家族：真正的“无解码器（Decoder-free）”隐空间世界模型</h2>
+
+          <div id="jepa-core" class="anchor-target"></div>
+          <h3>7.1 母范式 I-JEPA：为什么坚决不要重建 Decoder？EMA 如何防止表征塌缩？</h3>
+          <p>
+            传统的自监督音频/图像模型（Audio-MAE、Flow-VAE、EnCodec）必须配一个庞大的 <strong>Decoder</strong> 去逐像素、逐采样点重建被遮住的原始信号。Yann LeCun 提出的 <strong>JEPA（Joint-Embedding Predictive Architecture，联合嵌入预测架构）</strong>一针见血地指出：现实世界充满不可预测的高熵随机细节（树叶乱晃、麦克风底噪、毫秒级相位微抖），强迫模型重建这些细节既白费算力又分散语义学习。
+          </p>
+          <p>
+            因此 JEPA 采取<strong>100% Decoder-free 设计</strong>——彻底删掉像素/波形重建解码器，只在抽象的<strong>连续潜空间</strong>里，用“可见上下文的隐向量”去预测“被遮住/未来块的隐向量”！
+          </p>
+
+          <figure class="fig-card">
+            <div class="fig-stage">
+              <img src="./assets/figures/ijepa_fig3.png" alt="I-JEPA Official Architecture Figure 3" />
+            </div>
+            <figcaption>
+              <span class="fig-tag official">论文原图 Fig. 3 · arXiv:2301.08243</span>
+              <strong>I-JEPA 母范式架构</strong>：Context Encoder \(f_\theta\) 只看可见上下文块；Predictor \(g_\phi\) 结合目标块位置提示在纯隐空间预测多个目标块表征；Target Encoder \(f_{\bar{\theta}}\) 看完整输入生成目标隐向量并计算隐空间 \(L_2\) 损失——全程零重建解码器！
+            </figcaption>
+          </figure>
+
+          <p>
+            <strong>最关键的防塌缩机制（EMA + Stop-Gradient）</strong>：如果没有重建 Loss，学生和教师都正常反传，两方会立刻合谋输出全 `0` 向量（`0 - 0 = 0` 作弊塌缩）。JEPA 切断 Target Encoder 的所有梯度（<code>torch.no_grad()</code>），让它的权重仅按<strong>指数移动平均（EMA）</strong>缓慢追随学生：\(\bar{\theta} \leftarrow m\bar{\theta} + (1-m)\theta\;(m\approx 0.996)\)。学生不断追赶“更稳重的滞后版自己”，既绝不塌缩，又自然滤掉不可预测的底层噪声！
+          </p>
+
+          <div class="code-wrap">
+            <div class="code-header">
+              <span>PyTorch 核心伪代码 · JEPA 100% Decoder-free 隐空间预测 + EMA 更新</span>
+              <button class="copy-btn" type="button">复制代码</button>
+            </div>
+            <pre><code># 1. 教师枝（EMA，严格 Stop-Gradient！）看完整音频，抽出被遮住/未来块的真实隐向量
+with torch.no_grad():
+    y_target = target_encoder(all_audio_patches)[:, target_indices, :]  # [B, T_tgt, D]
+
+# 2. 学生枝只看可见上下文块（如前 2 秒语音）
+s_ctx = context_encoder(visible_context_patches)                        # [B, T_vis, D]
+
+# 3. 轻量 Predictor 结合“要猜哪一秒”的位置提示，在纯隐空间直接预测未来/目标表征
+s_pred = predictor(s_ctx, target_pos_tokens)                            # [B, T_tgt, D]
+
+# 4. 纯隐空间 L2 Loss（无词表 Softmax，无任何像素/波形 Decoder！）
+loss_jepa = F.mse_loss(s_pred, y_target)
+optimizer.zero_grad(); loss_jepa.backward(); optimizer.step()
+
+# 5. Target Encoder 权重按 EMA 缓慢追随学生，彻底杜绝塌缩
+for p_ctx, p_tgt in zip(context_encoder.parameters(), target_encoder.parameters()):
+    p_tgt.data.mul_(0.996).add_(p_ctx.data, alpha=0.004)</code></pre>
+          </div>
+
+          <div id="jepa-audio" class="anchor-target"></div>
+          <h3>7.2 Audio / Speech JEPA 专项论文逐篇梳理（从频谱到原始波形再到 LLM Tokenizer）</h3>
+
+          <h4>① A-JEPA（2023.11 · <code>arXiv:2311.15830</code>）—— 首次把 JEPA 搬上音频梅尔频谱</h4>
+          <p>
+            <em>A-JEPA: Joint-Embedding Predictive Architecture Can Listen</em> 将 I-JEPA 引入音频梅尔频谱，采用 ViT 骨干并设计了<strong>课程式时频掩码策略（Curriculum Time-Frequency Masking）</strong>：训练初期用随机块掩码，逐步退火过渡到类似 SpecAugment 的结构化时间/频率条带掩码，迫使模型同时学会跨越静音/噪音补全语义和跨频带补全谐波。
+          </p>
+
+          <div class="fig-grid-2">
+            <figure class="fig-card">
+              <div class="fig-stage">
+                <img src="./assets/figures/ajepa_fig1.png" alt="A-JEPA Official Figure 1" />
+              </div>
+              <figcaption>
+                <span class="fig-tag official">论文原图 Fig. 1 · arXiv:2311.15830</span>
+                <strong>A-JEPA 架构总览</strong>：将 I-JEPA 的图像块替换为 Log-Mel 频谱时频块，通过 Context / EMA Target Encoder 与 Predictor 在隐空间做 \(L_2\) 对齐。
+              </figcaption>
+            </figure>
+            <figure class="fig-card">
+              <div class="fig-stage">
+                <img src="./assets/figures/audio_jepa_fig1.png" alt="Audio-JEPA Official Figure 1" />
+              </div>
+              <figcaption>
+                <span class="fig-tag official">论文原图 Fig. 1 · arXiv:2507.02915</span>
+                <strong>Audio-JEPA 架构</strong>：极简纯随机 Patch 掩码（无手工课程调参），清晰标注了 <code>[M]+PE</code>、Stop-Gradient 与 EMA 路径。
+              </figcaption>
+            </figure>
+          </div>
+
+          <h4>② Audio-JEPA（2025.07 · <code>arXiv:2507.02915</code>）—— 极简纯随机掩码 + 超高数据效率</h4>
+          <p>
+            <em>Audio-JEPA: Joint-Embedding Predictive Architecture for Audio Representation Learning</em> 摒弃了复杂手工掩码退火，坚持最纯粹的<strong>梅尔频谱随机块掩码</strong>，在涵盖语音、音乐与环境声的 <strong>X-ARES</strong> 综合评测集上，<strong>仅用不到 wav2vec 2.0 / data2vec 五分之一的训练数据</strong>且几乎零超参微调，即取得媲美甚至超越传统对比学习/重型自监督模型的通用表征！
+          </p>
+
+          <h4>③ WavJEPA（2025.09 · <code>arXiv:2509.23238</code>）—— 跳过梅尔谱，直接吃“原始波形”的 JEPA！</h4>
+          <p>
+            <em>WavJEPA: Semantic learning unlocks robust audio foundation models for raw waveforms</em> 针对梅尔频谱丢弃相位、引入 STFT 窗口延迟的短板，直接将 JEPA 推向<strong>时域原始波形</strong>（并拓展出多通道抗噪抗混响版本 <strong>WavJEPA-Nat</strong>）：输入波形经轻量波形编码器变成时域 Embedding，在自然含噪含混响声学场景中靠隐空间预测自动学会极强抗噪语义表征（在 HEAR / ARCH 基准上刷新 SOTA）——<strong>其抗混响、抗回声思路对真实外放全双工极具启发！</strong>
+          </p>
+
+          <div class="fig-grid-2">
+            <figure class="fig-card">
+              <div class="fig-stage">
+                <img src="./assets/figures/wavjepa_fig4.png" alt="WavJEPA Official Figure 4" />
+              </div>
+              <figcaption>
+                <span class="fig-tag official">论文原图 Fig. 4 · arXiv:2509.23238</span>
+                <strong>WavJEPA-Nat 原始波形多通道 JEPA</strong>：直接输入时域波形 \(x_1(t), x_2(t)\)，在噪声和混响环境下通过冻结 EMA Target Encoder \(E(w)\) 与 Predictor \(P(c)\) 学习鲁棒语义表征。
+              </figcaption>
+            </figure>
+            <figure class="fig-card">
+              <div class="fig-stage">
+                <img src="./assets/figures/jepa_tokenizer_fig1.png" alt="JEPA as a Neural Tokenizer Figure 1" />
+              </div>
+              <figcaption>
+                <span class="fig-tag official">论文原图 Fig. 1 · arXiv:2512.07168</span>
+                <strong>JEPA as a Neural Tokenizer（阶段 1 预训练）</strong>：Online Encoder（绿色可训）+ Predictor + Target Encoder（紫色 EMA）+ Binary Mask，100% Decoder-free 训出强语义后再压到 ~2.5 Hz 喂给 LLM！
+              </figcaption>
+            </figure>
+          </div>
+
+          <h4>④ JEPA as a Neural Tokenizer（2025.12 · <code>arXiv:2512.07168</code>）—— 直接把 Decoder-free JEPA 接入 LLM！</h4>
+          <p>
+            该工作明确提出<strong>把“语义学习”与“波形重建”彻底解耦</strong>：
+          </p>
+          <ul>
+            <li><strong>Stage 1（纯 Decoder-free JEPA 预训练）</strong>：直接从波形出发，不带任何波形解码器，通过隐空间 MSE 预测练出极抗噪的语音语义编码器；</li>
+            <li><strong>Stage 2（极低帧率 LLM 对接）</strong>：在预训练好的 JEPA 编码器上叠加 <strong>密度自适应注意力机制（DAAM）+ 有限标量量化（FSQ）</strong>，将语音压到惊人的 <strong>~2.5 Hz 超低帧率语义表征</strong>，让下游 LLM 处理长音频几乎零压力！</li>
+          </ul>
+
+          <h4>⑤ 2026 前沿演进：S-JEPA / GLaS-JEPA / AV-JEPA（甚至开始摆脱 EMA 双网络！）</h4>
+          <ul>
+            <li><strong>S-JEPA (<code>2606.19398</code>) &amp; GMM-Anchored JEPA (<code>2602.09040</code>)</strong>：用高斯混合模型（GMM）软后验分布作为语音隐空间锚点防塌缩，免去繁琐的离线 k-means 重聚类（对比 HuBERT）。</li>
+            <li><strong>GLaS-JEPA (<code>2609.37798</code>) &amp; LeJEPA / AV-JEPA</strong>：引入数学可证明的高斯各向同性正则化（如 SIGReg），在音视频/语音跨模态学习中<strong>连 EMA 教师网络和负样本对比都省掉了</strong>，走向极简单一前向的纯 Decoder-free 表征学习！</li>
+          </ul>
+
+          <div id="jepa-vs-flowvae" class="anchor-target"></div>
+          <h3>7.3 深度辨析：KALL-E 的 Flow-VAE 与 JEPA，为什么形似却“目的截然相反”？</h3>
+          <p>
+            两者都在<strong>连续潜空间里做预测、都拒绝 VQ 离散化</strong>，但对 <code>fine-grained acoustic variation</code>（细粒度声学细节）的态度正好是镜面相反：
+          </p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>对比维度</th><th>KALL-E 的 Flow-VAE / VibeVoice 的 \(\sigma\)-VAE</th><th>JEPA / Audio-JEPA / WavJEPA</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><strong>核心使命</strong></td><td><strong>开口发声（Generative）</strong>：必须能无损还原 24 kHz 波形</td><td><strong>听懂与预判（World Model）</strong>：专攻高层语义、抗噪与动态推演</td></tr>
+                <tr><td><strong>对待细粒度声学细节</strong></td><td><strong>拼命留住！</strong> 呼吸、唇齿音、音色抖动、混响缺一不可</td><td><strong>主动滤掉！</strong> 刻意丢弃不可预测的底层噪点与毫秒级相位抖动</td></tr>
+                <tr><td><strong>有没有波形 Decoder？</strong></td><td><strong>必须有！</strong> 靠波形/频谱/GAN 重建 Loss 训出且靠它播音</td><td><strong>100% Decoder-free！</strong> 坚决不挂任何重建解码器</td></tr>
+                <tr><td><strong>防塌缩靠什么？</strong></td><td>靠波形重建误差（全输出 0 会导致重建 Loss 爆炸）</td><td>靠 <strong>EMA 教师 + Stop-Gradient</strong>（或最新高斯正则 SIGReg）</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- ============================================================== -->
+        <!-- CHAPTER 8: MASTER SYNTHESIS & JEPA-DUPLEX BLUEPRINT -->
+        <!-- ============================================================== -->
+        <section id="ch8-synthesis" class="chapter">
+          <span class="chapter-badge">第 8 章 · 全篇收束与原创架构蓝图</span>
+          <h2>⑧ 七大范式全景总表 + JEPA 与你想做的“Encoder-free + Decoder-free 全双工”终极结合</h2>
+
+          <h3>8.1 七大核心范式 10 维度全景对照总表</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>维度</th>
+                  <th>MELLE (24.07)</th>
+                  <th>Transfusion (24.08)</th>
+                  <th>KALL-E (24.12)</th>
+                  <th>VibeVoice (25.08)</th>
+                  <th>Mel-LLM (26.06)</th>
+                  <th>Haru-4B (2026)</th>
+                  <th>JEPA / 语音 JEPA</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td><strong>出处</strong></td><td>Microsoft &amp; CUHK</td><td>Meta AI</td><td>西工大 ASLP</td><td>Microsoft</td><td>Microsoft CoreAI</td><td>higurashi-ai (开源)</td><td>Meta &amp; 语音界</td></tr>
+                <tr><td><strong>核心任务</strong></td><td>Zero-shot TTS</td><td>图文理解 + 生成</td><td>Zero-shot TTS</td><td>90min 播客 / 流式 / ASR</td><td>Encoder-free ASR + TTS</td><td><strong>原生全双工对话</strong></td><td>自监督表征 / 世界模型</td></tr>
+                <tr><td><strong>输入声学接口</strong></td><td>Mel + Dropout PreNet</td><td>Linear / U-Net Patch</td><td>Flow-VAE 潜变量</td><td>7.5Hz 声学+语义双路</td><td><strong>12.5Hz 裸 Mel Patch</strong></td><td>7.5Hz 因果 VibeVoice</td><td>Mel 块 / 原始波形</td></tr>
+                <tr><td><strong>真 Encoder-free?</strong></td><td>仅提示侧无音色编码器</td><td>Linear 近似 / U-Net 否</td><td>否（Flow-VAE）</td><td>否（7级双 Tokenizer）</td><td><strong>是（100% 去编码器）</strong></td><td>否（VibeVoice Enc）</td><td>否（它专训强编码器）</td></tr>
+                <tr><td><strong>核心主干</strong></td><td>单阶段 Decoder-only</td><td>混合掩码共享主干</td><td>单阶段 Decoder-only</td><td>Qwen2.5 等 LLM</td><td>Phi-4-MM + LoRA</td><td><strong>Qwen3.5-4B (三流相加)</strong></td><td>Context + EMA Target + Predictor</td></tr>
+                <tr><td><strong>输出生成头</strong></td><td>高斯 VAE + PostNet</td><td>主干块内双向扩散</td><td>分布头（纯 KL）</td><td><strong>4 层逐帧扩散头</strong></td><td>3层256维 VAE + 5层Conv1D</td><td><strong>4层 MLP + MeanFlow 1步</strong></td><td><strong>无重建解码器</strong></td></tr>
+                <tr><td><strong>尾部波形还原</strong></td><td>Vocoder</td><td>图像 VAE Dec</td><td>Flow-VAE Dec</td><td>Causal VibeVoice Dec</td><td>HiFi-GAN</td><td>Causal VibeVoice Dec</td><td><strong>无（不能直接发声）</strong></td></tr>
+                <tr><td><strong>声学帧率</strong></td><td>~80Hz（\(r\) 合并）</td><td>—</td><td><strong>12.5 Hz</strong></td><td><strong>7.5 Hz</strong> (3200×)</td><td><strong>12.5 Hz</strong> (8×)</td><td><strong>7.5 Hz</strong> (64维)</td><td>可低至 ~2.5 Hz</td></tr>
+                <tr><td><strong>核心损失</strong></td><td>Reg + 锚定KL + Flux + Stop</td><td>\(\mathcal{L}_{\text{LM}}+\lambda\mathcal{L}_{\text{DDPM}}\)</td><td><strong>纯 KL + Stop</strong></td><td>CE + 逐帧 Diffusion</td><td>ASR: CE; TTS: MELLE四项</td><td>CE + Flow / MeanFlow</td><td><strong>纯隐空间 L2 (+EMA)</strong></td></tr>
+                <tr><td><strong>全双工拼图角色</strong></td><td>证明单主干连续发声</td><td>确立混合单主干母范式</td><td>极简 KL 连续分布思路</td><td>7.5Hz \(\sigma\)-VAE + 扩散头</td><td><strong>前端去编码器蓝本</strong></td><td><strong>三流相加 + MeanFlow 1步蓝本</strong></td><td><strong>左脑纯 Decoder-free 预判引擎</strong></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div id="two-decoder-free" class="anchor-target"></div>
+          <h3>8.2 最关键的架构思辨：JEPA 和你想做的“Decoder-free 全双工”到底是什么关系？</h3>
+          <div class="callout rose">
+            <div class="callout-title">一剂极其重要的“清醒药”：全双工里存在两种截然不同的 “Decoder-free”！</div>
+            <p style="margin-bottom:8px;">
+              你觉得“JEPA 也属于我想要的 Decoder-free”——<strong>这个直觉非常精准，但必须把左右脑分工切清，否则在全双工落地时会陷入死胡同：</strong>
+            </p>
+            <ul style="margin-bottom:0;">
+              <li><strong>左脑 · 理解与未来预判侧的 Decoder-free（JEPA 的绝对主场）</strong>：全双工 AI 听用户说话、抗噪音混响、判断用户是“停顿思考”还是“讲完了”、提前 100–300 ms 预判用户马上要打断，<strong>根本不需要把用户的语音重建回波形！</strong> 把因果 JEPA 嵌入 Encoder-free 主干的浅中层，就能在<strong>零重建解码器、零外部 Whisper 教师、推理零额外开销</strong>的前提下，彻底治愈 Mel-LLM 的 Spoken QA 智商短板，并赋予全双工原生的<strong>交互世界模型（Turn-Taking World Model）</strong>！</li>
+              <li><strong>右脑 · 开口发声侧的 Decoder-free（JEPA 干不了，必须靠 MeanFlow + 轻量/确定性出口！）</strong>：人类耳朵听不懂 JEPA 丢掉相位和细节后的抽象向量——<strong>只要全双工 AI 需要开口说话，出口就必须还原回 24 kHz 连续声波</strong>！因此右脑必须由 <strong>Haru-4B 式的 4 层 MeanFlow 单步发声头</strong> 接管（稳健路线配 2–5M 极轻因果流式 Vocoder；极致 0 神经编解码路线则让 MeanFlow 直接预测<strong>因果复数 STFT / MDCT Patch</strong>，经纯数学确定性 <strong>iSTFT / iMDCT</strong> 零参数播音！）。</li>
+            </ul>
+          </div>
+
+          <div id="blueprint" class="anchor-target"></div>
+          <h3>8.3 终极架构蓝图：JEPA-Duplex（真 Encoder-free + 双重 Decoder-free 全双工）</h3>
+
+          <figure class="fig-card">
+            <div class="fig-stage">
+              <img src="./assets/diagrams/jepa_duplex_blueprint.svg" alt="JEPA-Duplex 终极架构蓝图" />
+            </div>
+            <figcaption>
+              <span class="fig-tag custom">终极架构蓝图</span>
+              <strong>图 8-1：JEPA-Duplex 全双工架构设计。</strong>
+              融合了 <strong>Mel-LLM</strong>（12.5 Hz 因果裸频谱，零神经编码器 + 浅层原生神经回声消除）、<strong>JEPA</strong>（浅中层 EMA 自监督未来隐状态预判，纯 Decoder-free 且推理期零开销扔掉）、<strong>MoT 模态解耦 FFN</strong>（保护顶层 Spoken QA 智商）以及 <strong>Haru-4B</strong>（单位置三流相加 + 静音门控跳过采样 + 4 层 MeanFlow 1 步发声头）。
+            </figcaption>
+          </figure>
+
+          <h3>8.4 四阶段渐进训练路线（直接联合训必崩，必须分步内化！）</h3>
+          <ol>
+            <li><strong>Stage 1 · 听觉与世界模型内化（Mel-LLM + 因果 JEPA）</strong>：冻结顶层文本 FFN，开放 <code>Linear_user</code> 与浅中层声学 FFN；在流式 ASR + 副语言理解的基础上叠加<strong>浅中层因果 JEPA 未来预测损失（EMA 自身浅中层预测未来 1~4 槽表征）</strong>，把无编码器浅中层自我驯化成强抗噪听觉大脑。</li>
+            <li><strong>Stage 2 · 极速连续发声内化（MeanFlow 1 步头）</strong>：接入 <code>Linear_sys</code> 与 4 层 MeanFlow MLP Head，在流式 TTS 与长音频续写数据上训练；加入 <strong>Diffusion Forcing（带噪历史反馈）</strong> 与多分辨率频谱感知损失，彻底杜绝长对话漂移。</li>
+            <li><strong>Stage 3 · 全双工三流交互与原生 AEC 联合微调</strong>：开启完整 12.5 Hz（80 ms）三流单位置相加，在真实双人对话 + 合成打断/抢话/附和（backchannel）+ 房间冲激响应（RIR）模拟扬声器回声混合数据上联训，同时保留因果 JEPA 分支强化打断预判；<strong>训练结束后扔掉 EMA Target Branch 与 Predictor（推理零开销！）</strong>。</li>
+            <li><strong>Stage 4 · 交互策略对齐（可选 RL / DPO）</strong>：针对打断灵敏度（过敏感 vs 迟钝）、响应首包延迟与语义连贯性构造偏好数据，仅微调内心文本/门控策略头，不损伤 Stage 2 练稳的声学音质。</li>
+          </ol>
+
+          <h3>8.5 四个立即可开题的高价值研究与消融课题</h3>
+          <div class="card-grid-2">
+            <div class="mini-card">
+              <h4>课题 1：Haru-4B 前端真“去编码器化”消融</h4>
+              <p>以开源 Haru-4B 为基线，将输入侧 7.5 Hz Causal VibeVoice Encoder 替换为 Mel-LLM 严格因果 <strong>12.5 Hz 裸频谱 Patch</strong>。量化验证：① 打断延迟能否从 133 ms 压低到 80 ms；② 浅层直见未压缩的用户频谱与自声频谱，能否原生涌现<strong>神经回声消除（Neural AEC）</strong>与更灵敏的笑声/抢话检测。</p>
+            </div>
+            <div class="mini-card">
+              <h4>课题 2（核心创新）：JEPA-Duplex 替代外部 Whisper 蒸馏</h4>
+              <p>用<strong>浅中层因果 JEPA（EMA 自监督未来预判）</strong>替代外挂 Whisper/WavLM 的 REPA 蒸馏——100% Decoder-free、零外部编码器依赖、推理零开销。验证它能否一箭双雕：① 拉回 Mel-LLM 的 <strong>Spoken QA 智商</strong>；② 提前 100–300 ms 预判话轮切换与打断！</p>
+            </div>
+            <div class="mini-card">
+              <h4>课题 3：MoT 模态解耦 FFN 保护顶层智商</h4>
+              <p>基于 Mel-LLM 的逐层 LoRA 冻结规律，系统对比“全参数共享 vs 共享 Attention + 独立声学/文本 FFN（MoT）”在复杂知识口语问答、指令遵循与长程全双工闲聊中的智商保持率。</p>
+            </div>
+            <div class="mini-card">
+              <h4>课题 4：MeanFlow 直出“因果复数 STFT + 确定性 iSTFT”</h4>
+              <p>把 <strong>MELLE → Mel-LLM → VibeVoice → Haru-4B</strong> 推向最终终点：让 4 层 MeanFlow 单步头直接预测<strong>非对称窗因果复数 STFT / MDCT Patch</strong>，经纯数学零参数 <strong>iSTFT</strong> 播音，实测 100% 无神经编码器 + 无神经解码器/声码器的全双工音质底线。</p>
+            </div>
+          </div>
+
+          <footer class="report-footer">
+            <p>
+              <strong>Encoder-free &amp; Decoder-free 全双工语音大模型深度研读报告</strong> · 整合 MELLE / Transfusion / KALL-E / VibeVoice / Mel-LLM / Haru-4B / JEPA 语音家族<br/>
+              所有论文原图均取自对应 arXiv 官方论文与开源项目仓库并标明出处；自绘矢量图均为原创总结。
+            </p>
+          </footer>
+        </section>
+
+      </div>
+    </main>
+  </div>
+
+  <!-- Fullscreen Lightbox -->
+  <div id="lightbox" role="dialog" aria-modal="true" aria-label="图片放大预览">
+    <div id="lightbox-inner">
+      <img id="lightbox-img" src="" alt="" />
+      <div id="lightbox-cap"></div>
+    </div>
+  </div>
+
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"
+    onload="renderMathInElement(document.body, {delimiters: [{left: '$$', right: '$$', display: true}, {left: '\\(', right: '\\)', display: false}], throwOnError: false});"></script>
+  <script src="./assets/app.js"></script>
+</body>
+</html>

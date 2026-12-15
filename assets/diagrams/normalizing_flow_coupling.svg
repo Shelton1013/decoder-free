@@ -1,0 +1,128 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 410" width="1080" height="410">
+
+  <style>
+    .bg { fill: #f8fafc; }
+    .card { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; }
+    .title { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 16px; font-weight: 700; fill: #0f172a; }
+    .sub { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 12px; fill: #475569; }
+    .lbl { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 13px; font-weight: 700; fill: #0f172a; }
+    .txt { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 11.5px; fill: #334155; }
+    .sm { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 10.5px; fill: #64748b; }
+    .badge { font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; font-size: 10px; font-weight: 700; }
+    .arrow { fill: none; stroke: #475569; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .arrow-accent { fill: none; stroke: #2563eb; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .arrow-purple { fill: none; stroke: #7c3aed; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .arrow-dash { fill: none; stroke: #64748b; stroke-width: 1.6; stroke-dasharray: 5 4; stroke-linecap: round; }
+  </style>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#7c3aed"/>
+    </marker>
+    <marker id="arr-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d97706"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1080" height="410" rx="16"/>
+  <text class="title" x="28" y="34">Normalizing Flow 核心实现：Affine Coupling Layer（仿射耦合层）为何 100% 精确可逆？</text>
+  <text class="sub" x="28" y="55">KALL-E 的 Flow-VAE（及 VITS）的底层基石：把通道拦腰切两半，一半不动、用来通过任意复杂网络 NN 调教另一半，再交替翻面叠加 4~8 层</text>
+
+  <!-- LEFT: Forward -->
+  <rect class="card" x="24" y="74" width="490" height="312" rx="12"/>
+  <text class="badge" x="42" y="98" fill="#1d4ed8">正向变换 Forward：x → y（训练/编码方向）</text>
+
+  <!-- x split -->
+  <rect x="48" y="118" width="90" height="38" rx="8" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
+  <text class="lbl" x="93" y="142" text-anchor="middle">x_a (前32维)</text>
+
+  <rect x="48" y="220" width="90" height="38" rx="8" fill="#fef3c7" stroke="#d97706" stroke-width="1.5"/>
+  <text class="lbl" x="93" y="244" text-anchor="middle">x_b (后32维)</text>
+
+  <!-- straight pass x_a -> y_a -->
+  <path class="arrow-accent" d="M 138 137 L 392 137" marker-end="url(#arr-blue)"/>
+  <text class="sm" x="265" y="128" text-anchor="middle" fill="#1d4ed8">原封不动直接抄过去 (y_a = x_a)</text>
+
+  <!-- branch down to NN -->
+  <circle cx="205" cy="137" r="4" fill="#2563eb"/>
+  <path class="arrow-accent" d="M 205 137 L 205 170" marker-end="url(#arr-blue)"/>
+  <rect x="155" y="174" width="110" height="38" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.6"/>
+  <text class="lbl" x="210" y="192" text-anchor="middle">任意网络 NN</text>
+  <text class="sm" x="210" y="206" text-anchor="middle">(MLP/WaveNet)</text>
+
+  <path class="arrow-purple" d="M 265 193 L 315 193 L 315 216" marker-end="url(#arr-purple)"/>
+  <text class="sm" x="328" y="188" fill="#6d28d9">(log s, t)</text>
+
+  <!-- affine op -->
+  <rect x="260" y="220" width="112" height="38" rx="19" fill="#ecfdf5" stroke="#059669" stroke-width="1.6"/>
+  <text font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#047857" x="316" y="243" text-anchor="middle">x_b·exp(s) + t</text>
+
+  <path class="arrow" d="M 138 239 L 256 239" marker-end="url(#arr)"/>
+  <path class="arrow" d="M 372 239 L 392 239" marker-end="url(#arr)"/>
+
+  <!-- y outputs -->
+  <rect x="396" y="118" width="96" height="38" rx="8" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
+  <text class="lbl" x="444" y="142" text-anchor="middle">y_a (= x_a)</text>
+
+  <rect x="396" y="220" width="96" height="38" rx="8" fill="#d1fae5" stroke="#059669" stroke-width="1.5"/>
+  <text class="lbl" x="444" y="244" text-anchor="middle">y_b (已变换)</text>
+
+  <!-- Jacobian Box -->
+  <rect x="44" y="280" width="450" height="88" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text class="lbl" x="60" y="302">为什么雅可比行列式 1 行算完？</text>
+  <text class="txt" x="60" y="324">J = [ I ,  0  ;  ∂y_b/∂x_a ,  diag(exp(log s)) ]  ← 完美下三角矩阵！</text>
+  <text class="txt" x="60" y="346" fill="#047857" font-weight="700">log |det J| = sum(log s)   →  复杂度从 O(D³) 降到 O(D)！</text>
+
+  <!-- RIGHT: Inverse -->
+  <rect class="card" x="536" y="74" width="520" height="312" rx="12"/>
+  <text class="badge" x="554" y="98" fill="#047857">逆向还原 Inverse：y → x（推理/发声方向 · 100% 精确无损）</text>
+
+  <!-- y inputs -->
+  <rect x="558" y="118" width="90" height="38" rx="8" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
+  <text class="lbl" x="603" y="142" text-anchor="middle">y_a</text>
+
+  <rect x="558" y="220" width="90" height="38" rx="8" fill="#d1fae5" stroke="#059669" stroke-width="1.5"/>
+  <text class="lbl" x="603" y="244" text-anchor="middle">y_b</text>
+
+  <!-- straight pass y_a -> x_a -->
+  <path class="arrow-accent" d="M 648 137 L 930 137" marker-end="url(#arr-blue)"/>
+  <text class="sm" x="789" y="128" text-anchor="middle" fill="#1d4ed8">① 直接拿回 x_a (= y_a)</text>
+
+  <!-- branch down to SAME NN -->
+  <circle cx="720" cy="137" r="4" fill="#2563eb"/>
+  <path class="arrow-accent" d="M 720 137 L 720 170" marker-end="url(#arr-blue)"/>
+  <rect x="665" y="174" width="122" height="38" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.6"/>
+  <text class="lbl" x="726" y="192" text-anchor="middle">同一个网络 NN</text>
+  <text class="sm" x="726" y="206" text-anchor="middle">② 算出完全一样的(s,t)</text>
+
+  <path class="arrow-purple" d="M 787 193 L 842 193 L 842 216" marker-end="url(#arr-purple)"/>
+
+  <!-- inverse affine op -->
+  <rect x="772" y="220" width="142" height="38" rx="19" fill="#fef3c7" stroke="#d97706" stroke-width="1.6"/>
+  <text font-family="ui-monospace, monospace" font-size="11.5" font-weight="700" fill="#b45309" x="843" y="243" text-anchor="middle">(y_b - t)·exp(-s)</text>
+
+  <path class="arrow" d="M 648 239 L 768 239" marker-end="url(#arr)"/>
+  <path class="arrow" d="M 914 239 L 930 239" marker-end="url(#arr)"/>
+
+  <!-- x outputs -->
+  <rect x="934" y="118" width="102" height="38" rx="8" fill="#dbeafe" stroke="#2563eb" stroke-width="1.5"/>
+  <text class="lbl" x="985" y="142" text-anchor="middle">精确还原 x_a</text>
+
+  <rect x="934" y="220" width="102" height="38" rx="8" fill="#fef3c7" stroke="#d97706" stroke-width="1.5"/>
+  <text class="lbl" x="985" y="244" text-anchor="middle">精确还原 x_b</text>
+
+  <!-- Flip stack note -->
+  <rect x="556" y="280" width="480" height="88" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text class="lbl" x="572" y="302">多层交替翻面（Flip）+ 零迭代极速推理</text>
+  <text class="txt" x="572" y="324">• 每过 1 层把前后两半对调（Flip），叠 4~8 层让全部 64 维都被充分变换；</text>
+  <text class="txt" x="572" y="346">• 注意区分：Flow-VAE 的 Flow 是<tspan font-weight="700" fill="#7c3aed">可逆确定性层（1次前向）</tspan>，不是扩散多步去噪！</text>
+</svg>

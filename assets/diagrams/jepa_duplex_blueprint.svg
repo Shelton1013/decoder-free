@@ -1,0 +1,122 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 560" width="1080" height="560">
+
+  <style>
+    .bg { fill: #f8fafc; }
+    .card { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; }
+    .title { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 16px; font-weight: 700; fill: #0f172a; }
+    .sub { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 12px; fill: #475569; }
+    .lbl { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 13px; font-weight: 700; fill: #0f172a; }
+    .txt { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 11.5px; fill: #334155; }
+    .sm { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 10.5px; fill: #64748b; }
+    .badge { font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; font-size: 10px; font-weight: 700; }
+    .arrow { fill: none; stroke: #475569; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .arrow-accent { fill: none; stroke: #2563eb; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .arrow-purple { fill: none; stroke: #7c3aed; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .arrow-dash { fill: none; stroke: #64748b; stroke-width: 1.6; stroke-dasharray: 5 4; stroke-linecap: round; }
+  </style>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#7c3aed"/>
+    </marker>
+    <marker id="arr-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d97706"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1080" height="560" rx="16"/>
+  <text class="title" x="28" y="34">终极研究蓝图：JEPA-Duplex（真 Encoder-free + 双重 Decoder-free 全双工语音大模型）</text>
+  <text class="sub" x="28" y="55">融合 Mel-LLM（前端去编码器）+ JEPA（左脑自监督 Decoder-free 未来预判）+ Haru-4B（单位置三流 + MeanFlow 单步发声）</text>
+
+  <!-- Zone 1: Inputs (Left) -->
+  <rect x="24" y="80" width="236" height="330" rx="12" fill="#ffffff" stroke="#f59e0b" stroke-width="1.8"/>
+  <text class="badge" x="40" y="102" fill="#b45309">① 真 Encoder-free 输入（借鉴 Mel-LLM）</text>
+
+  <rect x="40" y="118" width="204" height="74" rx="10" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4"/>
+  <text class="lbl" x="52" y="140">用户实时流 u_t (80ms)</text>
+  <text class="txt" x="52" y="159">因果 STFT / Mel Patchify</text>
+  <text class="sm" x="52" y="177">12.5 Hz · 零前瞻 · 零神经编码器</text>
+
+  <rect x="40" y="210" width="204" height="70" rx="10" fill="#fdf2f8" stroke="#ec4899" stroke-width="1.4"/>
+  <text class="lbl" x="52" y="232">系统上槽反馈 s_(t-1)</text>
+  <text class="txt" x="52" y="251">独立投影 W_sys（防自声回声）</text>
+  <text class="sm" x="52" y="268">浅层原生实现神经回声消除 AEC</text>
+
+  <rect x="40" y="298" width="204" height="70" rx="10" fill="#ecfdf5" stroke="#10b981" stroke-width="1.4"/>
+  <text class="lbl" x="52" y="320">内心文本/门控流 z_(t-1)</text>
+  <text class="txt" x="52" y="339">&lt;pad&gt; / &lt;EOP&gt; / 流式子词</text>
+  <text class="sm" x="52" y="356">锚定语言逻辑，静音槽跳过采样</text>
+
+  <text class="sm" x="142" y="396" text-anchor="middle">三路各自独立线性投影至 d_model</text>
+
+  <!-- Plus circle -->
+  <circle cx="294" cy="245" r="18" fill="#0f172a"/>
+  <text font-family="Inter, sans-serif" font-size="20" font-weight="700" fill="#ffffff" x="294" y="252" text-anchor="middle">+</text>
+  <text class="sm" x="294" y="280" text-anchor="middle">单位置相加</text>
+  <text class="sm" x="294" y="294" text-anchor="middle">(Haru-4B)</text>
+
+  <path class="arrow" d="M 244 155 L 278 232" marker-end="url(#arr)"/>
+  <path class="arrow" d="M 244 245 L 274 245" marker-end="url(#arr)"/>
+  <path class="arrow" d="M 244 333 L 278 258" marker-end="url(#arr)"/>
+
+  <!-- Zone 2: Unified Backbone (Center) -->
+  <path class="arrow-accent" d="M 312 245 L 342 245" marker-end="url(#arr-blue)"/>
+
+  <rect x="346" y="106" width="290" height="278" rx="14" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+  <text class="badge" x="364" y="130" fill="#1d4ed8">② 统一因果主干 + MoT 模态解耦</text>
+  <text class="lbl" x="364" y="152">Unified Causal Transformer (32L)</text>
+
+  <rect x="364" y="168" width="254" height="58" rx="9" fill="#ffffff" stroke="#93c5fd" stroke-width="1.3"/>
+  <text class="lbl" x="491" y="190" text-anchor="middle">顶层 (L24~L32)：高层语义推理</text>
+  <text class="sm" x="491" y="210" text-anchor="middle">文本 FFN 独立保护 Spoken QA 世界知识</text>
+
+  <rect x="364" y="238" width="254" height="58" rx="9" fill="#ffffff" stroke="#818cf8" stroke-width="1.3"/>
+  <text class="lbl" x="491" y="260" text-anchor="middle">浅中层 (L1~L23)：隐式语音感知</text>
+  <text class="sm" x="491" y="280" text-anchor="middle">共享 Attention（听-说交互）+ 声学 FFN</text>
+
+  <rect x="364" y="308" width="254" height="60" rx="9" fill="#e0e7ff" stroke="#6366f1" stroke-width="1.5" stroke-dasharray="5 3"/>
+  <text class="badge" x="491" y="328" text-anchor="middle" fill="#4338ca">左脑 · 训练期因果 JEPA 预测支路</text>
+  <text class="txt" x="491" y="346" text-anchor="middle">EMA 自身浅中层做 Target，预测未来 1~4 槽</text>
+  <text class="sm" x="491" y="361" text-anchor="middle" fill="#4338ca">100% Decoder-free · 零外部Teacher · 推理扔掉!</text>
+
+  <!-- Zone 3: Outputs (Right) -->
+  <!-- Branch Top: Text/Gate Head -->
+  <path class="arrow" d="M 636 185 L 676 142" marker-end="url(#arr)"/>
+  <rect x="680" y="80" width="376" height="106" rx="12" fill="#ecfdf5" stroke="#10b981" stroke-width="1.8"/>
+  <text class="badge" x="698" y="102" fill="#047857">③ 内心文本与发声门控头（左脑决策出口）</text>
+  <text class="lbl" x="698" y="124">Text &amp; Turn-Taking Gate Head</text>
+  <text class="txt" x="698" y="146">• 预测 z_t ∈ &#123;词表, &lt;pad&gt;, &lt;EOP&gt;, &lt;BACKCHANNEL&gt;&#125;</text>
+  <text class="txt" x="698" y="166">• 静音/倾听槽直接置零并<tspan font-weight="700" fill="#047857">跳过声学头采样</tspan>（零底噪 + 省算力）</text>
+
+  <!-- Branch Bottom: MeanFlow Head -->
+  <path class="arrow-accent" d="M 636 260 L 676 286" marker-end="url(#arr-blue)"/>
+  <rect x="680" y="206" width="376" height="204" rx="12" fill="#fdf2f8" stroke="#ec4899" stroke-width="1.8"/>
+  <text class="badge" x="698" y="228" fill="#be185d">④ 右脑极速连续发声头（借鉴 Haru-4B）</text>
+  <text class="lbl" x="698" y="250">4 层 MLP + MeanFlow 单步采样（~1–2 ms）</text>
+  <text class="txt" x="698" y="272">条件于 (h_t, z_t)，一步从 z₁ 采样出本槽 80ms 连续声学块 ŝ_t</text>
+
+  <!-- Two exit routes -->
+  <rect x="698" y="288" width="340" height="48" rx="8" fill="#ffffff" stroke="#fbcfe8" stroke-width="1.3"/>
+  <text class="txt" x="710" y="308" font-weight="700" fill="#0f172a">稳健商用路线 A（极轻因果解码）</text>
+  <text class="sm" x="710" y="326">输出因果 Mel / Latent → 极轻因果流式 Vocoder（2–5M, &lt;10ms）</text>
+
+  <rect x="698" y="346" width="340" height="50" rx="8" fill="#0f172a"/>
+  <text font-family="PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#38bdf8" x="710" y="366">极致 0 神经编解码路线 B（100% 双 Free）</text>
+  <text font-family="PingFang SC, sans-serif" font-size="10.5" fill="#cbd5e1" x="710" y="384">输出因果复数 STFT / MDCT → 纯数学零参数 iSTFT / iMDCT 播音</text>
+
+  <!-- Bottom summary bar -->
+  <rect x="24" y="432" width="1032" height="106" rx="12" fill="#0f172a"/>
+  <text class="badge" x="44" y="456" fill="#a78bfa">为什么 JEPA 与你的 Decoder-free 全双工是“左右脑绝配”？</text>
+  <text font-family="PingFang SC, sans-serif" font-size="12" fill="#e2e8f0" x="44" y="480">• 理解/预判侧（JEPA 的 Decoder-free）：全双工听用户说话、预判打断和停顿根本不需要重建用户波形！用浅中层因果 JEPA 替代外部 Whisper 教师，</text>
+  <text font-family="PingFang SC, sans-serif" font-size="12" fill="#e2e8f0" x="56" y="500">推理期 0 额外开销，直接补齐 Mel-LLM 的 Spoken QA 智商短板，并提前 100~300 ms 预判话轮切换。</text>
+  <text font-family="PingFang SC, sans-serif" font-size="12" fill="#34d399" x="44" y="524">• 发声落地侧（MeanFlow + 确定性 iSTFT 的 Decoder-free）：JEPA 丢掉了声波相位开不了口，由右脑 4 层 MeanFlow 单步头负责保真发声，两者完美闭环！</text>
+</svg>
