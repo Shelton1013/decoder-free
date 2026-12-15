@@ -37,7 +37,7 @@
       <a class="toc-link" href="#s01"><span class="toc-num">01</span>问题定义与全景演进</a>
 
       <div class="toc-group-label">连续化生成主线（原理深挖）</div>
-      <a class="toc-link" href="#s02"><span class="toc-num">02</span>MELLE · 去 VQ 与反塌缩原理</a>
+      <a class="toc-link" href="#s02"><span class="toc-num">02</span>MELLE · Latent Sampling 与 Post-Net</a>
       <a class="toc-link" href="#s03"><span class="toc-num">03</span>Transfusion · 混合掩码与去噪分岔</a>
       <a class="toc-link" href="#s04"><span class="toc-num">04</span>KALL-E · Flow-VAE 帕累托权衡</a>
       <a class="toc-link" href="#s05"><span class="toc-num">05</span>VibeVoice · 7.5Hz 与 σ-VAE 原理</a>
@@ -101,51 +101,51 @@
         <div class="slide-header">
           <div>
             <span class="slide-kicker">01 · Continuous AR Pioneer · 2024.07</span>
-            <h2>MELLE：连续梅尔自回归为何仅靠点回归必崩？</h2>
+            <h2>MELLE：连续梅尔自回归中的 Latent Sampling 与 Post-Net 设计原理</h2>
           </div>
           <div class="slide-ref">Microsoft &amp; CUHK · <a href="https://arxiv.org/abs/2407.08551" target="_blank">arXiv:2407.08551</a></div>
         </div>
 
         <div class="arch-strip">
           <strong class="label">框架精要</strong>
-          废除 EnCodec RVQ 与 VALL-E 的 AR+NAR 两阶段级联，以<strong>单阶段 Causal Decoder-only Transformer</strong> 直接预测连续 Mel 帧（配合 Acoustic Pre-Net、Reduction Factor \(r\)、Latent Sampling Module、Stop Head、Conv Post-Net 与外置 Vocoder）；通过前缀拼接参考 Mel 实现零样本 ICL 克隆。
+          废除 EnCodec RVQ 与 VALL-E 的 AR+NAR 两阶段级联，以<strong>单阶段 Causal Decoder-only Transformer</strong> 直接预测连续 Mel 帧（配 Dropout Pre-Net、Reduction Factor \(r\)、<strong>Latent Sampling Module</strong>、<strong>Stop Head</strong> 替代连续空间缺失的 <code>&lt;EOS&gt;</code>、<strong>Post-Net</strong> 与 Vocoder）；联合损失 \(\mathcal{L}_{\text{reg}}+\lambda\mathcal{L}_{\text{KL}}+\beta\mathcal{L}_{\text{flux}}+\gamma\mathcal{L}_{\text{stop}}\)（其中负号 \(\mathcal{L}_{\text{flux}}\) 用于打破相邻帧强自相关诱发的拷贝卡死、压低 WER）。
         </div>
 
         <div class="fig-2col">
           <figure class="fig">
             <div class="fig-stage"><img src="./assets/figures/melle_fig1.png" alt="MELLE Fig 1" /></div>
-            <figcaption><span class="ftag">Fig. 1</span>单阶段连续梅尔语言建模全景（零 VQ、零 NAR）。</figcaption>
+            <figcaption><span class="ftag">Fig. 1</span>单阶段连续梅尔语言建模全景（零 VQ、零 NAR，靠前缀参考 Mel 做零样本克隆）。</figcaption>
           </figure>
           <figure class="fig">
             <div class="fig-stage"><img src="./assets/figures/melle_fig2.png" alt="MELLE Fig 2" /></div>
-            <figcaption><span class="ftag">Fig. 2</span>Latent Sampling（重参数化 + 残差 MLP）、Stop Head 与残差卷积 Post-Net。</figcaption>
+            <figcaption><span class="ftag">Fig. 2</span>三大核心输出模块：Latent Sampling（重参数化 + 残差 MLP）、Stop Prediction 与残差卷积 Post-Net。</figcaption>
           </figure>
         </div>
 
         <div class="principle-grid">
           <div class="principle-card">
-            <div class="p-tag">原理 1 · 变分先验设计</div>
-            <h4>为何先验锚定在 \(\mathcal{N}(\mathbf{y}_t, \mathbf{I})\) 而非 \(\mathcal{N}(\mathbf{0}, \mathbf{I})\)？</h4>
-            <p>纯 L2 点回归收敛于多峰条件期望 \(\mathbb{E}[\mathbf{y}_t\mid\mathbf{y}_{<t},x]\)，导致频谱均值平滑、SIM 下降。而若用标准 VAE 先验 \(\mathcal{N}(\mathbf{0},\mathbf{I})\)，隐空间会与梅尔坐标脱钩并需要重型解码器。MELLE 巧妙将先验均值直接设为真值 \(\mathbf{y}_t\)：</p>
+            <div class="p-tag">原理 1 · Why Latent Sampling Module？</div>
+            <h4>对抗条件均值坍塌 + 锚定先验 \(\mathcal{N}(\mathbf{y}_t, \mathbf{I})\) 阻断方差归零</h4>
+            <p>若直接用确定性 <code>Linear</code> 把隐状态 \(\mathbf{e}_t\) 映射为梅尔帧，在多峰条件分布 \(p(\mathbf{y}_t\mid\mathbf{y}_{<t},x)\) 下 L2 回归必然收敛于条件期望 \(\mathbb{E}[\mathbf{y}_t\mid\mathbf{y}_{<t},x]\)，导致声音发闷且零多样性。Latent Sampling 先预测 \((\boldsymbol{\mu}_t,\boldsymbol{\sigma}_t)\) 再重参数化采样 \(\mathbf{z}_t=\boldsymbol{\mu}_t+\boldsymbol{\sigma}_t\odot\boldsymbol{\epsilon}\)，并巧妙将先验均值直接锚定在真值 \(\mathbf{y}_t\) 上（而非标准 VAE 的 \(\mathbf{0}\)）：</p>
             <div class="math-inline-box">
-              $$\mathcal{L}_{\text{KL}} = \frac{1}{2}\sum_t\Big(\underbrace{\|\boldsymbol{\mu}_t-\mathbf{y}_t\|_2^2}_{\text{坐标同构锚定}} + \underbrace{\|\boldsymbol{\sigma}_t\|_2^2 - \sum_i\log\sigma_{t,i}^2 - d}_{\text{阻断 }\sigma\to 0\text{ 方差塌缩}}\Big)$$
+              $$\mathcal{L}_{\text{KL}} = \frac{1}{2}\sum_t\Big(\underbrace{\|\boldsymbol{\mu}_t-\mathbf{y}_t\|_2^2}_{\text{坐标同构，省重型解码器}} + \underbrace{\|\boldsymbol{\sigma}_t\|_2^2 - \sum_i\log\sigma_{t,i}^2 - d}_{\text{阻断 }\sigma\to 0\text{ 退化成确定回归}}\Big)$$
             </div>
-            <p>一石二鸟：仅靠极轻残差 MLP 即可回映射梅尔，同时维持合理随机采样宽度（消融证实其是 <strong>SIM 提升的核心驱动</strong>）。</p>
+            <p>由此在连续空间找回采样多样性与鲁棒性（消融证实其是提升说话人相似度 <strong>SIM</strong> 的核心驱动）。</p>
           </div>
 
           <div class="principle-card rose">
-            <div class="p-tag">原理 2 · 打破强时间自相关的“恒等映射捷径”</div>
-            <h4>为何需要负号 \(\mathcal{L}_{\text{flux}}\) + Pre-Net Dropout？</h4>
-            <p>12.5 ms 帧移下相邻梅尔帧高度自相关（\(\rho(\mathbf{y}_t,\mathbf{y}_{t-1})\to 1\)）。Teacher Forcing 下网络只需学会近似恒等映射 \(\hat{\mathbf{y}}_t \approx \mathbf{y}_{t-1}\) 即可获得低回归损失，导致忽略文本注意力，推理时锁死在<strong>不动点吸引子（无限拖长音/复读）</strong>。</p>
-            <div class="math-inline-box">
-              $$\mathcal{L}_{\text{flux}}(\mathbf{y},\boldsymbol{\mu}) = -\sum_{t=1}^{T-1}\|\boldsymbol{\mu}_t - \mathbf{y}_{t-1}\|_1$$
-            </div>
-            <p>\(\mathcal{L}_{\text{flux}}\) 在梯度场施加排斥势能对抗“拷贝惯性”，与 Pre-Net Dropout（信息瓶颈扰动）及 Reduction Factor \(r\)（拉大步间跨度、降低自相关）协同，成为<strong>压低 WER 的决定性因素</strong>。</p>
+            <div class="p-tag">原理 2 · Why Post-Net？（对角高斯假设的缺陷与残差补偿）</div>
+            <h4>对角高斯隐含“频带条件独立 + 单峰”假设，难以精细雕刻高频细节</h4>
+            <ul>
+              <li><strong>频带独立假设的硬伤</strong>：Latent Sampling 输出的对角高斯 \(\mathcal{N}(\boldsymbol{\mu}_t,\mathrm{diag}(\boldsymbol{\sigma}_t^2))\) 假定帧内 80 个梅尔频带彼此条件独立，难以刻画真实人声中跨频带紧耦合的谐波与共振峰细节；</li>
+              <li><strong>单峰 + 逐帧因果采样留毛刺</strong>：单步单峰分布面对复杂高频纹理容易偏糊，且每步在仅见过去帧的条件下独立采样，帧间过渡难免存在细微锯齿与抖动；</li>
+              <li><strong>Post-Net 事后补偿</strong>：整句粗梅尔 \([\mathbf{y}'_0,\dots,\mathbf{y}'_{T-1}]\) 生成完毕后，用多层 1D 卷积同时聚合前后帧与跨频带上下文预测精细残差 \(\mathbf{y}''=\mathbf{y}'+\Delta\mathbf{y}\)（训练期对 \(\mathbf{y}',\mathbf{y}''\) 双路监督 \(\mathcal{L}_{\text{reg}}\)），弥补单步对角高斯的精细度短板。</li>
+            </ul>
           </div>
         </div>
 
         <div class="handoff-bar">
-          <strong>结构天花板 → 引出 Transfusion：</strong> 对角高斯隐含了<strong>帧内频带条件独立 + 单峰分布</strong>假设，难以精细刻画高频谐波耦合与多峰爆发音，被迫依赖非因果 Conv Post-Net（破坏流式）；要突破音质上限，必须把更强的多峰连续生成范式（扩散）融入统一主干。
+          <strong>结构天花板 → 引出 Transfusion：</strong> Post-Net 本质是对“对角高斯画不细”的事后补丁，且依赖<strong>整句双向卷积</strong>破坏了流式低延迟；要从根源突破多峰高频耦合建模，必须把更强的连续生成范式（扩散）直接融入统一主干。
         </div>
       </section>
 
