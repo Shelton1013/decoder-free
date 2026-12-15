@@ -38,18 +38,17 @@
 
       <div class="toc-group-label">连续化生成主线（原理深挖）</div>
       <a class="toc-link" href="#s02"><span class="toc-num">02</span>MELLE · Latent Sampling 与 Post-Net</a>
-      <a class="toc-link" href="#s03"><span class="toc-num">03</span>Transfusion · 混合掩码与去噪分岔</a>
-      <a class="toc-link" href="#s04"><span class="toc-num">04</span>KALL-E · Flow-VAE 帕累托权衡</a>
-      <a class="toc-link" href="#s05"><span class="toc-num">05</span>VibeVoice · 7.5Hz 与 σ-VAE 原理</a>
-      <a class="toc-link" href="#s06"><span class="toc-num">06</span>Mel-LLM · 层级分化与信息瓶颈</a>
-      <a class="toc-link" href="#s07"><span class="toc-num">07</span>Haru-4B · 三流融合与 MeanFlow</a>
+      <a class="toc-link" href="#s03"><span class="toc-num">03</span>KALL-E · Flow-VAE 帕累托权衡</a>
+      <a class="toc-link" href="#s04"><span class="toc-num">04</span>VibeVoice · 7.5Hz 与 σ-VAE 原理</a>
+      <a class="toc-link" href="#s05"><span class="toc-num">05</span>Mel-LLM · 层级分化与信息瓶颈</a>
+      <a class="toc-link" href="#s06"><span class="toc-num">06</span>Haru-4B · 三流融合与 MeanFlow</a>
 
       <div class="toc-group-label">JEPA 与全双工立项提案</div>
-      <a class="toc-link" href="#s08"><span class="toc-num">08</span>JEPA · 无解码器世界模型原理</a>
-      <a class="toc-link" href="#s09"><span class="toc-num">09</span>WavJEPA / Tokenizer 与互信息对立</a>
-      <a class="toc-link" href="#s10"><span class="toc-num">10</span>七大范式设计原理对照矩阵</a>
-      <a class="toc-link" href="#s11"><span class="toc-num">11</span>两种 Decoder-free 与 JEPA-Duplex</a>
-      <a class="toc-link" href="#s12"><span class="toc-num">12</span>四阶段训练与受控消融方案</a>
+      <a class="toc-link" href="#s07"><span class="toc-num">07</span>JEPA · 无解码器世界模型原理</a>
+      <a class="toc-link" href="#s08"><span class="toc-num">08</span>WavJEPA / Tokenizer 与互信息对立</a>
+      <a class="toc-link" href="#s09"><span class="toc-num">09</span>六大范式设计原理对照矩阵</a>
+      <a class="toc-link" href="#s10"><span class="toc-num">10</span>两种 Decoder-free 与 JEPA-Duplex</a>
+      <a class="toc-link" href="#s11"><span class="toc-num">11</span>四阶段训练与受控消融方案</a>
     </nav>
   </aside>
 
@@ -64,7 +63,7 @@
           <span class="hero-tag">Research Briefing · Speech LLMs &amp; Full-Duplex Dialogue</span>
           <h1>从离散 Codec 到连续全双工与 JEPA：<br/>Encoder-free &amp; Decoder-free 架构设计原理与立项分析</h1>
           <p class="hero-lead">
-            聚焦 <strong>MELLE、Transfusion、KALL-E、VibeVoice、Mel-LLM、Haru-4B</strong> 及 <strong>Audio/Speech JEPA 家族</strong>，从信息论、变分推断、扩散轨迹动力学与系统延迟约束出发，系统解构各代关键设计背后的 <strong>Why &amp; Principle</strong>，提出 <strong>JEPA-Duplex</strong> 全双工研究方案。
+            聚焦纯语音演进主线——<strong>MELLE、KALL-E、VibeVoice、Mel-LLM、Haru-4B</strong> 及 <strong>Audio/Speech JEPA 家族</strong>，从信息论、变分推断、流匹配轨迹动力学与系统延迟约束出发，系统解构各代关键设计背后的 <strong>Why &amp; Principle</strong>，提出 <strong>JEPA-Duplex</strong> 全双工研究方案。
           </p>
 
           <div class="thesis-strip">
@@ -85,11 +84,11 @@
 
         <figure class="fig tall" style="margin-top:20px;">
           <div class="fig-stage">
-            <img src="./assets/diagrams/evolution_roadmap.svg" alt="七大核心范式演进路线图" />
+            <img src="./assets/diagrams/evolution_roadmap_expert.svg" alt="六大核心语音范式演进路线图" />
           </div>
           <figcaption>
             <span class="ftag custom">技术演化全景</span>
-            <strong>汇报主线（2024–2026）</strong>：连续化生成线（MELLE → Transfusion → KALL-E → VibeVoice → Haru-4B）与去编解码表征线（Mel-LLM + Audio/Speech JEPA）在全双工场景汇合；每一步迭代均精准针对前一代的核心数学/系统瓶颈。
+            <strong>汇报主线（2024–2026）</strong>：连续化生成线（MELLE → KALL-E → VibeVoice → Haru-4B）与去编解码表征线（Mel-LLM + Audio/Speech JEPA）在全双工场景汇合；每一步迭代均精准针对前一代的核心数学/系统瓶颈。
           </figcaption>
         </figure>
       </section>
@@ -145,76 +144,17 @@
         </div>
 
         <div class="handoff-bar">
-          <strong>结构天花板 → 引出 Transfusion：</strong> Post-Net 本质是对“对角高斯画不细”的事后补丁，且依赖<strong>整句双向卷积</strong>破坏了流式低延迟；要从根源突破多峰高频耦合建模，必须把更强的连续生成范式（扩散）直接融入统一主干。
+          <strong>结构天花板 → 引出 KALL-E：</strong> MELLE 之所以被迫拼凑对角高斯 + 4 项 Loss + 非因果 Post-Net，根因在于直接在高维强耦合的原始梅尔空间硬建模。下一篇 <strong>KALL-E</strong> 正面破局：前置 12.5 Hz Flow-VAE 将语音整理进规整连续潜空间，LM 端彻底砍掉 Post-Net、点回归与 Flux Loss，仅凭纯 KL 分布匹配一步到位！
         </div>
       </section>
 
       <!-- ============================================================ -->
-      <!-- SLIDE 03: TRANSFUSION -->
+      <!-- SLIDE 03: KALL-E -->
       <!-- ============================================================ -->
       <section id="s03" class="slide">
         <div class="slide-header">
           <div>
-            <span class="slide-kicker purple">02 · Unified AR + Diffusion Paradigm · 2024.08</span>
-            <h2>Transfusion：离散自回归与连续扩散共享单主干的底层原理</h2>
-          </div>
-          <div class="slide-ref">Meta AI · <a href="https://arxiv.org/abs/2408.11039" target="_blank">arXiv:2408.11039</a></div>
-        </div>
-
-        <div class="arch-strip">
-          <strong class="label">框架精要</strong>
-          单一共享 Transformer 处理混排序列（离散文本 + <code>&lt;BOI&gt;</code>/<code>&lt;EOI&gt;</code> 包裹的连续潜变量块），采用 <strong>Hybrid Attention Mask</strong>，联合优化 \(\mathcal{L}_{\text{Transfusion}} = \mathcal{L}_{\text{LM}} + \lambda\mathcal{L}_{\text{DDPM}}\)（仅对连续块加噪，文本全程干净）。
-        </div>
-
-        <div class="fig-2col">
-          <figure class="fig">
-            <div class="fig-stage"><img src="./assets/figures/transfusion_fig1.png" alt="Transfusion Fig 1" /></div>
-            <figcaption><span class="ftag">Fig. 1</span>文本错位预测（跳过 <code>&lt;BOI&gt;</code>），图像 Patch 原地预测去噪目标。</figcaption>
-          </figure>
-          <figure class="fig">
-            <div class="fig-stage"><img src="./assets/figures/transfusion_mask.png" alt="Transfusion Hybrid Mask" /></div>
-            <figcaption><span class="ftag">官方原图</span>Hybrid Attention Mask：跨段严格因果 + 连续块内部全双向（内置 DiT）。</figcaption>
-          </figure>
-        </div>
-
-        <div class="principle-grid">
-          <div class="principle-card purple">
-            <div class="p-tag">原理 1 · 混合掩码的信息论必然性</div>
-            <h4>为何图像块内开双向不构成信息泄漏？</h4>
-            <p>文本自回归的目标是 \(p(x_{t+1}\mid x_{\le t})\)，未来干净真值直接位于序列右侧，双向注意力必然导致零误差抄袭；而连续扩散步的输入是<strong>全块同级加噪变量 \(x_\tau\)</strong>，序列中不存在干净真值，目标是原地估计噪声分数 \(\nabla\log p_\tau(x_\tau)\)。块内双向使全局空间上下文协同对齐构图与对称性（消融证实单向因果掩码导致 FID 显著恶化）。</p>
-          </div>
-
-          <div class="principle-card">
-            <div class="p-tag">原理 2 · 多步扩散 MSE 为何克服“条件均值模糊”？</div>
-            <h4>轨迹分岔与条件熵递减机制</h4>
-            <p>单步 MSE 面对高熵多峰后验 \(p(x_0\mid c)\) 必输出多峰均值；多步去噪在早期高噪步由随机初态 \(\mathbf{z}_1\) 驱动完成<strong>模态分岔与路径锁定</strong>，进入低噪精修阶段时局部后验 \(p(x_0\mid x_\tau, c)\) 已坍缩为<strong>尖锐单峰分布</strong>——此时 L2/MSE 精确恢复高频纹理而不再均值化！</p>
-          </div>
-
-          <div class="principle-card emerald">
-            <div class="p-tag">原理 3 · 共享权重的双向梯度对齐</div>
-            <h4>为什么直接相加反传能促进跨模态理解？</h4>
-            <p>文本 CE（多项分布 MLE）与连续 DDPM（高斯条件去噪 ELBO）同属极大似然族。反向传播时，\(\lambda\mathcal{L}_{\text{DDPM}}\) 梯度沿因果 Attention 倒流回前置文本，将几何/声学先验注入语言表示；后置文本的 \(\mathcal{L}_{\text{LM}}\) 梯度倒流回连续块，强化连续表征的语义判别性。</p>
-          </div>
-
-          <div class="principle-card amber">
-            <div class="p-tag">原理 4 · 接口消融的普适规律</div>
-            <h4>高压缩比下为何 Linear 输给轻量 U-Net？</h4>
-            <p>当单图极限压缩至仅 16 个 Patch 时，裸线性投影缺乏局部多尺度归纳偏置导致严重掉点，而轻量 U-Net 块稳住质量——该规律精准预言了语音界 <strong>Mel-LLM（裸线性止步 12.5 Hz）vs. VibeVoice（7 级 ConvNeXt 压至 7.5 Hz）</strong> 的分化！</p>
-          </div>
-        </div>
-
-        <div class="handoff-bar">
-          <strong>流式与推理约束 → 引出两条分化路线：</strong> 块内双向去噪无法兼容严格时间因果全双工，且多步迭代昂贵。语音界由此分化为两支：① <strong>KALL-E</strong> 尝试完全摒弃扩散组件，用 Flow-VAE + 纯 KL 一步生成；② <strong>VibeVoice → Haru-4B</strong> 将扩散局部化到单帧并蒸馏至 1 步。
-        </div>
-      </section>
-
-      <!-- ============================================================ -->
-      <!-- SLIDE 04: KALL-E -->
-      <!-- ============================================================ -->
-      <section id="s04" class="slide">
-        <div class="slide-header">
-          <div>
-            <span class="slide-kicker emerald">03 · Next-Distribution Pure KL · 2024.12</span>
+            <span class="slide-kicker emerald">02 · Next-Distribution Pure KL · 2024.12</span>
             <h2>KALL-E：复杂度前置与 Flow-VAE 的“重建-生成帕累托权衡”</h2>
           </div>
           <div class="slide-ref">ASLP@NPU · <a href="https://arxiv.org/abs/2412.16846" target="_blank">arXiv:2412.16846</a></div>
@@ -259,12 +199,12 @@
       </section>
 
       <!-- ============================================================ -->
-      <!-- SLIDE 05: VIBEVOICE -->
+      <!-- SLIDE 04: VIBEVOICE -->
       <!-- ============================================================ -->
-      <section id="s05" class="slide">
+      <section id="s04" class="slide">
         <div class="slide-header">
           <div>
-            <span class="slide-kicker emerald">04 · Ultra-Low Frame Rate &amp; Next-Token Diffusion · 2025.08</span>
+            <span class="slide-kicker emerald">03 · Ultra-Low Frame Rate &amp; Next-Token Diffusion · 2025.08</span>
             <h2>VibeVoice：3200× 极限压缩（7.5 Hz）与 \(\sigma\)-VAE 逐帧扩散原理</h2>
           </div>
           <div class="slide-ref">Microsoft Research · <a href="https://arxiv.org/abs/2508.19205" target="_blank">arXiv:2508.19205</a></div>
@@ -287,7 +227,7 @@
             <ul>
               <li><strong>维度换帧率</strong>：放弃离散低 bit 码本，将 133.3 ms 内的基频曲线、共振峰转移与气声折叠进 <strong>64 维连续浮点通道</strong>；</li>
               <li><strong>生理带宽对齐</strong>：人类构音器官调制速率仅 3–6 音节/秒，7.5 Hz 精确对齐半音节–单音素级有效信息率，剔除了 24 kHz 波形中 &gt;99% 的声带周期载波冗余；</li>
-              <li><strong>7 级因果 ConvNeXt</strong>：无二次方注意力的纯深度因果卷积逐级构建感受野，印证 Transfusion 的高压缩比深度模块法则。</li>
+              <li><strong>7 级因果 ConvNeXt</strong>：无二次方注意力的纯深度因果卷积逐级构建感受野，在超高压缩比下保住声学保真度（对比后文裸线性投影的 12.5 Hz 上限）。</li>
             </ul>
           </div>
 
@@ -304,9 +244,9 @@
           </div>
 
           <div class="principle-card amber">
-            <div class="p-tag">原理 4 · “外慢内快”因果扩散解耦</div>
-            <h4>如何把 Transfusion 扩散搬上流式时间轴？</h4>
-            <p>将双向全局去噪收缩至<strong>当前单帧的 64 维特征空间内部</strong>：LLM 主干沿时间维保持严格因果且每帧只算 1 次，多步迭代去噪全部隔离在极轻的 4 层 Diffusion Head 中，避免几十层主干重复前向。</p>
+            <div class="p-tag">原理 4 · “外慢内快”因果逐帧扩散解耦</div>
+            <h4>借鉴 LatentLM：如何用轻量逐帧扩散兼顾因果流式与多峰音质？</h4>
+            <p>将扩散去噪局域化至<strong>当前单帧的 64 维潜空间内部</strong>：LLM 主干沿时间维保持严格因果且每 133 ms 只算 1 次，多步去噪（轨迹分岔 + 低噪单峰精修）全部隔离在极轻的 4 层 Diffusion Head 中——避免几十层主干重复前向，同时彻底克服单步高斯/参数化分布的多峰模糊上限。</p>
           </div>
         </div>
 
@@ -316,12 +256,12 @@
       </section>
 
       <!-- ============================================================ -->
-      <!-- SLIDE 06: MEL-LLM -->
+      <!-- SLIDE 05: MEL-LLM -->
       <!-- ============================================================ -->
-      <section id="s06" class="slide">
+      <section id="s05" class="slide">
         <div class="slide-header">
           <div>
-            <span class="slide-kicker amber">05 · True Encoder-free Empirical Boundaries · 2026.06</span>
+            <span class="slide-kicker amber">04 · True Encoder-free Empirical Boundaries · 2026.06</span>
             <h2>Mel-LLM：彻底移除语音编码器后的内部机理与边界实证</h2>
           </div>
           <div class="slide-ref">Microsoft CoreAI · <a href="https://arxiv.org/abs/2606.10231" target="_blank">arXiv:2606.10231</a></div>
@@ -372,12 +312,12 @@
       </section>
 
       <!-- ============================================================ -->
-      <!-- SLIDE 07: HARU-4B -->
+      <!-- SLIDE 06: HARU-4B -->
       <!-- ============================================================ -->
-      <section id="s07" class="slide">
+      <section id="s06" class="slide">
         <div class="slide-header">
           <div>
-            <span class="slide-kicker rose">06 · Open-Source Continuous Full-Duplex · 2026</span>
+            <span class="slide-kicker rose">05 · Open-Source Continuous Full-Duplex · 2026</span>
             <h2>Haru-4B：单位置三流融合、7.5 Hz 系统红利与 MeanFlow 单步原理</h2>
           </div>
           <div class="slide-ref">higurashi-ai · <a href="https://huggingface.co/higurashi-ai/Haru-4B" target="_blank">Apache 2.0 · Qwen3.5-4B</a></div>
@@ -434,12 +374,12 @@
       </section>
 
       <!-- ============================================================ -->
-      <!-- SLIDE 08: JEPA CORE PRINCIPLES -->
+      <!-- SLIDE 07: JEPA CORE PRINCIPLES -->
       <!-- ============================================================ -->
-      <section id="s08" class="slide">
+      <section id="s07" class="slide">
         <div class="slide-header">
           <div>
-            <span class="slide-kicker purple">07 · Decoder-free World Models · 2023 – 2026</span>
+            <span class="slide-kicker purple">06 · Decoder-free World Models · 2023 – 2026</span>
             <h2>JEPA 与语音 JEPA：100% 无重建解码器的信息论与防塌缩原理</h2>
           </div>
           <div class="slide-ref">I-JEPA (`2301.08243`) · A-JEPA (`2311.15830`) · Audio-JEPA (`2507.02915`)</div>
@@ -480,12 +420,12 @@
       </section>
 
       <!-- ============================================================ -->
-      <!-- SLIDE 09: WAVJEPA, JEPA-TOKENIZER & DUALITY WITH FLOW-VAE -->
+      <!-- SLIDE 08: WAVJEPA, JEPA-TOKENIZER & DUALITY WITH FLOW-VAE -->
       <!-- ============================================================ -->
-      <section id="s09" class="slide">
+      <section id="s08" class="slide">
         <div class="slide-header">
           <div>
-            <span class="slide-kicker purple">08 · Speech JEPA Frontier &amp; Information-Theoretic Duality</span>
+            <span class="slide-kicker purple">07 · Speech JEPA Frontier &amp; Information-Theoretic Duality</span>
             <h2>WavJEPA、JEPA-Tokenizer 与 Flow-VAE 的互信息对立统一</h2>
           </div>
           <div class="slide-ref">WavJEPA (`2509.23238`) · JEPA-Tokenizer (`2512.07168`)</div>
@@ -533,13 +473,13 @@
       </section>
 
       <!-- ============================================================ -->
-      <!-- SLIDE 10: MASTER MATRIX -->
+      <!-- SLIDE 09: MASTER MATRIX -->
       <!-- ============================================================ -->
-      <section id="s10" class="slide">
+      <section id="s09" class="slide">
         <div class="slide-header">
           <div>
-            <span class="slide-kicker">09 · Cross-Paradigm Architectural Matrix</span>
-            <h2>七大核心范式设计原理与系统属性全景对照</h2>
+            <span class="slide-kicker">08 · Cross-Paradigm Architectural Matrix</span>
+            <h2>六大核心语音范式设计原理与系统属性全景对照</h2>
           </div>
         </div>
 
@@ -562,18 +502,9 @@
                 <td>连续 Mel<br/>~80Hz (可 \(/r\))</td>
                 <td>Dropout Pre-Net<br/>(零音色编码器)</td>
                 <td>单步对角高斯采样 + 残差 MLP + Post-Net</td>
-                <td>先验锚定 \(\mathcal{N}(\mathbf{y}_t,\mathbf{I})\) + 负号 \(\mathcal{L}_{\text{flux}}\) 破拷贝捷径</td>
+                <td>先验锚定 \(\mathcal{N}(\mathbf{y}_t,\mathbf{I})\) + Post-Net 补频带独立缺陷</td>
                 <td>纯单工 TTS</td>
-                <td>单峰高斯偏糊；非因果 Post-Net；需外置 Vocoder</td>
-              </tr>
-              <tr>
-                <td><strong>Transfusion</strong><br/>(24.08)</td>
-                <td>连续 Patch<br/>(非流式块)</td>
-                <td>Linear / 轻量 U-Net</td>
-                <td>共享主干混合 CE + 块内双向 DDPM</td>
-                <td>多步去噪轨迹分岔（低噪期呈单峰，MSE 不糊）</td>
-                <td>共享权重跨模态反向梯度对齐</td>
-                <td>块内双向违背因果流式；多步扩散慢</td>
+                <td>单峰对角高斯偏糊；非因果 Post-Net；需外置 Vocoder</td>
               </tr>
               <tr>
                 <td><strong>KALL-E</strong><br/>(24.12)</td>
@@ -626,12 +557,12 @@
       </section>
 
       <!-- ============================================================ -->
-      <!-- SLIDE 11: TWO DECODER-FREE & JEPA-DUPLEX PROPOSAL -->
+      <!-- SLIDE 10: TWO DECODER-FREE & JEPA-DUPLEX PROPOSAL -->
       <!-- ============================================================ -->
-      <section id="s11" class="slide">
+      <section id="s10" class="slide">
         <div class="slide-header">
           <div>
-            <span class="slide-kicker rose">10 · Research Proposal · JEPA-Duplex Architecture</span>
+            <span class="slide-kicker rose">09 · Research Proposal · JEPA-Duplex Architecture</span>
             <h2>概念正名与架构提案：JEPA 赋能的真 Encoder-free + Decoder-free 全双工</h2>
           </div>
         </div>
@@ -669,12 +600,12 @@
       </section>
 
       <!-- ============================================================ -->
-      <!-- SLIDE 12: TRAINING CURRICULUM & CONTROLLED ABLATION MATRIX -->
+      <!-- SLIDE 11: TRAINING CURRICULUM & CONTROLLED ABLATION MATRIX -->
       <!-- ============================================================ -->
-      <section id="s12" class="slide">
+      <section id="s11" class="slide">
         <div class="slide-header">
           <div>
-            <span class="slide-kicker">11 · Training Protocol &amp; Experimental Verification Plan</span>
+            <span class="slide-kicker">10 · Training Protocol &amp; Experimental Verification Plan</span>
             <h2>四阶段渐进内化课程与受控消融实验矩阵</h2>
           </div>
         </div>
@@ -769,7 +700,7 @@
     </div>
     <div class="hud-group">
       <button id="prev-slide" class="btn" type="button">← 上一页</button>
-      <span id="slide-counter">1 / 12</span>
+      <span id="slide-counter">1 / 11</span>
       <button id="next-slide" class="btn primary" type="button">下一页 →</button>
       <button class="btn theme-btn" type="button">☾ 暗色</button>
     </div>
