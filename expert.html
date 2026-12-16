@@ -239,7 +239,7 @@
 
         <figure class="fig">
           <div class="fig-stage"><img src="./assets/figures/mel_llm_fig1.png" alt="Mel-LLM Fig 1" /></div>
-          <figcaption><span class="ftag">Fig. 1</span>左：真 Encoder-free 理解分支（\(\mathcal{L}_{\text{CE}}\) 仅作用于 AR 文本回复）；右：共享底座 + LoRA 探索性连续梅尔 TTS 分支（沿用 MELLE 四项损失）。</figcaption>
+          <figcaption><span class="ftag">Fig. 1</span>左：真 Encoder-free 理解分支（\(\mathcal{L}_{\text{CE}}\) 仅作用于 AR 文本回复）；右：共享底座 + LoRA 探索性连续梅尔 TTS 分支（沿用 MELLE 式 <code>μ/σ → reparam → MLP → Postnet</code>，配 \(\mathcal{L}_{\text{reg}}+\mathcal{L}_{\text{KL}}+\mathcal{L}_{\text{stop}}\)）。</figcaption>
         </figure>
 
         <div class="principle-grid">
@@ -546,7 +546,7 @@
                 <td>裸 Log-Mel Patch<br/><strong>12.5 Hz</strong> (80ms)</td>
                 <td><strong>真 Encoder-free</strong><br/>(8×轻卷积+线性)</td>
                 <td>ASR: AR CE；TTS: 3层256维 VAE + 5层Conv1D</td>
-                <td>Phi-4-MM 帧率对齐初始化；TTS 沿用 MELLE 四项 Loss</td>
+                <td>Phi-4-MM 帧率对齐初始化；TTS 沿用 MELLE 式 VAE+Post-Net</td>
                 <td>浅中层自发内化编码器（副语言强，Spoken QA 弱）</td>
                 <td>Spoken QA 智商退化；VAE TTS 音质落后扩散</td>
               </tr>
