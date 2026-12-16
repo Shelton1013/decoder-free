@@ -129,9 +129,9 @@
   <!-- Row 2: Ultimate Fusion Target -->
   <rect x="110" y="396" width="860" height="116" rx="14" fill="#0f172a" stroke="#38bdf8" stroke-width="2.2"/>
   <text class="badge" x="134" y="422" fill="#38bdf8">终极汇合目标 · NEXT-GEN RESEARCH BLUEPRINT</text>
-  <text font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif" font-size="16" font-weight="700" fill="#ffffff" x="134" y="446">JEPA-Duplex：真 Encoder-free + 真 Decoder-free 原生全双工语音大模型</text>
-  <text font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif" font-size="12" fill="#cbd5e1" x="134" y="472">① 前端借鉴 Mel-LLM（12.5 Hz 因果裸频谱，零编码器）   ② 左脑借鉴 JEPA（浅中层 EMA 未来预判，纯 Decoder-free 治智商短板与打断预判）</text>
-  <text font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif" font-size="12" fill="#cbd5e1" x="134" y="494">③ 主干与右脑借鉴 Haru-4B（单位置三流相加 + MoT 解耦 FFN + 4 层 MeanFlow 单步头 → 因果轻 Vocoder 或 因果复数 STFT + 确定性 iSTFT）</text>
+  <text font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif" font-size="16" font-weight="700" fill="#ffffff" x="134" y="446">JEPA-Duplex：Encoder-free · VQ-free · Codec-free 原生全双工语音大模型</text>
+  <text font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif" font-size="12" fill="#cbd5e1" x="134" y="472">① 前端借鉴 Mel-LLM（12.5 Hz 因果裸 Mel，零编码器）   ② 听觉借鉴 JEPA（L1–20 LoRA + 干净用户轨 EMA 预测，上线删除）</text>
+  <text font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif" font-size="12" fill="#cbd5e1" x="134" y="494">③ 主干与发声借鉴 Haru-4B（单位置三流相加 + L21–32 冻结 + 三头解耦决策 + 单步 MeanFlow 直出 Mel → 2–5M 轻量因果 Vocoder）</text>
 
   <!-- Converging arrows to Row 2 -->
   <path fill="none" stroke="#d97706" stroke-width="2.2" d="M 140 334 L 140 368 L 280 368 L 280 392" marker-end="url(#arr-amber)"/>

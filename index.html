@@ -931,193 +931,101 @@ for p_ctx, p_tgt in zip(context_encoder.parameters(), target_encoder.parameters(
           </div>
 
           <div id="two-decoder-free" class="anchor-target"></div>
-          <h3>8.2 最关键的架构思辨：JEPA 和你想做的“Decoder-free 全双工”到底是什么关系？</h3>
+          <h3>8.2 架构定位与边界：为什么先锁定“Encoder-free + VQ-free + Codec-free + 轻量因果 Vocoder”？</h3>
           <div class="callout rose">
-            <div class="callout-title">一剂极其重要的“清醒药”：全双工里存在两种截然不同的 “Decoder-free”！</div>
-            <p style="margin-bottom:8px;">
-              你觉得“JEPA 也属于我想要的 Decoder-free”——<strong>这个直觉非常精准，但必须把左右脑分工切清，否则在全双工落地时会陷入死胡同：</strong>
-            </p>
+            <div class="callout-title">严谨架构定位：理解侧 JEPA 无重建解码器，发声末端保留冻结 2–5M 轻量因果 Vocoder</div>
             <ul style="margin-bottom:0;">
-              <li><strong>左脑 · 理解与未来预判侧的 Decoder-free（JEPA 的绝对主场）</strong>：全双工 AI 听用户说话、抗噪音混响、判断用户是“停顿思考”还是“讲完了”、提前 100–300 ms 预判用户马上要打断，<strong>根本不需要把用户的语音重建回波形！</strong> 把因果 JEPA 嵌入 Encoder-free 主干的浅中层，就能在<strong>零重建解码器、零外部 Whisper 教师、推理零额外开销</strong>的前提下，彻底治愈 Mel-LLM 的 Spoken QA 智商短板，并赋予全双工原生的<strong>交互世界模型（Turn-Taking World Model）</strong>！</li>
-              <li><strong>右脑 · 开口发声侧的 Decoder-free（JEPA 干不了，必须靠 MeanFlow + 轻量/确定性出口！）</strong>：人类耳朵听不懂 JEPA 丢掉相位和细节后的抽象向量——<strong>只要全双工 AI 需要开口说话，出口就必须还原回 24 kHz 连续声波</strong>！因此右脑必须由 <strong>Haru-4B 式的 4 层 MeanFlow 单步发声头</strong> 接管（稳健路线配 2–5M 极轻因果流式 Vocoder；极致 0 神经编解码路线则让 MeanFlow 直接预测<strong>因果复数 STFT / MDCT Patch</strong>，经纯数学确定性 <strong>iSTFT / iMDCT</strong> 零参数播音！）。</li>
+              <li><strong>听觉与未来预判侧（Causal JEPA 主场）</strong>：听懂用户语音、抗噪抗回声与提前预判话轮切换，完全不需要重建用户波形。在无编码器 LLM 浅中层（L1–20 LoRA）挂载因果 JEPA，以干净用户语音 EMA 为目标预测未来 1–4 拍隐表征，<strong>训练结束后彻底删除 Predictor 与 EMA Target，推理期零辅助分支开销</strong>。</li>
+              <li><strong>发声侧（单步 MeanFlow 直出 Mel + 冻结轻量 Vocoder）</strong>：JEPA 丢弃了声波相位不能直接发声；输出端拆分为 <code>Text Head</code>、<code>Speech Activity Head</code>（防止文本 <code>&lt;pad&gt;</code> 截断长音/笑声）与 <code>Turn-taking Head</code>，驱动单步 MeanFlow 直接生成 <code>8 × 80</code> Mel，再由 Stage 0 独立预训练并冻结的 <strong>2–5M 轻量因果流式 Vocoder</strong> 还原 24 kHz PCM（经 <code>Playback Controller</code> 控制播放与实际播放回灌）。因保留了轻量 Vocoder，方案明确定位于 <strong>Encoder-free · VQ-free · Codec-free · Single-backbone · One-step · Native Full-duplex</strong>，不夸大宣称完整发声侧 Decoder-free。</li>
             </ul>
           </div>
 
           <div id="blueprint" class="anchor-target"></div>
-          <h3>8.3 终极架构蓝图：JEPA-Duplex（真 Encoder-free + 双重 Decoder-free 全双工）</h3>
+          <h3>8.3 最终定稿架构：JEPA-Duplex 与系统模块清单</h3>
 
           <figure class="fig-card">
             <div class="fig-stage">
-              <img src="./assets/diagrams/jepa_duplex_blueprint.svg" alt="JEPA-Duplex 终极架构蓝图" />
+              <img src="./assets/diagrams/jepa_duplex_blueprint.svg" alt="JEPA-Duplex 最终架构图" />
             </div>
             <figcaption>
-              <span class="fig-tag custom">终极架构蓝图</span>
-              <strong>图 8-1：JEPA-Duplex 全双工架构设计。</strong>
-              融合了 <strong>Mel-LLM</strong>（12.5 Hz 因果裸频谱，零神经编码器 + 浅层原生神经回声消除）、<strong>JEPA</strong>（浅中层 EMA 自监督未来隐状态预判，纯 Decoder-free 且推理期零开销扔掉）、<strong>MoT 模态解耦 FFN</strong>（保护顶层 Spoken QA 智商）以及 <strong>Haru-4B</strong>（单位置三流相加 + 静音门控跳过采样 + 4 层 MeanFlow 1 步发声头）。
+              <span class="fig-tag custom">最终架构蓝图</span>
+              <strong>图 8-1：JEPA-Duplex 全双工架构定稿。</strong>
+              12.5 Hz（80 ms，<code>8×80</code> Causal Mel）三流单位置相加 → Unified Causal LLM（L1–20 Frozen+LoRA，L21–32 Frozen；<code>h_mid</code> 接训练期干净用户轨 JEPA）→ 三头解耦（Text / Activity / Turn-taking）→ 单步 MeanFlow 直出 Mel → 2–5M 冻结因果 Vocoder → Playback Controller 实时播放与实际播放回灌。
             </figcaption>
           </figure>
 
-          <h4>一步一步搭积木：如何借助前作与自研设计实现双 Free 全双工？</h4>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>构建步骤</th>
-                  <th>借力前作</th>
-                  <th>我们自己的设计与破局</th>
-                  <th>解决的核心痛点</th>
+                  <th>模块</th>
+                  <th>输入</th>
+                  <th>输出</th>
+                  <th>推理保留</th>
+                  <th>核心作用</th>
                 </tr>
               </thead>
               <tbody>
-                <tr>
-                  <td><strong>第 1 步 · 去 VQ 连续基调</strong></td>
-                  <td>MELLE / KALL-E</td>
-                  <td>确立单阶段连续建模与 12.5 Hz 甜点；避开单步对角高斯模糊与 Mel 丢相位猜相位</td>
-                  <td>摆脱 8 层 RVQ 量化有损与 AR+NAR 级联</td>
-                </tr>
-                <tr>
-                  <td><strong>第 2 步 · 真 Encoder-free 入口</strong></td>
-                  <td>Mel-LLM</td>
-                  <td>采用 <strong>12.5 Hz（80 ms）严格因果零前瞻裸频谱</strong>；为 \(u_t, s_{t-1}\) 设独立投影 \(W_{\text{user}}, W_{\text{sys}}\)</td>
-                  <td>砍掉 7 级重型编码器，打断颗粒度压进 80 ms，浅层原生涌现神经 AEC</td>
-                </tr>
-                <tr>
-                  <td><strong>第 3 步 · 三流主干 + MoT</strong></td>
-                  <td>Haru-4B + Mel-LLM</td>
-                  <td>单位置三流相加 \(\mathbf{e}_t = W_{\text{user}}(u_t)+W_{\text{sys}}(s_{t-1})+E_{\text{text}}(z_{t-1})\)；共享 Attn + 拆分声学/文本 FFN（MoT）</td>
-                  <td>1× 紧凑序列听-说零延迟耦合；死守顶层 Spoken QA 世界知识</td>
-                </tr>
-                <tr>
-                  <td><strong>第 4 步 · 左脑因果 JEPA</strong></td>
-                  <td>Audio-JEPA / WavJEPA</td>
-                  <td>训练期在浅中层（L4–L16）挂自身 EMA 因果 Predictor 预测未来 80–320 ms；<strong>推理期彻底剪枝</strong></td>
-                  <td>100% 理解侧 Decoder-free，零外部 Whisper 教师治愈 QA 掉点 + 提前预判打断</td>
-                </tr>
-                <tr>
-                  <td><strong>第 5 步 · 右脑 1 步无损出声</strong></td>
-                  <td>VibeVoice + Haru-4B + MDCTCodec</td>
-                  <td>绝不走 JEPA！由顶层 \(h_t\) 驱动 <strong>4 层 MeanFlow 1 步头</strong> + 静音门控；A 档极轻因果 Vocoder vs <strong>B 档因果 MDCT/复数 STFT + 零参数 iMDCT/iSTFT</strong></td>
-                  <td>突破单步 VAE 模糊与多步扩散延迟；彻底避开 <code>Wave → Mel</code> 丢相位，消灭神经解码器</td>
-                </tr>
-                <tr>
-                  <td><strong>第 6 步 · 四阶段渐进训练</strong></td>
-                  <td>Diffusion Forcing + DPO</td>
-                  <td>听觉+JEPA → 1 步发声（带噪历史抗漂移）→ 全双工三流与 RIR 回声联训 → 策略对齐</td>
-                  <td>避免早期随机声学梯度冲毁预训练 LLM 与长对话误差漂移</td>
-                </tr>
+                <tr><td><strong>Causal Mel</strong></td><td>24 kHz PCM</td><td>640 维 (<code>8×80</code>)</td><td>✅</td><td>零参数因果梅尔频谱（FFT 512, Win 480, Hop 240, 100 Hz → 8 帧/80 ms）</td></tr>
+                <tr><td><strong>User Linear / System Linear</strong></td><td>640 维</td><td>\(d\) 维</td><td>✅</td><td>分别投影用户麦克风与系统实际播放参考</td></tr>
+                <tr><td><strong>Text Embedding</strong></td><td>Token</td><td>\(d\) 维</td><td>✅</td><td>历史文本嵌入，与双路声学流单位置相加</td></tr>
+                <tr><td><strong>Causal LLM + Acoustic LoRA</strong></td><td>\(d\) 维</td><td>\(d\) 维</td><td>✅</td><td>L1–20 Frozen + LoRA；L21–32 Frozen；统一 KV Cache</td></tr>
+                <tr><td><strong>JEPA Predictor + EMA Target</strong></td><td>\(h_k^{\text{mid}}\) / 干净用户 Mel</td><td>\(d\) 维</td><td>❌</td><td>仅训练存在，预测未来 1–4 拍干净用户隐表征</td></tr>
+                <tr><td><strong>Text / Activity / Turn-taking Heads</strong></td><td>Hidden</td><td>词表 / 发声概率 / 话轮概率</td><td>✅</td><td>解耦说什么、是否继续发声、是否让出话轮</td></tr>
+                <tr><td><strong>MeanFlow Head (One-Step)</strong></td><td>Hidden + Text + Noise</td><td>640 维 Mel</td><td>✅</td><td>单步生成本拍 <code>8×80</code> Mel（对比 4L MLP vs 轻量 Temporal <code>8×80</code>）</td></tr>
+                <tr><td><strong>Causal Vocoder + Playback Controller</strong></td><td>640 维 Mel + 控制概率</td><td>1920 点 PCM</td><td>✅</td><td>Stage 0 独立预训练冻结的 2–5M 因果声码器 + 播放与回灌控制</td></tr>
               </tbody>
             </table>
           </div>
 
-          <div class="loop-flow">
-            <div class="loop-flow-head">⚡ 终极总览：线上每 80 ms（12.5 Hz）单拍实时全双工闭环（JEPA 已剪枝，0 额外开销）</div>
-            <div class="loop-steps">
-              <div class="loop-node amber">
-                <div class="loop-node-title">1. 真 Encoder-free 三流输入</div>
-                <ul>
-                  <li>用户 80 ms 因果裸频谱 \(u_t \xrightarrow{W_{\text{user}}}\)</li>
-                  <li>系统上拍反馈 \(s_{t-1} \xrightarrow{W_{\text{sys}}}\)</li>
-                  <li>内心文本/门控 \(z_{t-1} \xrightarrow{E_{\text{text}}}\)</li>
-                </ul>
-              </div>
-              <div class="loop-arrow">→</div>
-              <div class="loop-node purple">
-                <div class="loop-node-title">2. 单位置相加 + 32L MoT LLM</div>
-                <ul>
-                  <li>三流同位置相加（序列 1×）</li>
-                  <li>浅中层（JEPA 提纯）抗噪 + AEC</li>
-                  <li>顶层文本 FFN 稳健推理 → 输出 \(h_t\)</li>
-                </ul>
-              </div>
-              <div class="loop-arrow">→</div>
-              <div class="loop-node emerald">
-                <div class="loop-node-title">3. 左脑门控 + 右脑 1 步头</div>
-                <ul>
-                  <li><strong>左脑 Text/Gate</strong>：吐词 / <code>&lt;pad&gt;</code> / <code>&lt;EOP&gt;</code></li>
-                  <li>静音 <code>&lt;pad&gt;</code> 门控跳过采样（省 50% 算力）</li>
-                  <li><strong>右脑 4L MeanFlow</strong>：1 步出 \(\hat{s}_t\) (~1–2 ms)</li>
-                </ul>
-              </div>
-              <div class="loop-arrow">→</div>
-              <div class="loop-node rose">
-                <div class="loop-node-title">4. 双档位播音 + 回环下一拍</div>
-                <div class="loop-routes">
-                  <div class="loop-route"><strong>路线 A（稳健）</strong>：因果 Mel → 2–5M 极轻因果 Vocoder</div>
-                  <div class="loop-route dark"><strong>路线 B（0 神经解码）</strong>：因果 MDCT（首选）/ 复数 STFT → 零参数 <code>iMDCT / iSTFT</code></div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <h4>为什么路线 B 用 MDCT / 复数 STFT 能真正做到 0 神经解码器？（对比有损 Mel-spec，24 kHz 每拍 80 ms = 8 帧）</h4>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>发声输出目标</th>
-                  <th>每拍（80 ms）维度</th>
-                  <th>是否数学无损保留相位</th>
-                  <th>如何变回 PCM 声波</th>
-                  <th>核心优劣势与定位</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><strong>Mel-spec</strong>（MELLE / 路线 A）</td>
-                  <td><code>8 × 80 = 640</code> 维</td>
-                  <td>✗（丢相位 + 压扁频率）</td>
-                  <td>必须外挂神经 Vocoder（HiFi-GAN / Vocos）猜相位</td>
-                  <td>平滑好学、稳健兜底，但尾部仍绑神经解码器、非真 Decoder-free</td>
-                </tr>
-                <tr>
-                  <td><strong>复数 STFT</strong>（路线 B-1）</td>
-                  <td><code>8 × 514 ≈ 4112</code> 维</td>
-                  <td><strong>✓（100% 精确可逆）</strong></td>
-                  <td>纯数学 0 参数 <code>iSTFT</code></td>
-                  <td>零神经解码器，但实部+虚部冗余 2× 且存在 \(2\pi\) 相位跳变，拟合较难</td>
-                </tr>
-                <tr>
-                  <td><strong>MDCT</strong>（路线 B-2 · <strong>首选</strong>）</td>
-                  <td><code>8 × 240 = 1920</code> 维<br/>*(16 kHz 仅 1280 维)*</td>
-                  <td><strong>✓（100% 精确可逆，TDAC）</strong></td>
-                  <td>纯数学 0 参数 <code>iMDCT</code></td>
-                  <td>MP3/AAC/Opus 数学基石：<strong>纯实数无相位跳变、0 冗余、50% 重叠平滑无接缝爆音</strong></td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-
-          <h3>8.4 四阶段渐进训练路线（直接联合训必崩，必须分步内化！）</h3>
-          <ol>
-            <li><strong>Stage 1 · 听觉与世界模型内化（Mel-LLM + 因果 JEPA）</strong>：冻结顶层文本 FFN，开放 <code>Linear_user</code> 与浅中层声学 FFN；在流式 ASR + 副语言理解的基础上叠加<strong>浅中层因果 JEPA 未来预测损失（EMA 自身浅中层预测未来 1~4 槽表征）</strong>，把无编码器浅中层自我驯化成强抗噪听觉大脑。</li>
-            <li><strong>Stage 2 · 极速连续发声内化（MeanFlow 1 步头）</strong>：接入 <code>Linear_sys</code> 与 4 层 MeanFlow MLP Head，在流式 TTS 与长音频续写数据上训练；加入 <strong>Diffusion Forcing（带噪历史反馈）</strong> 与多分辨率频谱感知损失，彻底杜绝长对话漂移。</li>
-            <li><strong>Stage 3 · 全双工三流交互与原生 AEC 联合微调</strong>：开启完整 12.5 Hz（80 ms）三流单位置相加，在真实双人对话 + 合成打断/抢话/附和（backchannel）+ 房间冲激响应（RIR）模拟扬声器回声混合数据上联训，同时保留因果 JEPA 分支强化打断预判；<strong>训练结束后扔掉 EMA Target Branch 与 Predictor（推理零开销！）</strong>。</li>
-            <li><strong>Stage 4 · 交互策略对齐（可选 RL / DPO）</strong>：针对打断灵敏度（过敏感 vs 迟钝）、响应首包延迟与语义连贯性构造偏好数据，仅微调内心文本/门控策略头，不损伤 Stage 2 练稳的声学音质。</li>
-          </ol>
-
-          <h3>8.5 四个立即可开题的高价值研究与消融课题</h3>
+          <h3>8.4 三大核心研究创新点</h3>
           <div class="card-grid-2">
             <div class="mini-card">
-              <h4>课题 1：Haru-4B 前端真“去编码器化”消融</h4>
-              <p>以开源 Haru-4B 为基线，将输入侧 7.5 Hz Causal VibeVoice Encoder 替换为 Mel-LLM 严格因果 <strong>12.5 Hz 裸频谱 Patch</strong>。量化验证：① 打断延迟能否从 133 ms 压低到 80 ms；② 浅层直见未压缩的用户频谱与自声频谱，能否原生涌现<strong>神经回声消除（Neural AEC）</strong>与更灵敏的笑声/抢话检测。</p>
+              <h4>创新点 1（主打）：Causal JEPA 内化语音感知</h4>
+              <p>通过 \(\mathcal{L}_{\text{JEPA}} = \sum_{\Delta=1}^4 \|P_\theta(h_k^{\text{mid}},\Delta) - \operatorname{sg}(\bar{h}_{k+\Delta}^{\text{clean}})\|^2\) 预测未来干净用户隐表征，联合 ASR/QA、副语言与话轮损失协同训练浅中层 LoRA；训练结束后彻底删除 Predictor 与 EMA Target。</p>
             </div>
             <div class="mini-card">
-              <h4>课题 2（核心创新）：JEPA-Duplex 替代外部 Whisper 蒸馏</h4>
-              <p>用<strong>浅中层因果 JEPA（EMA 自监督未来预判）</strong>替代外挂 Whisper/WavLM 的 REPA 蒸馏——100% Decoder-free、零外部编码器依赖、推理零开销。验证它能否一箭双雕：① 拉回 Mel-LLM 的 <strong>Spoken QA 智商</strong>；② 提前 100–300 ms 预判话轮切换与打断！</p>
+              <h4>创新点 2（核心难点）：Mel 空间单步 MeanFlow 生成</h4>
+              <p>将 Mel-LLM 的直接频谱建模与 Haru-4B 的单步流匹配结合：\(\hat{M}_k = \boldsymbol{\epsilon} - u_\theta(\boldsymbol{\epsilon},0,1;h_k,E(z_k))\)。重点通过消融对比 <strong>4 层 MLP MeanFlow</strong> 与 <strong>轻量 Temporal MeanFlow（显式建模 <code>8×80</code> 块内时序）</strong> 的单步音质与连续性。</p>
             </div>
             <div class="mini-card">
-              <h4>课题 3：MoT 模态解耦 FFN 保护顶层智商</h4>
-              <p>基于 Mel-LLM 的逐层 LoRA 冻结规律，系统对比“全参数共享 vs 共享 Attention + 独立声学/文本 FFN（MoT）”在复杂知识口语问答、指令遵循与长程全双工闲聊中的智商保持率。</p>
+              <h4>创新点 3（研究假设）：基于实际播放参考的抗回声学习</h4>
+              <p>在线分支输入 \(u_k^{\text{mic}} = u_k^{\text{clean}} + \text{Echo}(s^{\text{play}}) + \text{Noise}\) 与播放参考，EMA 目标分支仅输入 \(u_k^{\text{clean}}\)，验证模型能否在外放回声环境下准确理解用户并识别真打断。</p>
             </div>
             <div class="mini-card">
-              <h4>课题 4：MeanFlow 直出“因果复数 STFT + 确定性 iSTFT”</h4>
-              <p>把 <strong>MELLE → Mel-LLM → VibeVoice → Haru-4B</strong> 推向最终终点：让 4 层 MeanFlow 单步头直接预测<strong>非对称窗因果复数 STFT / MDCT Patch</strong>，经纯数学零参数 <strong>iSTFT</strong> 播音，实测 100% 无神经编码器 + 无神经解码器/声码器的全双工音质底线。</p>
+              <h4>工程解耦：Stage 0 独立预训练轻量因果 Vocoder</h4>
+              <p>先用 Reconstruction + MR-STFT + GAN Loss 独立训好并冻结 2–5M 流式因果 Vocoder（保留跨块状态），作为统一出口以彻底隔离 MeanFlow 与 Vocoder 的误差归因。</p>
             </div>
+          </div>
+
+          <h3>8.5 Stage 0–4 训练路线与 P0 → P2 优先验证顺序</h3>
+          <ol>
+            <li><strong>Stage 0 · 波形重建</strong>：独立训练并冻结 2–5M <code>Causal Vocoder</code>（24 kHz, 80 Mel bins, 8 frames / 80 ms）。</li>
+            <li><strong>Stage 1 · 听懂语音</strong>：训练 <code>User Linear + L1–20 LoRA + JEPA</code>（L21–32 冻结），验证理解与表征收益。</li>
+            <li><strong>Stage 2 · 连续发声</strong>：训练 <code>System Linear + MeanFlow + Activity Head</code>，对接冻结 Vocoder 验证单步 640 维 Mel 生成。</li>
+            <li><strong>Stage 3 · 全双工交互</strong>：三流联合微调 <code>+ JEPA + Turn-taking</code>（总损失 \(\mathcal{L}_{\text{total}} = \lambda_1\mathcal{L}_{\text{text}}+\lambda_2\mathcal{L}_{\text{MF}}+\lambda_3\mathcal{L}_{\text{JEPA}}+\lambda_4\mathcal{L}_{\text{activity}}+\lambda_5\mathcal{L}_{\text{turn}}+\lambda_6\mathcal{L}_{\text{spectral}}\)，按有效时间槽分别归一化）；<strong>训练结束后删除 JEPA Predictor 与 EMA Target</strong>。</li>
+            <li><strong>Stage 4 · 交互策略优化</strong>：冻结声学头，仅优化 <code>Text + Activity + Turn-taking</code> 话轮与停播策略。</li>
+          </ol>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>优先级</th><th>优先验证实验</th><th>回答的核心问题</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><strong>P0</strong></td><td><code>Ground-truth Mel → Causal Vocoder</code></td><td>2–5M 轻量因果声码器的音质上限是否足够？</td></tr>
+                <tr><td><strong>P0</strong></td><td><code>Text → MeanFlow → Mel → Vocoder</code></td><td>单步生成 640 维 Mel 能不能说清楚、块内时序是否连续？</td></tr>
+                <tr><td><strong>P0</strong></td><td><code>Encoder-free LLM ± Causal JEPA</code></td><td>因果 JEPA 能否实质提高无编码器 LLM 的语音理解能力？</td></tr>
+                <tr><td><strong>P1</strong></td><td><code>双轨输入 + 回声混合</code></td><td>模型能否利用播放参考在外放回声下分辨用户和自己的声音？</td></tr>
+                <tr><td><strong>P1</strong></td><td><code>Causal JEPA + Turn-taking</code></td><td>在相同误停率下，JEPA 能否显著改善打断预判？</td></tr>
+                <tr><td><strong>P2</strong></td><td><code>完整全双工闭环</code></td><td>结合 Playback Controller 长时间运行是否稳定可靠？</td></tr>
+              </tbody>
+            </table>
           </div>
 
           <footer class="report-footer">
             <p>
-              <strong>Encoder-free &amp; Decoder-free 全双工语音大模型深度研读报告</strong> · 整合 MELLE / Transfusion / KALL-E / VibeVoice / Mel-LLM / Haru-4B / JEPA 语音家族<br/>
+              <strong>连续语音大模型、Audio-JEPA 与全双工架构深度研读报告</strong> · 整合 MELLE / Transfusion / KALL-E / VibeVoice / Mel-LLM / Haru-4B / JEPA 语音家族<br/>
               所有论文原图均取自对应 arXiv 官方论文与开源项目仓库并标明出处；自绘矢量图均为原创总结。
             </p>
           </footer>
