@@ -110,13 +110,13 @@
   <text class="sm" x="710" y="326">输出因果 Mel / Latent → 极轻因果流式 Vocoder（2–5M, &lt;10ms）</text>
 
   <rect x="698" y="346" width="340" height="50" rx="8" fill="#0f172a"/>
-  <text font-family="PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#38bdf8" x="710" y="366">极致 0 神经编解码路线 B（100% 双 Free）</text>
-  <text font-family="PingFang SC, sans-serif" font-size="10.5" fill="#cbd5e1" x="710" y="384">输出因果复数 STFT / MDCT → 纯数学零参数 iSTFT / iMDCT 播音</text>
+  <text font-family="PingFang SC, sans-serif" font-size="11.5" font-weight="700" fill="#38bdf8" x="710" y="366">极致 0 神经编解码路线 B（100% 双 Free · 首选 MDCT）</text>
+  <text font-family="PingFang SC, sans-serif" font-size="10.5" fill="#cbd5e1" x="710" y="384">输出因果 MDCT（纯实数/0冗余）/复数 STFT → 零参数 iMDCT / iSTFT 播音</text>
 
   <!-- Bottom summary bar -->
   <rect x="24" y="432" width="1032" height="106" rx="12" fill="#0f172a"/>
   <text class="badge" x="44" y="456" fill="#a78bfa">为什么 JEPA 与你的 Decoder-free 全双工是“左右脑绝配”？</text>
   <text font-family="PingFang SC, sans-serif" font-size="12" fill="#e2e8f0" x="44" y="480">• 理解/预判侧（JEPA 的 Decoder-free）：全双工听用户说话、预判打断和停顿根本不需要重建用户波形！用浅中层因果 JEPA 替代外部 Whisper 教师，</text>
   <text font-family="PingFang SC, sans-serif" font-size="12" fill="#e2e8f0" x="56" y="500">推理期 0 额外开销，直接补齐 Mel-LLM 的 Spoken QA 智商短板，并提前 100~300 ms 预判话轮切换。</text>
-  <text font-family="PingFang SC, sans-serif" font-size="12" fill="#34d399" x="44" y="524">• 发声落地侧（MeanFlow + 确定性 iSTFT 的 Decoder-free）：JEPA 丢掉了声波相位开不了口，由右脑 4 层 MeanFlow 单步头负责保真发声，两者完美闭环！</text>
+  <text font-family="PingFang SC, sans-serif" font-size="12" fill="#34d399" x="44" y="524">• 发声落地侧（绝不走 JEPA！MeanFlow + 确定性 iMDCT/iSTFT）：由主干顶层 h_t 经 4 层 MeanFlow 一步直出无损可逆谱，彻底消灭神经解码器！</text>
 </svg>

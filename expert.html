@@ -47,8 +47,9 @@
       <a class="toc-link" href="#s07"><span class="toc-num">07</span>JEPA · 无解码器世界模型原理</a>
       <a class="toc-link" href="#s08"><span class="toc-num">08</span>WavJEPA / Tokenizer 与互信息对立</a>
       <a class="toc-link" href="#s09"><span class="toc-num">09</span>六大范式设计原理对照矩阵</a>
-      <a class="toc-link" href="#s10"><span class="toc-num">10</span>两种 Decoder-free 与 JEPA-Duplex</a>
-      <a class="toc-link" href="#s11"><span class="toc-num">11</span>四阶段训练与受控消融方案</a>
+      <a class="toc-link" href="#s10"><span class="toc-num">10</span>六步方案总览与 80ms 闭环</a>
+      <a class="toc-link" href="#s11"><span class="toc-num">11</span>JEPA-Duplex 架构蓝图与机理</a>
+      <a class="toc-link" href="#s12"><span class="toc-num">12</span>四阶段训练与受控消融方案</a>
     </nav>
   </aside>
 
@@ -592,32 +593,135 @@
       </section>
 
       <!-- ============================================================ -->
-      <!-- SLIDE 10: TWO DECODER-FREE & JEPA-DUPLEX PROPOSAL -->
+      <!-- SLIDE 10: SIX-STEP DESIGN ROADMAP & 80MS REAL-TIME LOOP -->
       <!-- ============================================================ -->
       <section id="s10" class="slide">
         <div class="slide-header">
           <div>
-            <span class="slide-kicker rose">09 · Research Proposal · JEPA-Duplex Architecture</span>
-            <h2>概念正名与架构提案：JEPA 赋能的真 Encoder-free + Decoder-free 全双工</h2>
+            <span class="slide-kicker rose">09 · Research Proposal · Step-by-Step Synthesis</span>
+            <h2>从前作积淀到 JEPA-Duplex：双重 Decoder-free 与六步方案总览</h2>
           </div>
         </div>
 
         <div class="principle-grid">
           <div class="principle-card purple">
-            <div class="p-tag">概念正名 ① · 理解/预判侧 Decoder-free（JEPA 主场）</div>
-            <h4>去掉“波形重建解码器”与“外部 Whisper 教师”</h4>
-            <p>全双工的听觉理解、抗噪与话轮/打断预判完全无需重建用户波形。在 Mel-LLM 式无编码器主干的<strong>浅中层（L4–L16）挂载自监督因果 JEPA 支路</strong>（以 EMA 自身浅中层为 Target 预测未来 1–4 槽用户隐表征），<strong>训练期自驱提纯语义与话轮预判，推理期彻底剪枝（0 额外开销）</strong>！</p>
+            <div class="p-tag">概念正名 ① · 左脑理解/预判侧 Decoder-free（JEPA 主场）</div>
+            <h4>去掉“波形重建解码器”与“外部 Whisper 教师”，推理期零开销</h4>
+            <p>听懂用户、抗混响与提前预判打断根本无需重建用户波形。在 Mel-LLM 式无编码器主干的<strong>浅中层（L4–L16）挂载自监督因果 JEPA</strong>（自身 EMA 预测未来 1–4 拍用户隐表征），<strong>训练期自驱提纯语义与话轮预判，推理期直接剪枝（0 毫秒延迟）</strong>！</p>
           </div>
           <div class="principle-card rose">
-            <div class="p-tag">概念正名 ② · 发声侧 Decoder-free（物理声波约束）</div>
-            <h4>去掉“独立序列 Talker / 重型 Codec Decoder”</h4>
-            <p>JEPA 丢掉了声波相位开不了口，右脑必须由单主干直接驱动 <strong>4 层 MeanFlow 单步发声头（~1–2 ms）</strong>完成高保真声学落地：<strong>稳健档</strong>对接 2–5M 极轻因果流式 Vocoder；<strong>极致 0 神经编解码档</strong>直接预测<strong>非对称窗因果复数 STFT / MDCT Patch</strong>，经零参数确定性 <strong>iSTFT / iMDCT</strong> 还原波形！</p>
+            <div class="p-tag">概念正名 ② · 右脑发声侧 Decoder-free（绝不走 JEPA！）</div>
+            <h4>去掉“独立 Talker / 重型 Codec Decoder / 外挂 Vocoder 猜相位”</h4>
+            <p>JEPA 丢相位不能发声；右脑由融合自声历史 \(s_{t-1}\) 与文本 \(z_t\) 的主干顶层 \(h_t\) 驱动 <strong>4 层 MeanFlow 1 步头（~1–2 ms）</strong>：<strong>稳健档 A</strong> 对接 2–5M 极轻因果 Vocoder；<strong>极致 0 神经编解码档 B</strong> 直接输出无损<strong>因果 MDCT（首选：纯实数/0 冗余）或复数 STFT</strong>，一行纯数学零参数 <strong>iMDCT / iSTFT</strong> 播音！</p>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>构建步骤 / 架构模块</th>
+                <th>直接借力的前序工作</th>
+                <th>我们的核心改造与原创设计</th>
+                <th>攻克的系统 / 数学痛点</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>① 去 VQ 连续基调</strong></td>
+                <td>MELLE / KALL-E</td>
+                <td>吸收“单阶段连续建模 + 12.5 Hz 低帧率甜点”，果断排雷单步对角高斯与有损 Mel 猜相位</td>
+                <td>彻底摆脱 8 层 RVQ 量化损失与 AR+NAR 级联</td>
+              </tr>
+              <tr>
+                <td><strong>② 真 Encoder-free 入口</strong></td>
+                <td>Mel-LLM</td>
+                <td>锁定 <strong>12.5 Hz（80 ms/拍）严格因果零前瞻裸频谱</strong>；为 \(u_t, s_{t-1}\) 配独立投影 \(W_{\text{user}}, W_{\text{sys}}\)</td>
+                <td>砍掉 7 级重型编码器，打断粒度压进 <strong>80 ms</strong>，原生涌现神经 AEC</td>
+              </tr>
+              <tr>
+                <td><strong>③ 三流主干 + MoT</strong></td>
+                <td>Haru-4B + Mel-LLM</td>
+                <td>单位置三流相加 \(\mathbf{e}_t = W_{\text{user}}(u_t)+W_{\text{sys}}(s_{t-1})+E_{\text{text}}(z_{t-1})\)；<strong>共享 Attn + 拆分声学/文本 FFN（MoT）</strong></td>
+                <td>1× 紧凑序列听-说零延迟耦合；顶层文本 FFN 死守 Spoken QA 智商</td>
+              </tr>
+              <tr>
+                <td><strong>④ 左脑因果 JEPA</strong></td>
+                <td>Audio-JEPA / WavJEPA</td>
+                <td>训练期在浅中层（L4–L16）挂自身 EMA 因果 Predictor 预测未来 80–320 ms；<strong>推理期彻底剪枝</strong></td>
+                <td>零外部 Whisper 教师治愈 Mel-LLM 的 QA 掉点 + 提前预判打断，推理 0 开销</td>
+              </tr>
+              <tr>
+                <td><strong>⑤ 右脑 1 步无损出声</strong></td>
+                <td>VibeVoice + Haru-4B + MDCTCodec</td>
+                <td>顶层 \(h_t\) 驱动 <strong>4 层 MeanFlow 1 步头</strong> + 静音门控；A 档极轻因果 Vocoder vs <strong>B 档 MDCT/复数 STFT + 零参数 iMDCT/iSTFT</strong></td>
+                <td>突破单步 VAE 模糊与多步扩散延迟；探测完全 0 神经编解码的音质-延迟前沿</td>
+              </tr>
+              <tr>
+                <td><strong>⑥ 四阶段渐进内化</strong></td>
+                <td>Diffusion Forcing + DPO</td>
+                <td>听觉与 JEPA 内化 → 1 步发声（带噪历史抗漂移）→ 双工三流与 RIR 回声联训 → 策略精调</td>
+                <td>杜绝早期声学梯度冲毁 LLM 权重与长对话误差累积漂移</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="loop-flow">
+          <div class="loop-flow-head">⚡ 线上实时推理闭环总览：每 80 ms（12.5 Hz）单拍端到端流水线（JEPA 已剪枝，0 额外开销）</div>
+          <div class="loop-steps">
+            <div class="loop-node amber">
+              <div class="loop-node-title">1. 真 Encoder-free 三流输入</div>
+              <ul>
+                <li>用户 80 ms 因果裸频谱 \(u_t \xrightarrow{W_{\text{user}}}\)</li>
+                <li>系统上拍反馈 \(s_{t-1} \xrightarrow{W_{\text{sys}}}\)</li>
+                <li>内心文本/门控 \(z_{t-1} \xrightarrow{E_{\text{text}}}\)</li>
+              </ul>
+            </div>
+            <div class="loop-arrow">→</div>
+            <div class="loop-node purple">
+              <div class="loop-node-title">2. 单位置相加 + 32L MoT LLM</div>
+              <ul>
+                <li>三流同位置相加（序列 1×）</li>
+                <li>浅中层（JEPA 提纯）抗噪 + AEC</li>
+                <li>顶层文本 FFN 稳健推理 → 输出 \(h_t\)</li>
+              </ul>
+            </div>
+            <div class="loop-arrow">→</div>
+            <div class="loop-node emerald">
+              <div class="loop-node-title">3. 左脑门控 + 右脑 1 步头</div>
+              <ul>
+                <li><strong>左脑 Text/Gate</strong>：吐词 / <code>&lt;pad&gt;</code> / <code>&lt;EOP&gt;</code></li>
+                <li>静音 <code>&lt;pad&gt;</code> 门控跳过采样（省 50% 算力）</li>
+                <li><strong>右脑 4L MeanFlow</strong>：1 步出 \(\hat{s}_t\) (~1–2 ms)</li>
+              </ul>
+            </div>
+            <div class="loop-arrow">→</div>
+            <div class="loop-node rose">
+              <div class="loop-node-title">4. 双档位播音 + 回环下一拍</div>
+              <div class="loop-routes">
+                <div class="loop-route"><strong>路线 A（稳健）</strong>：因果 Mel → 2–5M 因果 Vocoder</div>
+                <div class="loop-route dark"><strong>路线 B（0 神经解码）</strong>：因果 MDCT / 复数 STFT → 零参数 <code>iMDCT / iSTFT</code></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================================================ -->
+      <!-- SLIDE 11: JEPA-DUPLEX ARCHITECTURE BLUEPRINT & MECHANISMS -->
+      <!-- ============================================================ -->
+      <section id="s11" class="slide">
+        <div class="slide-header">
+          <div>
+            <span class="slide-kicker rose">10 · Architecture Blueprint · JEPA-Duplex</span>
+            <h2>JEPA-Duplex 终极架构蓝图与四大核心设计机理</h2>
           </div>
         </div>
 
         <figure class="fig tall">
           <div class="fig-stage"><img src="./assets/diagrams/jepa_duplex_blueprint.svg" alt="JEPA-Duplex Architecture Blueprint" /></div>
-          <figcaption><span class="ftag custom">立项架构蓝图</span><strong>JEPA-Duplex 全双工统一架构</strong>：12.5 Hz（80 ms）真 Encoder-free 双声道因果输入 + 单位置三流相加 + MoT 模态解耦 FFN + 浅中层因果 JEPA 预判（推理期剪枝）+ 静音门控 4 层 MeanFlow 单步发声头。</figcaption>
+          <figcaption><span class="ftag custom">立项架构蓝图</span><strong>JEPA-Duplex 全双工统一架构</strong>：12.5 Hz（80 ms）真 Encoder-free 双声道因果输入 + 单位置三流相加 + MoT 模态解耦 FFN + 浅中层因果 JEPA 预判（推理期剪枝）+ 静音门控 4 层 MeanFlow 单步发声头（路线 A 极轻 Vocoder vs 路线 B MDCT/STFT + 零参数 iMDCT/iSTFT）。</figcaption>
         </figure>
 
         <div class="principle-grid">
@@ -631,16 +735,26 @@
             <h4>精准呼应 Mel-LLM 层级分化律</h4>
             <p>共享 Attention 负责每层听-说深交互，将 FFN 拆为文本/声学双专家（MoT），避免浅中层声学解码破坏顶层 Spoken QA 世界知识；同时利用内心文本流的 <code>&lt;pad&gt;</code> 静音门控跳过无声槽 MeanFlow 采样，杜绝静音底噪嗡嗡声并节省 ~50% 发声头算力。</p>
           </div>
+          <div class="principle-card rose">
+            <div class="p-tag">设计原理 C · 路线 B 为什么首选 MDCT / 复数 STFT？</div>
+            <h4>从物理上消灭“Mel 丢相位 → Vocoder 硬猜”级联失配</h4>
+            <p><code>Wave → Mel</code> 丢相位且压扁频率，必然倒逼外挂神经 Vocoder；而 <strong>MDCT（MP3/Opus 数学基石）</strong> 100% 数学无损可逆且<strong>纯实数（无 \(2\pi\) 相位跳变）、维度比复数 STFT 减半（0 冗余）、50% 重叠平滑无爆音</strong>，配合 MeanFlow 流场防相位抵消，一行零参数 <code>iMDCT</code> 即可出声！</p>
+          </div>
+          <div class="principle-card purple">
+            <div class="p-tag">设计原理 D · 训练期 JEPA 提纯，推理期零开销剪枝</div>
+            <h4>明确左右脑解耦：JEPA 绝不用于发声，专注语义与预判</h4>
+            <p>浅中层因果 JEPA 在训练期借“熵过滤”滤除噪点混响、拉回 Spoken QA 智商并提前 100–300 ms 预判打断；<strong>推理上线前直接剪枝 EMA Target 与 Predictor</strong>，右脑发声则由接收完整自声流 \(s_{t-1}\) 的顶层 \(h_t\) 经 4 层 MeanFlow 独立完成，互不干扰！</p>
+          </div>
         </div>
       </section>
 
       <!-- ============================================================ -->
-      <!-- SLIDE 11: TRAINING CURRICULUM & CONTROLLED ABLATION MATRIX -->
+      <!-- SLIDE 12: TRAINING CURRICULUM & CONTROLLED ABLATION MATRIX -->
       <!-- ============================================================ -->
-      <section id="s11" class="slide">
+      <section id="s12" class="slide">
         <div class="slide-header">
           <div>
-            <span class="slide-kicker">10 · Training Protocol &amp; Experimental Verification Plan</span>
+            <span class="slide-kicker">11 · Training Protocol &amp; Experimental Verification Plan</span>
             <h2>四阶段渐进内化课程与受控消融实验矩阵</h2>
           </div>
         </div>
@@ -715,7 +829,7 @@
               <tr>
                 <td><strong>Exp-4 (H4 · 极致边界)</strong><br/>0 神经解码器音质边界探测</td>
                 <td>MeanFlow → Mel → 轻因果流式 Vocoder（路线 A）</td>
-                <td>MeanFlow → <strong>非对称窗因果复数 STFT / MDCT → 确定性 iSTFT</strong>（路线 B）</td>
+                <td>MeanFlow → <strong>非对称窗因果 MDCT（首选）/ 复数 STFT → 确定性 iMDCT / iSTFT</strong>（路线 B）</td>
                 <td>UTMOS、DNSMOS、PESQ、端到端 TTFA 延迟、推理 FLOPs</td>
                 <td>定量绘制“完全 0 神经编解码器”与“极轻因果 Vocoder”的音质-延迟帕累托前沿，确立双 Free 全双工的实用门槛</td>
               </tr>
@@ -735,7 +849,7 @@
     </div>
     <div class="hud-group">
       <button id="prev-slide" class="btn" type="button">← 上一页</button>
-      <span id="slide-counter">1 / 11</span>
+      <span id="slide-counter">1 / 12</span>
       <button id="next-slide" class="btn primary" type="button">下一页 →</button>
       <button class="btn theme-btn" type="button">☾ 暗色</button>
     </div>

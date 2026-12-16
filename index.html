@@ -957,6 +957,136 @@ for p_ctx, p_tgt in zip(context_encoder.parameters(), target_encoder.parameters(
             </figcaption>
           </figure>
 
+          <h4>一步一步搭积木：如何借助前作与自研设计实现双 Free 全双工？</h4>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>构建步骤</th>
+                  <th>借力前作</th>
+                  <th>我们自己的设计与破局</th>
+                  <th>解决的核心痛点</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>第 1 步 · 去 VQ 连续基调</strong></td>
+                  <td>MELLE / KALL-E</td>
+                  <td>确立单阶段连续建模与 12.5 Hz 甜点；避开单步对角高斯模糊与 Mel 丢相位猜相位</td>
+                  <td>摆脱 8 层 RVQ 量化有损与 AR+NAR 级联</td>
+                </tr>
+                <tr>
+                  <td><strong>第 2 步 · 真 Encoder-free 入口</strong></td>
+                  <td>Mel-LLM</td>
+                  <td>采用 <strong>12.5 Hz（80 ms）严格因果零前瞻裸频谱</strong>；为 \(u_t, s_{t-1}\) 设独立投影 \(W_{\text{user}}, W_{\text{sys}}\)</td>
+                  <td>砍掉 7 级重型编码器，打断颗粒度压进 80 ms，浅层原生涌现神经 AEC</td>
+                </tr>
+                <tr>
+                  <td><strong>第 3 步 · 三流主干 + MoT</strong></td>
+                  <td>Haru-4B + Mel-LLM</td>
+                  <td>单位置三流相加 \(\mathbf{e}_t = W_{\text{user}}(u_t)+W_{\text{sys}}(s_{t-1})+E_{\text{text}}(z_{t-1})\)；共享 Attn + 拆分声学/文本 FFN（MoT）</td>
+                  <td>1× 紧凑序列听-说零延迟耦合；死守顶层 Spoken QA 世界知识</td>
+                </tr>
+                <tr>
+                  <td><strong>第 4 步 · 左脑因果 JEPA</strong></td>
+                  <td>Audio-JEPA / WavJEPA</td>
+                  <td>训练期在浅中层（L4–L16）挂自身 EMA 因果 Predictor 预测未来 80–320 ms；<strong>推理期彻底剪枝</strong></td>
+                  <td>100% 理解侧 Decoder-free，零外部 Whisper 教师治愈 QA 掉点 + 提前预判打断</td>
+                </tr>
+                <tr>
+                  <td><strong>第 5 步 · 右脑 1 步无损出声</strong></td>
+                  <td>VibeVoice + Haru-4B + MDCTCodec</td>
+                  <td>绝不走 JEPA！由顶层 \(h_t\) 驱动 <strong>4 层 MeanFlow 1 步头</strong> + 静音门控；A 档极轻因果 Vocoder vs <strong>B 档因果 MDCT/复数 STFT + 零参数 iMDCT/iSTFT</strong></td>
+                  <td>突破单步 VAE 模糊与多步扩散延迟；彻底避开 <code>Wave → Mel</code> 丢相位，消灭神经解码器</td>
+                </tr>
+                <tr>
+                  <td><strong>第 6 步 · 四阶段渐进训练</strong></td>
+                  <td>Diffusion Forcing + DPO</td>
+                  <td>听觉+JEPA → 1 步发声（带噪历史抗漂移）→ 全双工三流与 RIR 回声联训 → 策略对齐</td>
+                  <td>避免早期随机声学梯度冲毁预训练 LLM 与长对话误差漂移</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="loop-flow">
+            <div class="loop-flow-head">⚡ 终极总览：线上每 80 ms（12.5 Hz）单拍实时全双工闭环（JEPA 已剪枝，0 额外开销）</div>
+            <div class="loop-steps">
+              <div class="loop-node amber">
+                <div class="loop-node-title">1. 真 Encoder-free 三流输入</div>
+                <ul>
+                  <li>用户 80 ms 因果裸频谱 \(u_t \xrightarrow{W_{\text{user}}}\)</li>
+                  <li>系统上拍反馈 \(s_{t-1} \xrightarrow{W_{\text{sys}}}\)</li>
+                  <li>内心文本/门控 \(z_{t-1} \xrightarrow{E_{\text{text}}}\)</li>
+                </ul>
+              </div>
+              <div class="loop-arrow">→</div>
+              <div class="loop-node purple">
+                <div class="loop-node-title">2. 单位置相加 + 32L MoT LLM</div>
+                <ul>
+                  <li>三流同位置相加（序列 1×）</li>
+                  <li>浅中层（JEPA 提纯）抗噪 + AEC</li>
+                  <li>顶层文本 FFN 稳健推理 → 输出 \(h_t\)</li>
+                </ul>
+              </div>
+              <div class="loop-arrow">→</div>
+              <div class="loop-node emerald">
+                <div class="loop-node-title">3. 左脑门控 + 右脑 1 步头</div>
+                <ul>
+                  <li><strong>左脑 Text/Gate</strong>：吐词 / <code>&lt;pad&gt;</code> / <code>&lt;EOP&gt;</code></li>
+                  <li>静音 <code>&lt;pad&gt;</code> 门控跳过采样（省 50% 算力）</li>
+                  <li><strong>右脑 4L MeanFlow</strong>：1 步出 \(\hat{s}_t\) (~1–2 ms)</li>
+                </ul>
+              </div>
+              <div class="loop-arrow">→</div>
+              <div class="loop-node rose">
+                <div class="loop-node-title">4. 双档位播音 + 回环下一拍</div>
+                <div class="loop-routes">
+                  <div class="loop-route"><strong>路线 A（稳健）</strong>：因果 Mel → 2–5M 极轻因果 Vocoder</div>
+                  <div class="loop-route dark"><strong>路线 B（0 神经解码）</strong>：因果 MDCT（首选）/ 复数 STFT → 零参数 <code>iMDCT / iSTFT</code></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <h4>为什么路线 B 用 MDCT / 复数 STFT 能真正做到 0 神经解码器？（对比有损 Mel-spec，24 kHz 每拍 80 ms = 8 帧）</h4>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>发声输出目标</th>
+                  <th>每拍（80 ms）维度</th>
+                  <th>是否数学无损保留相位</th>
+                  <th>如何变回 PCM 声波</th>
+                  <th>核心优劣势与定位</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Mel-spec</strong>（MELLE / 路线 A）</td>
+                  <td><code>8 × 80 = 640</code> 维</td>
+                  <td>✗（丢相位 + 压扁频率）</td>
+                  <td>必须外挂神经 Vocoder（HiFi-GAN / Vocos）猜相位</td>
+                  <td>平滑好学、稳健兜底，但尾部仍绑神经解码器、非真 Decoder-free</td>
+                </tr>
+                <tr>
+                  <td><strong>复数 STFT</strong>（路线 B-1）</td>
+                  <td><code>8 × 514 ≈ 4112</code> 维</td>
+                  <td><strong>✓（100% 精确可逆）</strong></td>
+                  <td>纯数学 0 参数 <code>iSTFT</code></td>
+                  <td>零神经解码器，但实部+虚部冗余 2× 且存在 \(2\pi\) 相位跳变，拟合较难</td>
+                </tr>
+                <tr>
+                  <td><strong>MDCT</strong>（路线 B-2 · <strong>首选</strong>）</td>
+                  <td><code>8 × 240 = 1920</code> 维<br/>*(16 kHz 仅 1280 维)*</td>
+                  <td><strong>✓（100% 精确可逆，TDAC）</strong></td>
+                  <td>纯数学 0 参数 <code>iMDCT</code></td>
+                  <td>MP3/AAC/Opus 数学基石：<strong>纯实数无相位跳变、0 冗余、50% 重叠平滑无接缝爆音</strong></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
           <h3>8.4 四阶段渐进训练路线（直接联合训必崩，必须分步内化！）</h3>
           <ol>
             <li><strong>Stage 1 · 听觉与世界模型内化（Mel-LLM + 因果 JEPA）</strong>：冻结顶层文本 FFN，开放 <code>Linear_user</code> 与浅中层声学 FFN；在流式 ASR + 副语言理解的基础上叠加<strong>浅中层因果 JEPA 未来预测损失（EMA 自身浅中层预测未来 1~4 槽表征）</strong>，把无编码器浅中层自我驯化成强抗噪听觉大脑。</li>
