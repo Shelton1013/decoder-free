@@ -199,6 +199,26 @@
               <li><strong>复杂度前置的工程收益</strong>：把声学精细雕刻前移至离线 Stage-1 预训练，Stage-2 AR 仅喂具体采样点 \(\mathbf{z}_{&lt;t}\) 紧贴发音分支连贯推进，在自然度与零样本相似度上全面超越直出梅尔谱。</li>
             </ul>
           </div>
+
+          <div class="principle-card purple">
+            <div class="p-tag">原理 3 · Flow-VAE vs 普通 VAE（核心区别速记）</div>
+            <h4>主干完全一致，唯一差别在 KL 分支：用可逆 Flow 把单高斯先验“揉复杂”</h4>
+            <ul>
+              <li><strong>普通 VAE 的死结</strong>：直接拿后验 \(\mathcal{N}(Z_\mu, Z_\sigma)\) 硬对齐各向同性球形先验 \(\mathcal{N}(0, I)\)——强 KL 会把复杂语音特征压扁发糊，弱 KL 又导致后验坍缩成孤立尖峰、下游 AR 学不动；</li>
+              <li><strong>Flow-VAE 的破局</strong>：重参数化采样出 \(Z\) 后，Decoder 路径不变，但在 <strong>KL 分支插入可逆 Normalizing Flow \(Z'=f(Z)\)</strong>，在变换空间对齐 \(\mathcal{N}(0,I)\)；反推回 \(Z\) 空间等价于赋予<strong>能贴合复杂声学耦合的非高斯先验</strong>；</li>
+              <li><strong>一句话讲清价值</strong>：即便在强 KL 权重下也能兼顾<strong>高保真声学细节</strong>与<strong>平滑规整潜空间</strong>。</li>
+            </ul>
+          </div>
+
+          <div class="principle-card amber">
+            <div class="p-tag">原理 4 · Flow-VAE 在二阶段的具体分工（全量冻结）</div>
+            <h4>训练靠 Encoder、推理靠 Decoder，Flow 模块二阶段全程退场零开销</h4>
+            <ul>
+              <li><strong>阶段 2 训练（仅 Encoder 上场）</strong>：冻结的 Encoder 一鱼两吃——采样具体潜向量 \(Z\) 作为 AR 的 Teacher-Forcing 输入，同时输出分布 \((Z_\mu, Z_\sigma)\) 作为纯 KL 损失的真值标签；<strong>Decoder 不跑（省显存）</strong>；</li>
+              <li><strong>阶段 2 推理（仅 Decoder 收尾）</strong>：由 Speaker Encoder 抽音色 + 文本条件驱动 AR 逐帧采样 \(\hat{z}_t\)，分布逼近 \(\mathcal{N}_{\text{end}}\) 即停，最后送入冻结的 <strong>Flow-VAE Decoder</strong> 一步还原波形；</li>
+              <li><strong>零推理负担</strong>：Normalizing Flow 仅在阶段 1 塑形潜空间，<strong>二阶段训练与推理均不运行</strong>。</li>
+            </ul>
+          </div>
         </div>
 
         <div class="handoff-bar">
