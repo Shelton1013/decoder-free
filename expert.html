@@ -141,10 +141,19 @@
               <li><strong>Post-Net 事后补偿</strong>：整句粗梅尔 \([\mathbf{y}'_0,\dots,\mathbf{y}'_{T-1}]\) 生成完毕后，用多层 1D 卷积同时聚合前后帧与跨频带上下文预测精细残差 \(\mathbf{y}''=\mathbf{y}'+\Delta\mathbf{y}\)（训练期对 \(\mathbf{y}',\mathbf{y}''\) 双路监督 \(\mathcal{L}_{\text{reg}}\)），弥补单步对角高斯的精细度短板。</li>
             </ul>
           </div>
+
+          <div class="principle-card amber" style="grid-column: 1 / -1;">
+            <div class="p-tag">原理 3 · 梅尔空间的物理硬伤（为何 MELLE 只是 VQ-free，而非真 Decoder-free？）</div>
+            <h4>Wave → Mel-spec 是不可逆的有损压缩；Mel-spec → Wave 靠 Vocoder “猜相位”并非找回真正丢失的信息</h4>
+            <ul>
+              <li><strong>不可逆的两重信息丢失</strong>：原始波形转为 80 维 Mel-spec 时，既<strong>彻底扔掉了声波相位（Phase）</strong>，又把 513 个线性细频点强行压扁成 80 个粗梅尔频带——在数学上是不可逆的多对一有损压缩；</li>
+              <li><strong>Vocoder 只是“脑补猜相位”，并非还原真实丢失信息</strong>：因此 <code>Mel-spec → Wave</code> 无法用数学逆变换恢复，只能外挂独立训练的神经声码器（HiFi-GAN / Vocos）强行猜测合理相位——既存在两阶段级联失配（梅尔细微瑕疵易被放大为电音毛刺），也说明尾部依然绑定了独立神经解码器，<strong>不属于真 Decoder-free</strong>（与后文无损可逆的复数 STFT/MDCT + 零参数 iSTFT 形成鲜明对照）。</li>
+            </ul>
+          </div>
         </div>
 
         <div class="handoff-bar">
-          <strong>结构天花板 → 引出 KALL-E：</strong> MELLE 之所以被迫拼凑对角高斯 + 4 项 Loss + 非因果 Post-Net，根因在于直接在高维强耦合的原始梅尔空间硬建模。下一篇 <strong>KALL-E</strong> 正面破局：前置 12.5 Hz Flow-VAE 将语音整理进规整连续潜空间，LM 端彻底砍掉 Post-Net、点回归与 Flux Loss，仅凭纯 KL 分布匹配一步到位！
+          <strong>结构天花板 → 引出 KALL-E：</strong> MELLE 之所以被迫拼凑对角高斯 + 4 项 Loss + 非因果 Post-Net + 外挂 Vocoder 猜相位，根因在于直接在有损强耦合的原始梅尔空间硬建模。下一篇 <strong>KALL-E</strong> 正面破局：前置 12.5 Hz Flow-VAE 直接从波形端到端整理出规整连续潜空间并自带波形 Decoder，LM 端彻底砍掉 Post-Net、点回归与 Flux Loss，仅凭纯 KL 分布匹配一步到位！
         </div>
       </section>
 
