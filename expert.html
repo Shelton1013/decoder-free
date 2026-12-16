@@ -39,7 +39,7 @@
       <div class="toc-group-label">连续化生成主线（原理深挖）</div>
       <a class="toc-link" href="#s02"><span class="toc-num">02</span>MELLE · Latent Sampling 与 Post-Net</a>
       <a class="toc-link" href="#s03"><span class="toc-num">03</span>KALL-E · Why Flow-VAE 与优势</a>
-      <a class="toc-link" href="#s04"><span class="toc-num">04</span>Mel-LLM · 层级分化与信息瓶颈</a>
+      <a class="toc-link" href="#s04"><span class="toc-num">04</span>Mel-LLM · 真 Encoder-free 机理</a>
       <a class="toc-link" href="#s05"><span class="toc-num">05</span>VibeVoice · 7.5Hz 与 σ-VAE 原理</a>
       <a class="toc-link" href="#s06"><span class="toc-num">06</span>Haru-4B · 三流融合与 MeanFlow</a>
 
@@ -243,14 +243,24 @@
         </figure>
 
         <div class="principle-grid">
+          <div class="principle-card">
+            <div class="p-tag">原理 1 · MELLE vs Mel-LLM 核心区别与裸 Mel 进主干的作用</div>
+            <h4>同吃裸 Mel，但一个是 VQ-free TTS，一个是真 Encoder-free 听说底座</h4>
+            <ul>
+              <li><strong>赛道与砍掉的模块不同</strong>：MELLE 是从头训练的纯单向 TTS，砍掉的是 EnCodec 离散量化器（<strong>VQ-free</strong>）；Mel-LLM 基于预训练 <strong>Phi-4-MM (32L + LoRA)</strong> 面向听懂语音与听说一体，砍掉的是 Whisper/Conformer 等理解侧语音编码器（<strong>Encoder-free</strong>）；</li>
+              <li><strong>Mel 进 MELLE（AR Transformer Decoder）的作用</strong>：仅作为<strong>声学自回归历史帧（\(\mathbf{y}_{&lt;t} \to \mathbf{y}_t\)）与 3 秒音色前缀</strong>，驱动逐帧声学外推与克隆，不具备语音理解与问答能力；</li>
+              <li><strong>Mel 进 Mel-LLM（预训练 LLM）的作用</strong>：在左路理解分支充当<strong>完整听觉感知输入</strong>（<code>Mel + Prompt → Text Response</code>），迫使 LLM 内部在 CE 梯度下自发完成声学-音素-语义抽象；在右路 TTS 分支则直接复用 MELLE 结构以实测单步 VAE 上限。</li>
+            </ul>
+          </div>
+
           <div class="principle-card amber">
-            <div class="p-tag">原理 1 · 自发层级分化（Implicit Encoder Absorption）</div>
+            <div class="p-tag">原理 2 · 自发层级分化（Implicit Encoder Absorption）</div>
             <h4>逐层 LoRA 冻结实证：LLM 浅中层如何“内化”编码器？</h4>
-            <p>逐段冻结顶层 LoRA（L28–31 乃至 L24–31）几乎不引起 ASR 退化。这证实了<strong>深度 Transformer 的容量自组织律</strong>：在端到端跨模态梯度驱动下，浅中层（L1–23）自发承担时频局部整合与音素抽象（扮演内置编码器），而顶层（L24–31）保留预训练语言先验与推理结构——<strong>直接为全双工采用 MoT 分层/分路保护顶层智商提供了实验依据！</strong></p>
+            <p>逐段冻结顶层 LoRA（L28–31 乃至 L24–31）几乎不引起 ASR 退化。这证实了<strong>深度 Transformer 的容量自组织律</strong>：在裸 Mel 端到端跨模态梯度驱动下，浅中层（L1–23）自发承担时频局部整合与音素抽象（扮演内置编码器），而顶层（L24–31）保留预训练语言先验与推理结构——<strong>直接为全双工采用 MoT 分层/分路保护顶层智商提供了实验依据！</strong></p>
           </div>
 
           <div class="principle-card rose">
-            <div class="p-tag">原理 2 · Acoustic-Semantic Trade-off 的信息瓶颈解释</div>
+            <div class="p-tag">原理 3 · Acoustic-Semantic Trade-off 的信息瓶颈解释</div>
             <h4>为何副语言任务反超，但知识型 Spoken QA 偏弱？</h4>
             <ul>
               <li><strong>副语言反超</strong>：预训练 ASR 编码器是追求“文本不变性”的强信息瓶颈，过早滤除了情绪、笑声、口音与声学环境；裸梅尔直入消除了早滤损失；</li>
@@ -258,16 +268,10 @@
             </ul>
           </div>
 
-          <div class="principle-card">
-            <div class="p-tag">原理 3 · 帧率甜点与底座 Temporal Prior 匹配</div>
-            <h4>为何 12.5 Hz（8×）胜出且依赖 Phi-4-MM 初始化？</h4>
-            <p>50/100 Hz 虽略降 WER 但序列膨胀拖慢训练；12.5 Hz 实现 <strong>1.57× 训练加速</strong>且 WER 仅微弱退化。关键机制在于<strong>时序步频先验匹配</strong>：多模态底座 Phi-4-MM 原生适应 12.5 Hz 声学 token 步频，强行改为 25 Hz 会破坏预训练时序注意力分布并在低数据下引发适配困难。</p>
-          </div>
-
           <div class="principle-card purple">
-            <div class="p-tag">原理 4 · TTS 分支的“排雷价值”</div>
+            <div class="p-tag">原理 4 · TTS 分支的“排雷价值”（复用 MELLE 的边界）</div>
             <h4>坦诚证伪单步 VAE 的高保真天花板</h4>
-            <p>尽管 3 层 256 维 Residual MLP + 5 层 Conv1D Post-Net 跑通了零编码器、零 RVQ 统一梅尔生成，但评测（LibriSpeech Whisper-large-v3 WER &amp; UTMOS）明确证实：<strong>Next-Token VAE 直接生成连续梅尔谱仍显著落后于 Latent Diffusion</strong>——从反面坐实了高保真连续发声头必须升级为局部扩散/流匹配头！</p>
+            <p>右路直接沿用 MELLE 式 3 层 256 维 Residual MLP VAE + 5 层 Conv1D Post-Net 跑通了零编码器、零 RVQ 统一梅尔生成，但评测（LibriSpeech Whisper-large-v3 WER &amp; UTMOS）明确证实：<strong>Next-Token VAE 直接生成连续梅尔谱仍显著落后于 Latent Diffusion</strong>——从反面坐实了高保真连续发声头必须升级为局部扩散/流匹配头！</p>
           </div>
         </div>
 
