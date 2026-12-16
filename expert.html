@@ -165,16 +165,10 @@
           两阶段解耦：① 预训练并冻结 <strong>12.5 Hz Flow-VAE（WaveVAE）</strong>，将波形映射为连续后验分布并自带波形 Decoder；② 单阶段 AR Transformer 喂入 <code>[声学提示, 文本, 历史采样 z_{&lt;t}]</code>，直接预测下一帧分布并与真实后验算<strong>纯 KL 散度 + 停帧分布 \(\mathcal{N}_{\text{end}}\)</strong>——同时规避 VQ、点回归、Post-Net 与多步扩散。
         </div>
 
-        <div class="fig-2col">
-          <figure class="fig">
-            <div class="fig-stage"><img src="./assets/figures/kalle_fig2.png" alt="KALL-E Fig 2" /></div>
-            <figcaption><span class="ftag">Fig. 2</span>左：Flow-VAE（重参数化 + Flow 先验 KL）；右：AR LM 纯 KL 对齐 \((Z_\mu, Z_\sigma)\) 与 \(\mathcal{N}_{\text{end}}\)。</figcaption>
-          </figure>
-          <figure class="fig">
-            <div class="fig-stage"><img src="./assets/diagrams/normalizing_flow_coupling.svg" alt="Affine Coupling Layer" /></div>
-            <figcaption><span class="ftag custom">数学机制</span>Affine Coupling：半通道直通 + 任意 NN 仿射变换，100% 精确可逆且雅可比下三角 \(O(D)\) 可算。</figcaption>
-          </figure>
-        </div>
+        <figure class="fig">
+          <div class="fig-stage"><img src="./assets/figures/kalle_fig2.png" alt="KALL-E Fig 2" /></div>
+          <figcaption><span class="ftag">Fig. 2</span>左：Flow-VAE（重参数化采样 \(Z\) → 波形 Decoder，旁路经可逆 Flow 对齐 \(\mathcal{N}(0,I)\)）；右：AR LM（Speaker Encoder 音色分布对齐 \(\mathcal{N}(0,I)\) + 文本 + 历史采样 \(Z\)，纯 KL 对齐 \((Z_\mu, Z_\sigma)\) 与停帧分布 \(\mathcal{N}_{\text{end}}\)）。</figcaption>
+        </figure>
 
         <div class="principle-grid">
           <div class="principle-card emerald">
@@ -182,7 +176,7 @@
             <h4>把梅尔谱的高帧率、强耦合与重建负担前置整理为规整低帧率潜空间</h4>
             <ul>
               <li><strong>原始梅尔谱的三大硬伤</strong>：帧率高（~80 Hz，长音频序列冗长）、帧间与跨频带强耦合（迫使 MELLE 堆砌 \(\mathcal{L}_{\text{flux}}\) 抗拷贝与非因果 Post-Net 修边），且丢失相位必须另接独立 Vocoder；</li>
-              <li><strong>端到端压缩 + 可逆流整理</strong>：Flow-VAE 直接从波形端到端压缩至 <strong>12.5 Hz</strong>（序列缩短 ~6×）并自带波形 Decoder，借助可逆 <strong>Normalizing Flow</strong> 打破单高斯瓶颈，将复杂声学纹理整理为紧凑连续潜空间；</li>
+              <li><strong>端到端压缩 + 声学整理</strong>：Flow-VAE 直接从波形端到端压缩至 <strong>12.5 Hz</strong>（序列缩短 ~6×）并自带波形 Decoder，借助可逆 Flow 打破单高斯瓶颈，将复杂声学纹理整理为紧凑连续潜空间；</li>
               <li><strong>刻意维持强 KL 权重（如 \(\beta=32\)）</strong>：不同于只追求重建指标（PESQ/STOI）而把 KL 压到近 0 的 VAE，KALL-E 主动牺牲微弱重建上限以防止后验坍缩成尖锐孤立流形，换取<strong>平滑低曲率分布空间</strong>，让下游 AR LM 易于拟合与零样本泛化。</li>
             </ul>
           </div>
@@ -205,7 +199,7 @@
             <h4>主干完全一致，唯一差别在 KL 分支：用可逆 Flow 把单高斯先验“揉复杂”</h4>
             <ul>
               <li><strong>普通 VAE 的死结</strong>：直接拿后验 \(\mathcal{N}(Z_\mu, Z_\sigma)\) 硬对齐各向同性球形先验 \(\mathcal{N}(0, I)\)——强 KL 会把复杂语音特征压扁发糊，弱 KL 又导致后验坍缩成孤立尖峰、下游 AR 学不动；</li>
-              <li><strong>Flow-VAE 的破局</strong>：重参数化采样出 \(Z\) 后，Decoder 路径不变，但在 <strong>KL 分支插入可逆 Normalizing Flow \(Z'=f(Z)\)</strong>，在变换空间对齐 \(\mathcal{N}(0,I)\)；反推回 \(Z\) 空间等价于赋予<strong>能贴合复杂声学耦合的非高斯先验</strong>；</li>
+              <li><strong>Flow-VAE 的破局</strong>：重参数化采样出 \(Z\) 后，Decoder 路径不变，但在 <strong>KL 分支插入可逆变换 \(Z'=f(Z)\)</strong> 后再对齐 \(\mathcal{N}(0,I)\)；反推回 \(Z\) 空间等价于赋予<strong>能贴合复杂声学耦合的非高斯先验</strong>；</li>
               <li><strong>一句话讲清价值</strong>：即便在强 KL 权重下也能兼顾<strong>高保真声学细节</strong>与<strong>平滑规整潜空间</strong>。</li>
             </ul>
           </div>
@@ -216,7 +210,7 @@
             <ul>
               <li><strong>阶段 2 训练（仅 Encoder 上场）</strong>：冻结的 Encoder 一鱼两吃——采样具体潜向量 \(Z\) 作为 AR 的 Teacher-Forcing 输入，同时输出分布 \((Z_\mu, Z_\sigma)\) 作为纯 KL 损失的真值标签；<strong>Decoder 不跑（省显存）</strong>；</li>
               <li><strong>阶段 2 推理（仅 Decoder 收尾）</strong>：由 Speaker Encoder 抽音色 + 文本条件驱动 AR 逐帧采样 \(\hat{z}_t\)，分布逼近 \(\mathcal{N}_{\text{end}}\) 即停，最后送入冻结的 <strong>Flow-VAE Decoder</strong> 一步还原波形；</li>
-              <li><strong>零推理负担</strong>：Normalizing Flow 仅在阶段 1 塑形潜空间，<strong>二阶段训练与推理均不运行</strong>。</li>
+              <li><strong>零推理负担</strong>：Flow 模块仅在阶段 1 塑形潜空间，<strong>二阶段训练与推理均不运行</strong>。</li>
             </ul>
           </div>
         </div>
