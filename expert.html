@@ -39,8 +39,8 @@
       <div class="toc-group-label">连续化生成主线（原理深挖）</div>
       <a class="toc-link" href="#s02"><span class="toc-num">02</span>MELLE · Latent Sampling 与 Post-Net</a>
       <a class="toc-link" href="#s03"><span class="toc-num">03</span>KALL-E · Why Flow-VAE 与优势</a>
-      <a class="toc-link" href="#s04"><span class="toc-num">04</span>VibeVoice · 7.5Hz 与 σ-VAE 原理</a>
-      <a class="toc-link" href="#s05"><span class="toc-num">05</span>Mel-LLM · 层级分化与信息瓶颈</a>
+      <a class="toc-link" href="#s04"><span class="toc-num">04</span>Mel-LLM · 层级分化与信息瓶颈</a>
+      <a class="toc-link" href="#s05"><span class="toc-num">05</span>VibeVoice · 7.5Hz 与 σ-VAE 原理</a>
       <a class="toc-link" href="#s06"><span class="toc-num">06</span>Haru-4B · 三流融合与 MeanFlow</a>
 
       <div class="toc-group-label">JEPA 与全双工立项提案</div>
@@ -63,7 +63,7 @@
           <span class="hero-tag">Research Briefing · Speech LLMs &amp; Full-Duplex Dialogue</span>
           <h1>从离散 Codec 到连续全双工与 JEPA：<br/>Encoder-free &amp; Decoder-free 架构设计原理与立项分析</h1>
           <p class="hero-lead">
-            聚焦纯语音演进主线——<strong>MELLE、KALL-E、VibeVoice、Mel-LLM、Haru-4B</strong> 及 <strong>Audio/Speech JEPA 家族</strong>，从信息论、变分推断、流匹配轨迹动力学与系统延迟约束出发，系统解构各代关键设计背后的 <strong>Why &amp; Principle</strong>，提出 <strong>JEPA-Duplex</strong> 全双工研究方案。
+            聚焦纯语音演进主线——<strong>MELLE、KALL-E、Mel-LLM、VibeVoice、Haru-4B</strong> 及 <strong>Audio/Speech JEPA 家族</strong>，从信息论、变分推断、流匹配轨迹动力学与系统延迟约束出发，系统解构各代关键设计背后的 <strong>Why &amp; Principle</strong>，提出 <strong>JEPA-Duplex</strong> 全双工研究方案。
           </p>
 
           <div class="thesis-strip">
@@ -88,7 +88,7 @@
           </div>
           <figcaption>
             <span class="ftag custom">技术演化全景</span>
-            <strong>汇报主线（2024–2026）</strong>：连续化生成线（MELLE → KALL-E → VibeVoice → Haru-4B）与去编解码表征线（Mel-LLM + Audio/Speech JEPA）在全双工场景汇合；每一步迭代均精准针对前一代的核心数学/系统瓶颈。
+            <strong>汇报主线（2024–2026）</strong>：12.5 Hz 单步连续探索（MELLE → KALL-E → Mel-LLM）暴露出声学-语义折衷与单步 VAE 上限，顺势引出 7.5 Hz 扩散/流匹配全双工（VibeVoice → Haru-4B）与 Audio/Speech JEPA，最终在 JEPA-Duplex 汇合。
           </figcaption>
         </figure>
       </section>
@@ -216,74 +216,17 @@
         </div>
 
         <div class="handoff-bar">
-          <strong>规模化与高保真边界 → 引出 VibeVoice：</strong> 12.5 Hz 在小时级多说话人长音频下仍显冗长；且当压缩比推向 3200×（7.5 Hz）的极限单帧密度时，单步参数化分布拟合复杂呼吸、笑声与多人韵律的能力仍逊于多峰扩散模型。
+          <strong>反向追问与承上启下 → 引出 Mel-LLM：</strong> MELLE 与 KALL-E 均止步于单工 TTS，且 KALL-E 依赖重型 Flow-VAE 压到 12.5 Hz。下一篇 <strong>Mel-LLM</strong> 直接挑战两条边界：① 能否彻底砍掉外部语音编码器，只用原始 Mel 8× 下采样到 <strong>12.5 Hz</strong> 实现真 Encoder-free 听说一体？② 在多模态 LLM 中沿用 MELLE 式单步 VAE + Post-Net 发声，天花板到底在哪？
         </div>
       </section>
 
       <!-- ============================================================ -->
-      <!-- SLIDE 04: VIBEVOICE -->
+      <!-- SLIDE 04: MEL-LLM -->
       <!-- ============================================================ -->
       <section id="s04" class="slide">
         <div class="slide-header">
           <div>
-            <span class="slide-kicker emerald">03 · Ultra-Low Frame Rate &amp; Next-Token Diffusion · 2025.08</span>
-            <h2>VibeVoice：3200× 极限压缩（7.5 Hz）与 \(\sigma\)-VAE 逐帧扩散原理</h2>
-          </div>
-          <div class="slide-ref">Microsoft Research · <a href="https://arxiv.org/abs/2508.19205" target="_blank">arXiv:2508.19205</a></div>
-        </div>
-
-        <div class="arch-strip">
-          <strong class="label">框架精要</strong>
-          7 级因果 ConvNeXt 连续双 Tokenizer（<strong>Acoustic \(\sigma\)-VAE + Semantic ASR-trained</strong>，同步运行于 <strong>7.5 Hz / 133.3 ms</strong>，64 维连续潜向量）+ Qwen2.5 LLM 主干 + <strong>4 层逐帧 Next-Token Diffusion Head</strong>，支持 64K 窗口一次性生成 90 分钟 4 人播客（并衍生 Realtime-0.5B 与 60 分钟 ASR）。
-        </div>
-
-        <figure class="fig">
-          <div class="fig-stage"><img src="./assets/figures/vibevoice_fig2.png" alt="VibeVoice Fig 2" /></div>
-          <figcaption><span class="ftag">Fig. 2</span>外慢内快逐帧扩散：大主干每 133 ms 仅前向 1 次提供条件，4 层扩散头 <code>D</code> 局域去噪出 7.5 Hz 声学潜变量，经声学解码 <code>A</code> 输出波形并同步经语义路 <code>S</code> 融合反馈。</figcaption>
-        </figure>
-
-        <div class="principle-grid">
-          <div class="principle-card emerald">
-            <div class="p-tag">原理 1 · 3200× 暴力压缩不崩的物理与信息论根基</div>
-            <h4>空间换时间 + 人类声道调制带宽匹配</h4>
-            <ul>
-              <li><strong>维度换帧率</strong>：放弃离散低 bit 码本，将 133.3 ms 内的基频曲线、共振峰转移与气声折叠进 <strong>64 维连续浮点通道</strong>；</li>
-              <li><strong>生理带宽对齐</strong>：人类构音器官调制速率仅 3–6 音节/秒，7.5 Hz 精确对齐半音节–单音素级有效信息率，剔除了 24 kHz 波形中 &gt;99% 的声带周期载波冗余；</li>
-              <li><strong>7 级因果 ConvNeXt</strong>：无二次方注意力的纯深度因果卷积逐级构建感受野，在超高压缩比下保住声学保真度（对比后文裸线性投影的 12.5 Hz 上限）。</li>
-            </ul>
-          </div>
-
-          <div class="principle-card purple">
-            <div class="p-tag">原理 2 · \(\sigma\)-VAE 防塌缩机理</div>
-            <h4>为何放弃可学习方差，改用预定义方差分布？</h4>
-            <p>标准 VAE 在强 GAN/重建损失驱动下易发生 <strong>Variance Collapse</strong>：编码器将不同帧方差压缩至极度不均或趋近 0，导致潜空间信噪比畸变、后端扩散模型的分数估计方差剧增。借鉴 LatentLM，\(\sigma\)-VAE 直接从<strong>预定义分布采样/固定 \(\sigma\)</strong>，强迫编码器仅在恒定受控噪声尺度下优化均值 \(\mu\)，构建出对扩散去噪极度友好的平滑潜流形。</p>
-          </div>
-
-          <div class="principle-card">
-            <div class="p-tag">原理 3 · 重建与语义的梯度解耦</div>
-            <h4>为何 7.5 Hz 必须配备独立 Semantic Tokenizer？</h4>
-            <p>3200× 极限压缩下，<strong>波形重建目标</strong>（需保留说话人、混响、相位敏感特征）与<strong>语言语义对齐目标</strong>（需音素级说话人不变性）存在剧烈梯度冲突。镜像引入去 VAE、经 ASR 代理任务监督的确定性 7 级 Semantic Tokenizer，在同频网格上彻底解耦“保真发声”与“精准内容理解”。</p>
-          </div>
-
-          <div class="principle-card amber">
-            <div class="p-tag">原理 4 · “外慢内快”因果逐帧扩散解耦</div>
-            <h4>借鉴 LatentLM：如何用轻量逐帧扩散兼顾因果流式与多峰音质？</h4>
-            <p>将扩散去噪局域化至<strong>当前单帧的 64 维潜空间内部</strong>：LLM 主干沿时间维保持严格因果且每 133 ms 只算 1 次，多步去噪（轨迹分岔 + 低噪单峰精修）全部隔离在极轻的 4 层 Diffusion Head 中——避免几十层主干重复前向，同时彻底克服单步高斯/参数化分布的多峰模糊上限。</p>
-          </div>
-        </div>
-
-        <div class="handoff-bar">
-          <strong>剩余两大约束 → 分别引出 Mel-LLM 与 Haru-4B：</strong> ① 输入端仍依赖厚重 7 级神经编解码器（能否彻底 Encoder-free？→ <strong>Mel-LLM</strong>）；② 单帧仍需多步扩散且仅面向半双工/播客（能否压缩至 1 步采样并推向实时全双工？→ <strong>Haru-4B</strong>）。
-        </div>
-      </section>
-
-      <!-- ============================================================ -->
-      <!-- SLIDE 05: MEL-LLM -->
-      <!-- ============================================================ -->
-      <section id="s05" class="slide">
-        <div class="slide-header">
-          <div>
-            <span class="slide-kicker amber">04 · True Encoder-free Empirical Boundaries · 2026.06</span>
+            <span class="slide-kicker amber">03 · True Encoder-free Empirical Boundaries · 2026.06</span>
             <h2>Mel-LLM：彻底移除语音编码器后的内部机理与边界实证</h2>
           </div>
           <div class="slide-ref">Microsoft CoreAI · <a href="https://arxiv.org/abs/2606.10231" target="_blank">arXiv:2606.10231</a></div>
@@ -324,12 +267,69 @@
           <div class="principle-card purple">
             <div class="p-tag">原理 4 · TTS 分支的“排雷价值”</div>
             <h4>坦诚证伪单步 VAE 的高保真天花板</h4>
-            <p>尽管 3 层 256 维 Residual MLP + 5 层 Conv1D Post-Net 跑通了零编码器、零 RVQ 统一梅尔生成，但评测（LibriSpeech Whisper-large-v3 WER &amp; UTMOS）明确证实：<strong>Next-Token VAE 直接生成连续梅尔谱仍显著落后于 Latent Diffusion</strong>——从反面坐实了全双工发声头必须升级为局部流匹配/扩散头！</p>
+            <p>尽管 3 层 256 维 Residual MLP + 5 层 Conv1D Post-Net 跑通了零编码器、零 RVQ 统一梅尔生成，但评测（LibriSpeech Whisper-large-v3 WER &amp; UTMOS）明确证实：<strong>Next-Token VAE 直接生成连续梅尔谱仍显著落后于 Latent Diffusion</strong>——从反面坐实了高保真连续发声头必须升级为局部扩散/流匹配头！</p>
           </div>
         </div>
 
         <div class="handoff-bar">
-          <strong>结论汇聚 → 引出 Haru-4B：</strong> 至此技术选型全部收敛——发声头必须走局部扩散/流匹配而非单步高斯 VAE，且必须压缩至 1 步以适配全双工实时节拍！
+          <strong>两大实证边界 → 引出 VibeVoice：</strong> Mel-LLM 暴露了两个硬上限：① 裸 Mel 直入缺少独立语义解耦导致 Spoken QA 退化，且 12.5 Hz 在小时级长音频下仍显冗长；② MELLE 式单步 VAE 发声仍落后于 <strong>Latent Diffusion</strong>。下一篇 <strong>VibeVoice</strong> 正面破局——以 7.5 Hz 极限压缩、Acoustic+Semantic 双路解耦与 4 层逐帧扩散头一次性回应两大结论！
+        </div>
+      </section>
+
+      <!-- ============================================================ -->
+      <!-- SLIDE 05: VIBEVOICE -->
+      <!-- ============================================================ -->
+      <section id="s05" class="slide">
+        <div class="slide-header">
+          <div>
+            <span class="slide-kicker emerald">04 · Ultra-Low Frame Rate &amp; Next-Token Diffusion · 2025.08</span>
+            <h2>VibeVoice：3200× 极限压缩（7.5 Hz）与 \(\sigma\)-VAE 逐帧扩散原理</h2>
+          </div>
+          <div class="slide-ref">Microsoft Research · <a href="https://arxiv.org/abs/2508.19205" target="_blank">arXiv:2508.19205</a></div>
+        </div>
+
+        <div class="arch-strip">
+          <strong class="label">框架精要</strong>
+          7 级因果 ConvNeXt 连续双 Tokenizer（<strong>Acoustic \(\sigma\)-VAE + Semantic ASR-trained</strong>，同步运行于 <strong>7.5 Hz / 133.3 ms</strong>，64 维连续潜向量）+ Qwen2.5 LLM 主干 + <strong>4 层逐帧 Next-Token Diffusion Head</strong>，支持 64K 窗口一次性生成 90 分钟 4 人播客（并衍生 Realtime-0.5B 与 60 分钟 ASR）。
+        </div>
+
+        <figure class="fig">
+          <div class="fig-stage"><img src="./assets/figures/vibevoice_fig2.png" alt="VibeVoice Fig 2" /></div>
+          <figcaption><span class="ftag">Fig. 2</span>外慢内快逐帧扩散：大主干每 133 ms 仅前向 1 次提供条件，4 层扩散头 <code>D</code> 局域去噪出 7.5 Hz 声学潜变量，经声学解码 <code>A</code> 输出波形并同步经语义路 <code>S</code> 融合反馈。</figcaption>
+        </figure>
+
+        <div class="principle-grid">
+          <div class="principle-card emerald">
+            <div class="p-tag">原理 1 · 3200× 暴力压缩不崩的物理与信息论根基</div>
+            <h4>空间换时间 + 人类声道调制带宽匹配</h4>
+            <ul>
+              <li><strong>维度换帧率</strong>：放弃离散低 bit 码本，将 133.3 ms 内的基频曲线、共振峰转移与气声折叠进 <strong>64 维连续浮点通道</strong>；</li>
+              <li><strong>生理带宽对齐</strong>：人类构音器官调制速率仅 3–6 音节/秒，7.5 Hz 精确对齐半音节–单音素级有效信息率，剔除了 24 kHz 波形中 &gt;99% 的声带周期载波冗余；</li>
+              <li><strong>7 级因果 ConvNeXt</strong>：无二次方注意力的纯深度因果卷积逐级构建感受野，在超高压缩比下保住声学保真度（对比前文 Mel-LLM 裸线性投影的 12.5 Hz 上限）。</li>
+            </ul>
+          </div>
+
+          <div class="principle-card purple">
+            <div class="p-tag">原理 2 · \(\sigma\)-VAE 防塌缩机理</div>
+            <h4>为何放弃可学习方差，改用预定义方差分布？</h4>
+            <p>标准 VAE 在强 GAN/重建损失驱动下易发生 <strong>Variance Collapse</strong>：编码器将不同帧方差压缩至极度不均或趋近 0，导致潜空间信噪比畸变、后端扩散模型的分数估计方差剧增。借鉴 LatentLM，\(\sigma\)-VAE 直接从<strong>预定义分布采样/固定 \(\sigma\)</strong>，强迫编码器仅在恒定受控噪声尺度下优化均值 \(\mu\)，构建出对扩散去噪极度友好的平滑潜流形。</p>
+          </div>
+
+          <div class="principle-card">
+            <div class="p-tag">原理 3 · 重建与语义的梯度解耦</div>
+            <h4>为何 7.5 Hz 必须配备独立 Semantic Tokenizer？</h4>
+            <p>3200× 极限压缩下，<strong>波形重建目标</strong>（需保留说话人、混响、相位敏感特征）与<strong>语言语义对齐目标</strong>（需音素级说话人不变性）存在剧烈梯度冲突。镜像引入去 VAE、经 ASR 代理任务监督的确定性 7 级 Semantic Tokenizer，在同频网格上彻底解耦“保真发声”与“精准内容理解”。</p>
+          </div>
+
+          <div class="principle-card amber">
+            <div class="p-tag">原理 4 · “外慢内快”因果逐帧扩散解耦</div>
+            <h4>借鉴 LatentLM：如何用轻量逐帧扩散兼顾因果流式与多峰音质？</h4>
+            <p>将扩散去噪局域化至<strong>当前单帧的 64 维潜空间内部</strong>：LLM 主干沿时间维保持严格因果且每 133 ms 只算 1 次，多步去噪（轨迹分岔 + 低噪单峰精修）全部隔离在极轻的 4 层 Diffusion Head 中——避免几十层主干重复前向，同时彻底克服单步高斯/参数化分布的多峰模糊上限。</p>
+          </div>
+        </div>
+
+        <div class="handoff-bar">
+          <strong>实时全双工最后一公里 → 直连 Haru-4B：</strong> VibeVoice 攻克了 7.5 Hz 极限压缩与多峰扩散音质，但单帧仍需多步迭代采样且面向半双工播客。下一篇 <strong>Haru-4B</strong> 直接继承 <strong>VibeVoice 7.5 Hz 因果潜空间</strong>，用 <strong>MeanFlow 将多步扩散压缩至 1 步直达</strong>，并靠单位置三流相加一举打通消费级显卡原生全双工！
         </div>
       </section>
 
@@ -538,15 +538,6 @@
                 <td>依赖 Flow-VAE 编解码；极限压缩表现力弱于扩散</td>
               </tr>
               <tr>
-                <td><strong>VibeVoice</strong><br/>(25.08)</td>
-                <td>\(\sigma\)-VAE 64维<br/><strong>7.5 Hz</strong> (133ms)</td>
-                <td>7 级因果 ConvNeXt 双路</td>
-                <td>外慢内快：LLM + 4 层逐帧 Diffusion Head</td>
-                <td><strong>\(\sigma\)-VAE</strong> 预定义方差根除塌缩；多步逐帧扩散</td>
-                <td>Acoustic + ASR-trained Semantic 双路解耦</td>
-                <td>仍需多步扩散；厚重 7 级编解码；非原生全双工</td>
-              </tr>
-              <tr>
                 <td><strong>Mel-LLM</strong><br/>(26.06)</td>
                 <td>裸 Log-Mel Patch<br/><strong>12.5 Hz</strong> (80ms)</td>
                 <td><strong>真 Encoder-free</strong><br/>(8×轻卷积+线性)</td>
@@ -554,6 +545,15 @@
                 <td>Phi-4-MM 帧率对齐初始化；TTS 沿用 MELLE 四项 Loss</td>
                 <td>浅中层自发内化编码器（副语言强，Spoken QA 弱）</td>
                 <td>Spoken QA 智商退化；VAE TTS 音质落后扩散</td>
+              </tr>
+              <tr>
+                <td><strong>VibeVoice</strong><br/>(25.08)</td>
+                <td>\(\sigma\)-VAE 64维<br/><strong>7.5 Hz</strong> (133ms)</td>
+                <td>7 级因果 ConvNeXt 双路</td>
+                <td>外慢内快：LLM + 4 层逐帧 Diffusion Head</td>
+                <td><strong>\(\sigma\)-VAE</strong> 预定义方差根除塌缩；多步逐帧扩散</td>
+                <td>Acoustic + ASR-trained Semantic 双路解耦</td>
+                <td>仍需多步扩散；厚重 7 级编解码；非原生全双工</td>
               </tr>
               <tr>
                 <td><strong>Haru-4B</strong><br/>(2026)</td>

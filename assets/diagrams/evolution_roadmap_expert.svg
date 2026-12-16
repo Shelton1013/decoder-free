@@ -8,94 +8,96 @@
     .txt { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 11.5px; fill: #334155; }
     .sm { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 10.5px; fill: #64748b; }
     .badge { font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; font-size: 10px; font-weight: 700; }
-    .arrow { fill: none; stroke: #475569; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
     .arrow-accent { fill: none; stroke: #2563eb; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-    .arrow-purple { fill: none; stroke: #7c3aed; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   </style>
   <defs>
-    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#475569"/>
-    </marker>
     <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2563eb"/>
     </marker>
     <marker id="arr-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#7c3aed"/>
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6366f1"/>
     </marker>
     <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d97706"/>
+    </marker>
+    <marker id="arr-pink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#ec4899"/>
     </marker>
   </defs>
 
   <rect class="bg" x="0" y="0" width="1080" height="540" rx="16"/>
   <text class="title" x="28" y="34">纯语音技术主线演进接力图：从离散 RVQ 到连续全双工与 JEPA（2024 – 2026）</text>
-  <text class="sub" x="28" y="55">每一步均精准直击前一代的核心数学/系统瓶颈，最终在真 Encoder-free + 双重 Decoder-free 全双工（JEPA-Duplex）汇合</text>
+  <text class="sub" x="28" y="55">上排：12.5 Hz 与单步连续分布探索（MELLE → KALL-E → Mel-LLM）  |  中排：7.5 Hz 扩散/流匹配全双工（VibeVoice → Haru-4B）+ Audio/Speech JEPA</text>
 
-  <!-- Row 0: Baseline -> MELLE -> KALL-E -> VibeVoice -->
-  <rect x="28" y="76" width="210" height="96" rx="12" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5 3"/>
-  <text class="badge" x="42" y="96" fill="#475569">旧范式基准 · 2023</text>
-  <text class="lbl" x="42" y="116">VALL-E / Neural Codec</text>
-  <text class="txt" x="42" y="136">• EnCodec + 8层 RVQ 离散化</text>
-  <text class="txt" x="42" y="155">• AR+NAR 两阶段，量化有损</text>
+  <!-- Row 0: Baseline -> MELLE -> KALL-E -> Mel-LLM -->
+  <rect x="28" y="74" width="204" height="96" rx="12" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5 3"/>
+  <text class="badge" x="42" y="94" fill="#475569">旧范式基准 · 2023</text>
+  <text class="lbl" x="42" y="114">VALL-E / Neural Codec</text>
+  <text class="txt" x="42" y="134">• EnCodec + 8层 RVQ 离散化</text>
+  <text class="txt" x="42" y="153">• AR+NAR 两阶段，量化有损</text>
 
-  <rect x="288" y="76" width="225" height="96" rx="12" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.8"/>
-  <text class="badge" x="302" y="96" fill="#1d4ed8">① 2024.07 · Microsoft</text>
-  <text class="lbl" x="302" y="116">MELLE（去 VQ 破冰）</text>
-  <text class="txt" x="302" y="136">• 连续 Mel + Latent Sampling</text>
-  <text class="txt" x="302" y="155">• 局限：对角高斯偏糊需 PostNet</text>
+  <rect x="276" y="74" width="222" height="96" rx="12" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.8"/>
+  <text class="badge" x="290" y="94" fill="#1d4ed8">① 2024.07 · Microsoft</text>
+  <text class="lbl" x="290" y="114">MELLE（去 VQ 破冰）</text>
+  <text class="txt" x="290" y="134">• 连续 Mel + Latent Sampling</text>
+  <text class="txt" x="290" y="153">• 局限：对角高斯偏糊需 PostNet</text>
 
-  <rect x="563" y="76" width="225" height="96" rx="12" fill="#ecfeff" stroke="#06b6d4" stroke-width="1.8"/>
-  <text class="badge" x="577" y="96" fill="#0e7490">② 2024.12 · ASLP@NPU</text>
-  <text class="lbl" x="577" y="116">KALL-E（Flow-VAE 纯 KL）</text>
-  <text class="txt" x="577" y="136">• 12.5Hz Flow-VAE 整理潜空间</text>
-  <text class="txt" x="577" y="155">• 砍掉 PostNet/回归/Flux，纯 KL</text>
+  <rect x="544" y="74" width="224" height="96" rx="12" fill="#ecfeff" stroke="#06b6d4" stroke-width="1.8"/>
+  <text class="badge" x="558" y="94" fill="#0e7490">② 2024.12 · ASLP@NPU</text>
+  <text class="lbl" x="558" y="114">KALL-E（Flow-VAE 纯 KL）</text>
+  <text class="txt" x="558" y="134">• 12.5Hz Flow-VAE 整理潜空间</text>
+  <text class="txt" x="558" y="153">• 砍掉 PostNet/回归/Flux，纯 KL</text>
 
-  <rect x="838" y="76" width="216" height="96" rx="12" fill="#ecfdf5" stroke="#10b981" stroke-width="1.8"/>
-  <text class="badge" x="852" y="96" fill="#047857">③ 2025.08 · Microsoft</text>
-  <text class="lbl" x="852" y="116">VibeVoice（7.5Hz 扩散）</text>
-  <text class="txt" x="852" y="136">• σ-VAE 3200× → 7.5Hz 64维</text>
-  <text class="txt" x="852" y="155">• 4层逐帧扩散头 + 双路解耦</text>
+  <rect x="822" y="74" width="230" height="96" rx="12" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.8"/>
+  <text class="badge" x="836" y="94" fill="#b45309">③ 2026.06 · Microsoft CoreAI</text>
+  <text class="lbl" x="836" y="114">Mel-LLM（真 Encoder-free）</text>
+  <text class="txt" x="836" y="134">• 砍编码器直读 12.5Hz 裸Mel</text>
+  <text class="txt" x="836" y="153">• 证伪单步 VAE + 暴露 QA 折衷</text>
 
   <!-- Row 0 arrows -->
-  <path class="arrow-accent" d="M 238 124 L 284 124" marker-end="url(#arr-blue)"/>
-  <text class="sm" x="261" y="115" text-anchor="middle">去RVQ</text>
+  <path class="arrow-accent" d="M 232 122 L 272 122" marker-end="url(#arr-blue)"/>
+  <text class="sm" x="252" y="113" text-anchor="middle">去RVQ</text>
 
-  <path class="arrow-accent" d="M 513 124 L 559 124" marker-end="url(#arr-blue)"/>
-  <text class="sm" x="536" y="115" text-anchor="middle">去PostNet</text>
+  <path class="arrow-accent" d="M 498 122 L 540 122" marker-end="url(#arr-blue)"/>
+  <text class="sm" x="519" y="113" text-anchor="middle">12.5Hz</text>
 
-  <path class="arrow-accent" d="M 788 124 L 834 124" marker-end="url(#arr-blue)"/>
-  <text class="sm" x="811" y="115" text-anchor="middle">7.5Hz+扩散</text>
+  <path class="arrow-accent" d="M 768 122 L 818 122" marker-end="url(#arr-blue)"/>
+  <text class="sm" x="793" y="113" text-anchor="middle">去编码器</text>
 
-  <!-- Row 1: Mel-LLM (Left), Haru-4B (Center), JEPA (Right) -->
-  <rect x="44" y="232" width="290" height="104" rx="12" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.8"/>
-  <text class="badge" x="60" y="252" fill="#b45309">④ 2026.06 · Microsoft CoreAI</text>
-  <text class="lbl" x="60" y="272">Mel-LLM（彻底 Encoder-free）</text>
-  <text class="txt" x="60" y="292">• 砍掉全部语音编码器，直读 12.5Hz 裸Mel</text>
-  <text class="txt" x="60" y="310">• 实证浅中层自发内化编码器 + VAE 发声上限</text>
-  <text class="sm" x="60" y="327">暴露权衡：副语言反超 vs Spoken QA 智商弱</text>
+  <!-- Row 0 -> Row 1 main transition: Mel-LLM -> VibeVoice (zero crossing with amber branch) -->
+  <path class="arrow-accent" d="M 880 170 L 880 194 L 176 194 L 176 226" marker-end="url(#arr-blue)"/>
+  <rect x="295" y="183" width="386" height="20" rx="10" fill="#f8fafc"/>
+  <text class="sm" x="488" y="197" text-anchor="middle">突破 QA 折衷与单步 VAE 上限 → 7.5Hz 双路解耦 + 逐帧扩散</text>
 
-  <rect x="386" y="232" width="308" height="104" rx="12" fill="#fdf2f8" stroke="#ec4899" stroke-width="1.8"/>
-  <text class="badge" x="402" y="252" fill="#be185d">⑤ 2026 · higurashi-ai（Apache 2.0 开源）</text>
-  <text class="lbl" x="402" y="272">Haru-4B（连续原生全双工开源标杆）</text>
-  <text class="txt" x="402" y="292">• 复用 7.5Hz 因果 VibeVoice + Qwen3.5-4B</text>
-  <text class="txt" x="402" y="310">• 单位置三流相加 + 4层 MeanFlow 1步采样</text>
-  <text class="sm" x="402" y="327">12GB 显卡实时通话 · 仍绑定 VibeVoice VAE</text>
+  <!-- Row 1: VibeVoice (Left) -> Haru-4B (Center) | JEPA (Right) -->
+  <rect x="28" y="230" width="296" height="104" rx="12" fill="#ecfdf5" stroke="#10b981" stroke-width="1.8"/>
+  <text class="badge" x="44" y="250" fill="#047857">④ 2025.08 · Microsoft Research</text>
+  <text class="lbl" x="44" y="270">VibeVoice（7.5Hz 逐帧扩散）</text>
+  <text class="txt" x="44" y="290">• σ-VAE 3200× → 7.5Hz 64维 + 语义双路</text>
+  <text class="txt" x="44" y="308">• 4层 Next-Token Diffusion Head（外慢内快）</text>
+  <text class="sm" x="44" y="325">攻克长音频与多峰音质 · 仍需多步/半双工</text>
 
-  <rect x="746" y="232" width="308" height="104" rx="12" fill="#eef2ff" stroke="#6366f1" stroke-width="1.8"/>
-  <text class="badge" x="762" y="252" fill="#4338ca">⑥ 2023–2026 · Meta &amp; 语音表征前沿</text>
-  <text class="lbl" x="762" y="272">Audio / Speech JEPA 家族（真 Decoder-free）</text>
-  <text class="txt" x="762" y="292">• A-JEPA / Audio-JEPA / WavJEPA / Tokenizer</text>
-  <text class="txt" x="762" y="310">• 纯隐空间未来预测（EMA / SIGReg），零重建</text>
-  <text class="sm" x="762" y="327">熵过滤提纯语义与抗混响 · 无法直接发声</text>
+  <rect x="392" y="230" width="296" height="104" rx="12" fill="#fdf2f8" stroke="#ec4899" stroke-width="1.8"/>
+  <text class="badge" x="408" y="250" fill="#be185d">⑤ 2026 · higurashi-ai（Apache 2.0）</text>
+  <text class="lbl" x="408" y="270">Haru-4B（连续原生全双工标杆）</text>
+  <text class="txt" x="408" y="290">• 直接继承 7.5Hz 因果 VibeVoice + Qwen3.5-4B</text>
+  <text class="txt" x="408" y="308">• 单位置三流相加 + 4层 MeanFlow 1步采样</text>
+  <text class="sm" x="408" y="325">12GB 显卡实时通话 · 仍绑定 VibeVoice VAE</text>
 
-  <!-- Row 0 -> Row 1 connectors -->
-  <!-- MELLE -> Mel-LLM -->
-  <path class="arrow" d="M 355 172 L 355 200 L 189 200 L 189 228" marker-end="url(#arr)"/>
-  <text class="sm" x="272" y="194" text-anchor="middle">输出去VQ后，输入能否也砍掉编码器?</text>
+  <rect x="756" y="230" width="296" height="104" rx="12" fill="#eef2ff" stroke="#6366f1" stroke-width="1.8"/>
+  <text class="badge" x="772" y="250" fill="#4338ca">⑥ 2023–2026 · Meta &amp; 语音表征前沿</text>
+  <text class="lbl" x="772" y="270">Audio / Speech JEPA（真 Decoder-free）</text>
+  <text class="txt" x="772" y="290">• A-JEPA / Audio-JEPA / WavJEPA / Tokenizer</text>
+  <text class="txt" x="772" y="308">• 纯隐空间未来预测（EMA / SIGReg），零重建</text>
+  <text class="sm" x="772" y="325">熵过滤提纯语义与抗混响 · 无法直接发声</text>
 
-  <!-- VibeVoice -> Haru-4B -->
-  <path class="arrow-accent" d="M 946 172 L 946 202 L 540 202 L 540 228" marker-end="url(#arr-blue)"/>
-  <text class="sm" x="740" y="196" text-anchor="middle">7.5Hz 因果化 + 多步扩散蒸馏至 1 步 MeanFlow + 全双工</text>
+  <!-- Direct horizontal lineage: VibeVoice -> Haru-4B -->
+  <path class="arrow-accent" d="M 324 282 L 388 282" marker-end="url(#arr-blue)"/>
+  <text class="sm" x="356" y="268" text-anchor="middle">7.5Hz因果</text>
+  <text class="sm" x="356" y="299" text-anchor="middle">1步+全双工</text>
+
+  <!-- Mel-LLM -> JEPA-Duplex direct amber route through clean corridor x=722 (zero crossing) -->
+  <path fill="none" stroke="#d97706" stroke-width="2" stroke-dasharray="5 3" d="M 960 170 L 960 212 L 722 212 L 722 392" marker-end="url(#arr-amber)"/>
 
   <!-- Row 2: Ultimate Fusion Target -->
   <rect x="90" y="396" width="900" height="118" rx="14" fill="#0f172a" stroke="#38bdf8" stroke-width="2.2"/>
@@ -105,12 +107,14 @@
   <text font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif" font-size="12" fill="#cbd5e1" x="116" y="494">③ 主干与右脑（Haru-4B）：单位置三流相加 + MoT 保护顶层智商 + 4 层 MeanFlow 1 步头 → 极轻因果 Vocoder / 非对称窗复数 STFT + iSTFT</text>
 
   <!-- Row 1 -> Row 2 converging arrows -->
-  <path fill="none" stroke="#d97706" stroke-width="2.2" d="M 189 336 L 189 368 L 300 368 L 300 392" marker-end="url(#arr-amber)"/>
-  <text class="sm" x="236" y="362" text-anchor="middle">真 Encoder-free 前端</text>
+  <path fill="none" stroke="#ec4899" stroke-width="2.2" d="M 540 334 L 540 392" marker-end="url(#arr-pink)"/>
+  <rect x="462" y="355" width="156" height="20" rx="8" fill="#f8fafc"/>
+  <text class="sm" x="540" y="369" text-anchor="middle" fill="#be185d">三流相加 + MeanFlow 1步</text>
 
-  <path fill="none" stroke="#ec4899" stroke-width="2.2" d="M 540 336 L 540 392" marker-end="url(#arr-blue)"/>
-  <text class="sm" x="628" y="368" text-anchor="middle">三流相加 + MeanFlow 1步</text>
+  <rect x="664" y="355" width="116" height="20" rx="8" fill="#f8fafc"/>
+  <text class="sm" x="722" y="369" text-anchor="middle" fill="#b45309">Encoder-free 前端</text>
 
-  <path fill="none" stroke="#6366f1" stroke-width="2.2" d="M 900 336 L 900 368 L 780 368 L 780 392" marker-end="url(#arr-purple)"/>
-  <text class="sm" x="852" y="362" text-anchor="middle">Decoder-free 脑内世界模型</text>
+  <path fill="none" stroke="#6366f1" stroke-width="2.2" d="M 904 334 L 904 392" marker-end="url(#arr-purple)"/>
+  <rect x="826" y="355" width="156" height="20" rx="8" fill="#f8fafc"/>
+  <text class="sm" x="904" y="369" text-anchor="middle" fill="#4338ca">Decoder-free 脑内世界模型</text>
 </svg>
