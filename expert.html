@@ -38,7 +38,7 @@
 
       <div class="toc-group-label">连续化生成主线（原理深挖）</div>
       <a class="toc-link" href="#s02"><span class="toc-num">02</span>MELLE · Latent Sampling 与 Post-Net</a>
-      <a class="toc-link" href="#s03"><span class="toc-num">03</span>KALL-E · Flow-VAE 帕累托权衡</a>
+      <a class="toc-link" href="#s03"><span class="toc-num">03</span>KALL-E · Why Flow-VAE 与优势</a>
       <a class="toc-link" href="#s04"><span class="toc-num">04</span>VibeVoice · 7.5Hz 与 σ-VAE 原理</a>
       <a class="toc-link" href="#s05"><span class="toc-num">05</span>Mel-LLM · 层级分化与信息瓶颈</a>
       <a class="toc-link" href="#s06"><span class="toc-num">06</span>Haru-4B · 三流融合与 MeanFlow</a>
@@ -125,7 +125,7 @@
           <div class="principle-card">
             <div class="p-tag">原理 1 · Why Latent Sampling Module？</div>
             <h4>对抗条件均值坍塌 + 锚定先验 \(\mathcal{N}(\mathbf{y}_t, \mathbf{I})\) 阻断方差归零</h4>
-            <p>若直接用确定性 <code>Linear</code> 把隐状态 \(\mathbf{e}_t\) 映射为梅尔帧，在多峰条件分布 \(p(\mathbf{y}_t\mid\mathbf{y}_{<t},x)\) 下 L2 回归必然收敛于条件期望 \(\mathbb{E}[\mathbf{y}_t\mid\mathbf{y}_{<t},x]\)，导致声音发闷且零多样性。Latent Sampling 先预测 \((\boldsymbol{\mu}_t,\boldsymbol{\sigma}_t)\) 再重参数化采样 \(\mathbf{z}_t=\boldsymbol{\mu}_t+\boldsymbol{\sigma}_t\odot\boldsymbol{\epsilon}\)，并巧妙将先验均值直接锚定在真值 \(\mathbf{y}_t\) 上（而非标准 VAE 的 \(\mathbf{0}\)）：</p>
+            <p>若直接用确定性 <code>Linear</code> 把隐状态 \(\mathbf{e}_t\) 映射为梅尔帧，在多峰条件分布 \(p(\mathbf{y}_t\mid\mathbf{y}_{&lt;t},x)\) 下 L2 回归必然收敛于条件期望 \(\mathbb{E}[\mathbf{y}_t\mid\mathbf{y}_{&lt;t},x]\)，导致声音发闷且零多样性。Latent Sampling 先预测 \((\boldsymbol{\mu}_t,\boldsymbol{\sigma}_t)\) 再重参数化采样 \(\mathbf{z}_t=\boldsymbol{\mu}_t+\boldsymbol{\sigma}_t\odot\boldsymbol{\epsilon}\)，并巧妙将先验均值直接锚定在真值 \(\mathbf{y}_t\) 上（而非标准 VAE 的 \(\mathbf{0}\)）：</p>
             <div class="math-inline-box">
               $$\mathcal{L}_{\text{KL}} = \frac{1}{2}\sum_t\Big(\underbrace{\|\boldsymbol{\mu}_t-\mathbf{y}_t\|_2^2}_{\text{坐标同构，省重型解码器}} + \underbrace{\|\boldsymbol{\sigma}_t\|_2^2 - \sum_i\log\sigma_{t,i}^2 - d}_{\text{阻断 }\sigma\to 0\text{ 退化成确定回归}}\Big)$$
             </div>
@@ -155,7 +155,7 @@
         <div class="slide-header">
           <div>
             <span class="slide-kicker emerald">02 · Next-Distribution Pure KL · 2024.12</span>
-            <h2>KALL-E：复杂度前置与 Flow-VAE 的“重建-生成帕累托权衡”</h2>
+            <h2>KALL-E：为何前置 Flow-VAE？相比 MELLE 的架构与数学优势</h2>
           </div>
           <div class="slide-ref">ASLP@NPU · <a href="https://arxiv.org/abs/2412.16846" target="_blank">arXiv:2412.16846</a></div>
         </div>
@@ -178,18 +178,26 @@
 
         <div class="principle-grid">
           <div class="principle-card emerald">
-            <div class="p-tag">原理 1 · 反直觉核心洞察（最关键设计！）</div>
-            <h4>为何 Flow-VAE 刻意维持强 KL 权重（如 \(\beta=32\)）？</h4>
-            <p>许多纯声学 VAE（如 Stable Audio VAE）为追求极致重建指标（PESQ/STOI）将 KL 权重压至近 0。但这会导致后验分布坍缩为高曲率、孤立的尖锐流形——<strong>编码器“过拟合重建”反而让下游 AR LM 根本无法建模与泛化！</strong> KALL-E 主动牺牲微弱重建上限，以强 KL 约束换取<strong>宽广平滑的低曲率连续分布空间</strong>，并靠 Normalizing Flow 打破单高斯几何限制，使下游 AR 零样本泛化大幅跃升。</p>
+            <div class="p-tag">原理 1 · Why Flow-VAE？（为何放弃 MELLE 的原始梅尔谱？）</div>
+            <h4>把梅尔谱的高帧率、强耦合与重建负担前置整理为规整低帧率潜空间</h4>
+            <ul>
+              <li><strong>原始梅尔谱的三大硬伤</strong>：帧率高（~80 Hz，长音频序列冗长）、帧间与跨频带强耦合（迫使 MELLE 堆砌 \(\mathcal{L}_{\text{flux}}\) 抗拷贝与非因果 Post-Net 修边），且丢失相位必须另接独立 Vocoder；</li>
+              <li><strong>端到端压缩 + 可逆流整理</strong>：Flow-VAE 直接从波形端到端压缩至 <strong>12.5 Hz</strong>（序列缩短 ~6×）并自带波形 Decoder，借助可逆 <strong>Normalizing Flow</strong> 打破单高斯瓶颈，将复杂声学纹理整理为紧凑连续潜空间；</li>
+              <li><strong>刻意维持强 KL 权重（如 \(\beta=32\)）</strong>：不同于只追求重建指标（PESQ/STOI）而把 KL 压到近 0 的 VAE，KALL-E 主动牺牲微弱重建上限以防止后验坍缩成尖锐孤立流形，换取<strong>平滑低曲率分布空间</strong>，让下游 AR LM 易于拟合与零样本泛化。</li>
+            </ul>
           </div>
 
           <div class="principle-card">
-            <div class="p-tag">原理 2 · 相比 MELLE 的本质数学跃迁</div>
-            <h4>纯 KL Next-Distribution 是 GPT 交叉熵的连续对偶</h4>
+            <div class="p-tag">原理 2 · 相对于 MELLE 的核心优势</div>
+            <h4>LM 端极简减负：从“多 Loss 补丁”跃迁为“纯 KL Next-Distribution”</h4>
             <div class="math-inline-box">
-              $$\mathcal{L}_{\text{LM}} = \sum_{t=1}^{T} D_{\text{KL}}\!\big(q_\phi(\mathbf{z}_t\mid\mathbf{x}) \,\|\, p_\theta(\mathbf{z}_t\mid\mathbf{z}_{<t},\text{text})\big) + \lambda_{\text{end}} D_{\text{KL}}(\mathcal{N}_{\text{end}}\|\dots)$$
+              $$\mathcal{L}_{\text{LM}} = \sum_{t=1}^{T} D_{\text{KL}}\!\big(q_\phi(\mathbf{z}_t\mid\mathbf{x}) \,\|\, p_\theta(\mathbf{z}_t\mid\mathbf{z}_{&lt;t},\text{text})\big) + \lambda_{\text{end}} D_{\text{KL}}(\mathcal{N}_{\text{end}}\|\dots)$$
             </div>
-            <p>① 不再像 MELLE 那样把点强包成固定方差 \(\mathcal{N}(\mathbf{y}_t,\mathbf{I})\)，而是对齐随声学内容自适应变化方差的真实后验 \(q_\phi\)；② 彻底砍掉点回归 \(\mathcal{L}_{\text{reg}}\)、通量 \(\mathcal{L}_{\text{flux}}\) 与非因果 Post-Net；③ 输入喂具体采样点 \(\mathbf{z}_{<t}\) 而非分布参数，保证推理时紧贴已敲定发音分支连贯推进且自带抗漂移微扰。</p>
+            <ul>
+              <li><strong>砍掉三大补丁与外接声码器</strong>：LM 端彻底省去点回归 \(\mathcal{L}_{\text{reg}}\)、通量 \(\mathcal{L}_{\text{flux}}\) 与破坏流式低延迟的非因果 <strong>Post-Net</strong>，且内置 Flow-VAE Decoder 直接还原波形；</li>
+              <li><strong>数学目标的本质升级</strong>：不再像 MELLE 那样把单点硬包成固定方差 \(\mathcal{N}(\mathbf{y}_t,\mathbf{I})\)，而是对齐随声学内容自适应变化方差的真实后验 \(q_\phi\)（GPT 交叉熵的真正连续对偶），同时保持单步直出、无需多步扩散；</li>
+              <li><strong>复杂度前置的工程收益</strong>：把声学精细雕刻前移至离线 Stage-1 预训练，Stage-2 AR 仅喂具体采样点 \(\mathbf{z}_{&lt;t}\) 紧贴发音分支连贯推进，在自然度与零样本相似度上全面超越直出梅尔谱。</li>
+            </ul>
           </div>
         </div>
 

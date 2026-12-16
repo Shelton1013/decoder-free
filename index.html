@@ -515,10 +515,10 @@ loss_ddpm = F.mse_loss(pred_eps, eps)
             </li>
             <li><strong>阶段 2：单阶段 AR Transformer（仅用「分布 KL + 停帧」！）</strong>
               <ul>
-                <li><strong>为什么输入喂采样出的历史潜变量 \(\mathbf{z}_{<t}\) 而不是 Mel-spec？</strong> ① 自回归闭环要求“输出什么、输入就必须喂什么”；② 12.5 Hz 序列极短；③ 保留了完整波形相位可重建性且分布规整；④ 推理必须顺着上一步已敲定掷骰子选出的具体发音 \(\hat{\mathbf{z}}_{t-1}\) 往下接话，才不会音调断裂。</li>
+                <li><strong>为什么输入喂采样出的历史潜变量 \(\mathbf{z}_{&lt;t}\) 而不是 Mel-spec？</strong> ① 自回归闭环要求“输出什么、输入就必须喂什么”；② 12.5 Hz 序列极短；③ 保留了完整波形相位可重建性且分布规整；④ 推理必须顺着上一步已敲定掷骰子选出的具体发音 \(\hat{\mathbf{z}}_{t-1}\) 往下接话，才不会音调断裂。</li>
                 <li><strong>极简训练目标（对比 MELLE 少了一整串补丁！）</strong>：
                   <div class="math-box">
-                    $$\mathcal{L}_{\text{KALL-E LM}} = \sum_{t=1}^{T} D_{\text{KL}}\!\Big( q_\phi(\mathbf{z}_t \mid \mathbf{x}) \;\Big\|\; p_\theta(\mathbf{z}_t \mid \mathbf{z}_{<t}, \text{text}) \Big) + \lambda_{\text{end}} D_{\text{KL}}\!\big(\mathcal{N}_{\text{end}} \,\|\, p_\theta(\mathbf{e}\mid\dots)\big)$$
+                    $$\mathcal{L}_{\text{KALL-E LM}} = \sum_{t=1}^{T} D_{\text{KL}}\!\Big( q_\phi(\mathbf{z}_t \mid \mathbf{x}) \;\Big\|\; p_\theta(\mathbf{z}_t \mid \mathbf{z}_{&lt;t}, \text{text}) \Big) + \lambda_{\text{end}} D_{\text{KL}}\!\big(\mathcal{N}_{\text{end}} \,\|\, p_\theta(\mathbf{e}\mid\dots)\big)$$
                   </div>
                   不仅彻底砍掉了 MELLE 的 <code>L_reg</code>、<code>L_flux</code> 和 <code>Post-Net</code>，连 <code>KL</code> 本身也从“对齐人为硬设的固定方差 \(\mathcal{N}(\mathbf{y}_t,\mathbf{I})\)”进化成了“对齐 Flow-VAE 动态学出的真实声学后验分布 \(q_\phi\)”！本质上，它就是把复杂度前置消化在了阶段 1 的 Flow-VAE 里，换来阶段 2 语言模型的极致纯粹。
                 </li>
