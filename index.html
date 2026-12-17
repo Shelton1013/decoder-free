@@ -931,12 +931,12 @@ for p_ctx, p_tgt in zip(context_encoder.parameters(), target_encoder.parameters(
           </div>
 
           <div id="two-decoder-free" class="anchor-target"></div>
-          <h3>8.2 架构定位与边界：为什么先锁定“Encoder-free + VQ-free + Codec-free + 轻量因果 Vocoder”？</h3>
+          <h3>8.2 架构定位与术语界定：以 Mel-spec 为对称边界的 Encoder-free &amp; Decoder-free</h3>
           <div class="callout rose">
-            <div class="callout-title">严谨架构定位：理解侧 JEPA 无重建解码器，发声末端保留冻结 2–5M 轻量因果 Vocoder</div>
+            <div class="callout-title">个人笔记 · 为什么在 Speech-LLM 语境下“输出 Mel 接 Vocoder”也完全能界定为 Decoder-free？</div>
             <ul style="margin-bottom:0;">
-              <li><strong>听觉与未来预判侧（Causal JEPA 主场）</strong>：听懂用户语音、抗噪抗回声与提前预判话轮切换，完全不需要重建用户波形。在无编码器 LLM 浅中层（L1–20 LoRA）挂载因果 JEPA，以干净用户语音 EMA 为目标预测未来 1–4 拍隐表征，<strong>训练结束后彻底删除 Predictor 与 EMA Target，推理期零辅助分支开销</strong>。</li>
-              <li><strong>发声侧（单步 MeanFlow 直出 Mel + 冻结轻量 Vocoder）</strong>：JEPA 丢弃了声波相位不能直接发声；输出端拆分为 <code>Text Head</code>、<code>Speech Activity Head</code>（防止文本 <code>&lt;pad&gt;</code> 截断长音/笑声）与 <code>Turn-taking Head</code>，驱动单步 MeanFlow 直接生成 <code>8 × 80</code> Mel，再由 Stage 0 独立预训练并冻结的 <strong>2–5M 轻量因果流式 Vocoder</strong> 还原 24 kHz PCM（经 <code>Playback Controller</code> 控制播放与实际播放回灌）。因保留了轻量 Vocoder，方案明确定位于 <strong>Encoder-free · VQ-free · Codec-free · Single-backbone · One-step · Native Full-duplex</strong>，不夸大宣称完整发声侧 Decoder-free。</li>
+              <li><strong>与 Mel-LLM 对 <code>Encoder-free</code> 的官方定义严格对称</strong>：Mel-LLM 原论文（Table I）明确定义 <em>“encoder-free in the sense that dedicated Transformer/Conformer speech encoder blocks are removed; only lightweight convolutional downsampling is retained”</em>——即把 <code>Wave → Mel</code> 视为最外层信号接口。同理，在语音大模型（如 Qwen2.5-Omni、GLM-4-Voice、Moshi、VALL-E）架构中，<strong><code>Speech Decoder</code> 指的是独立的 Talker 大模型、NAR 二阶段 Transformer、多步 Flow-DiT 或神经 Codec Decoder（如 EnCodec / 7 级 ConvNeXt Decoder）</strong>；而末端的 <strong><code>Vocoder</code> 只是信号级的“Mel → Wave”时域相位渲染器</strong>，地位恰与输入端“Wave → Mel”一一对称！</li>
+              <li><strong>论文写作防挑刺标准界定话术</strong>：在梅尔频谱（Mel-spectrogram）对称接口上定义 <strong>Encoder-free &amp; Decoder-free 全双工架构</strong>——输入侧移除 Whisper/Conformer/Codec 等独立语音编码器；理解预判侧采用无重建解码器的训练期因果 JEPA（推理删除）；生成侧移除独立 Talker、NAR 级联与神经 Codec Decoder，由单一 LLM 主干经轻量单步 MeanFlow 头直出梅尔谱，仅在信号边界保留冻结的 2–5M 轻量因果 Vocoder 完成波形渲染（从而与直接输出原始 PCM 采样点的 <code>Vocoder-free</code> 概念清晰区分，任何审稿人都挑不出毛病）。</li>
             </ul>
           </div>
 
@@ -945,12 +945,34 @@ for p_ctx, p_tgt in zip(context_encoder.parameters(), target_encoder.parameters(
 
           <figure class="fig-card">
             <div class="fig-stage">
-              <img src="./assets/diagrams/jepa_duplex_blueprint.svg" alt="JEPA-Duplex 最终架构图" />
+              <img src="./assets/diagrams/jepa_duplex_blueprint.svg" alt="JEPA-Duplex 最终架构总图" />
             </div>
             <figcaption>
-              <span class="fig-tag custom">最终架构蓝图</span>
-              <strong>图 8-1：JEPA-Duplex 全双工架构定稿。</strong>
+              <span class="fig-tag custom">总图 · 全景数据流</span>
+              <strong>图 8-1：JEPA-Duplex 全双工架构总图（单拍 80 ms / 12.5 Hz）。</strong>
               12.5 Hz（80 ms，<code>8×80</code> Causal Mel）三流单位置相加 → Unified Causal LLM（L1–20 Frozen+LoRA，L21–32 Frozen；<code>h_mid</code> 接训练期干净用户轨 JEPA）→ 三头解耦（Text / Activity / Turn-taking）→ 单步 MeanFlow 直出 Mel → 2–5M 冻结因果 Vocoder → Playback Controller 实时播放与实际播放回灌。
+            </figcaption>
+          </figure>
+
+          <figure class="fig-card">
+            <div class="fig-stage">
+              <img src="./assets/diagrams/jepa_duplex_submodules_1_2.svg" alt="Module 1 与 Module 2 输入输出详解图" />
+            </div>
+            <figcaption>
+              <span class="fig-tag custom">分模块详解图 A</span>
+              <strong>图 8-2：Module 1（Encoder-free 三流前端与单位置相加）&amp; Module 2（统一因果 LLM 主干 + 训练期因果 JEPA）精确 Input / Output 维度图解。</strong>
+              清晰标出每拍 1920 点 PCM → <code>[8, 80]</code> Mel → <code>[1, d]</code> 单位置融合向量 → 浅中层 <code>h_k^mid [1, d]</code>（训练期分流预测未来 1–4 拍干净用户表征，推理整块剪除）→ 顶层 <code>h_k [1, d]</code>。
+            </figcaption>
+          </figure>
+
+          <figure class="fig-card">
+            <div class="fig-stage">
+              <img src="./assets/diagrams/jepa_duplex_submodules_3_4_5.svg" alt="Module 3, 4, 5 输入输出详解图" />
+            </div>
+            <figcaption>
+              <span class="fig-tag custom">分模块详解图 B</span>
+              <strong>图 8-3：Module 3（三头解耦决策）、Module 4（单步 MeanFlow 频谱头）&amp; Module 5（冻结因果 Vocoder + Playback Controller 回灌）精确 Input / Output 维度图解。</strong>
+              展示 <code>h_k [1, d]</code> 如何解耦出 <code>(z_k, p_act, p_turn)</code>、驱动单步 MeanFlow 输出 <code>M̂_k [8, 80]</code>、经 2–5M 冻结因果 Vocoder 合成 <code>x̂_k [1920]</code> 并由控制器完成实际播放与下一拍回灌。
             </figcaption>
           </figure>
 

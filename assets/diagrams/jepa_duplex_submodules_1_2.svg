@@ -1,0 +1,151 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 540" width="1080" height="540">
+  <style>
+    .bg { fill: #f8fafc; }
+    .title { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 15.5px; font-weight: 700; fill: #0f172a; }
+    .sub { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 12px; fill: #475569; }
+    .lbl { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 12.5px; font-weight: 700; fill: #0f172a; }
+    .txt { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 11px; fill: #334155; }
+    .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 10.5px; font-weight: 600; fill: #0f172a; }
+    .sm { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 10px; fill: #64748b; }
+    .badge { font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; font-size: 10px; font-weight: 700; }
+    .arr { fill: none; stroke: #475569; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .arr-blue { fill: none; stroke: #2563eb; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .arr-purple { fill: none; stroke: #7c3aed; stroke-width: 1.8; stroke-dasharray: 5 3; stroke-linecap: round; stroke-linejoin: round; }
+  </style>
+  <defs>
+    <marker id="m-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="m-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="m-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#7c3aed"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1080" height="540" rx="16"/>
+  <text class="title" x="26" y="32">分模块详解图 (A) · Module 1（Encoder-free 三流前端）与 Module 2（因果主干 + 训练期 JEPA）</text>
+  <text class="sub" x="26" y="52">以单拍 k（时长 80 ms，采样率 24 kHz，步频 12.5 Hz，主干隐藏维 d）标注每个子模块的精确 Input / Output 张量维度</text>
+
+  <!-- ==================== LEFT HALF: MODULE 1 ==================== -->
+  <rect x="22" y="70" width="504" height="448" rx="14" fill="#ffffff" stroke="#f59e0b" stroke-width="1.8"/>
+  <rect x="22" y="70" width="504" height="34" rx="14" fill="#fef3c7"/>
+  <text class="lbl" x="38" y="92" fill="#92400e">Module 1 · Encoder-free 三流前端与单位置相加（训练 &amp; 推理均运行 ✅）</text>
+
+  <!-- Stream 1: User Mic -->
+  <rect x="38" y="120" width="132" height="72" rx="8" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3"/>
+  <text class="badge" x="48" y="138" fill="#475569">INPUT 1 · 麦克风波形</text>
+  <text class="mono" x="48" y="156">u_k^pcm: [1920]</text>
+  <text class="sm" x="48" y="172">24kHz × 80ms 采样点</text>
+  <text class="sm" x="48" y="185">(含外放回声 + 环境噪)</text>
+
+  <path class="arr" d="M 170 156 L 194 156" marker-end="url(#m-arr)"/>
+
+  <rect x="198" y="120" width="142" height="72" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4"/>
+  <text class="lbl" x="269" y="140" text-anchor="middle">Causal Mel (0参数)</text>
+  <text class="txt" x="269" y="157" text-anchor="middle">FFT 512 / Win 480 / Hop 240</text>
+  <text class="mono" x="269" y="174" text-anchor="middle">Out: [8, 80] → [640]</text>
+  <text class="sm" x="269" y="187" text-anchor="middle">逐频带标准化 + 保留窗尾</text>
+
+  <path class="arr" d="M 340 156 L 362 156" marker-end="url(#m-arr)"/>
+
+  <rect x="366" y="126" width="142" height="60" rx="8" fill="#fef3c7" stroke="#d97706" stroke-width="1.4"/>
+  <text class="lbl" x="437" y="147" text-anchor="middle">User Linear (W_u)</text>
+  <text class="mono" x="437" y="165" text-anchor="middle">[640] → e_k^u [1, d]</text>
+  <text class="sm" x="437" y="179" text-anchor="middle">可训练线性投影</text>
+
+  <!-- Stream 2: System Playback Ref -->
+  <rect x="38" y="218" width="298" height="68" rx="8" fill="#fdf2f8" stroke="#ec4899" stroke-width="1.3"/>
+  <text class="badge" x="50" y="236" fill="#be185d">INPUT 2 · 上一拍系统实际播出梅尔参考</text>
+  <text class="mono" x="50" y="254">M_(k-1)^play: [8, 80] → flat [640]</text>
+  <text class="sm" x="50" y="271">来自 Playback Controller（若静音或被打断撤回则喂静音帧）</text>
+
+  <path class="arr" d="M 336 252 L 362 252" marker-end="url(#m-arr)"/>
+
+  <rect x="366" y="222" width="142" height="60" rx="8" fill="#fce7f3" stroke="#db2777" stroke-width="1.4"/>
+  <text class="lbl" x="437" y="243" text-anchor="middle">System Linear (W_s)</text>
+  <text class="mono" x="437" y="261" text-anchor="middle">[640] → e_k^s [1, d]</text>
+  <text class="sm" x="437" y="275" text-anchor="middle">独立参数防自声混叠</text>
+
+  <!-- Stream 3: History Text -->
+  <rect x="38" y="312" width="298" height="64" rx="8" fill="#ecfdf5" stroke="#10b981" stroke-width="1.3"/>
+  <text class="badge" x="50" y="330" fill="#047857">INPUT 3 · 上一拍已提交文本 Token</text>
+  <text class="mono" x="50" y="348">z_(k-1) ∈ {0 .. V-1}  (Shape: [1])</text>
+  <text class="sm" x="50" y="364">含普通子词、文本稀疏补位 &lt;text_pad&gt; 或句末 &lt;EOP&gt;</text>
+
+  <path class="arr" d="M 336 344 L 362 344" marker-end="url(#m-arr)"/>
+
+  <rect x="366" y="314" width="142" height="60" rx="8" fill="#d1fae5" stroke="#059669" stroke-width="1.4"/>
+  <text class="lbl" x="437" y="335" text-anchor="middle">Text Embedding</text>
+  <text class="mono" x="437" y="353" text-anchor="middle">[1] → e_k^z [1, d]</text>
+  <text class="sm" x="437" y="367" text-anchor="middle">复用 LLM 词表嵌入矩阵</text>
+
+  <!-- Single-position sum output bar -->
+  <path class="arr-blue" d="M 437 186 L 437 218"/>
+  <path class="arr-blue" d="M 437 282 L 437 310"/>
+  <path class="arr-blue" d="M 437 374 L 437 404" marker-end="url(#m-blue)"/>
+
+  <rect x="38" y="408" width="470" height="92" rx="10" fill="#0f172a"/>
+  <text class="badge" x="54" y="430" fill="#38bdf8">MODULE 1 OUTPUT · 单位置三流相加嵌入（送入 Module 2 主干第 k 个时间步）</text>
+  <text font-family="ui-monospace, SF Mono, Menlo, monospace" font-size="12.5" font-weight="700" fill="#ffffff" x="54" y="454">e_k = e_k^u + e_k^s + e_k^z    (Shape: [1, d], 步频 12.5 Hz / 80 ms)</text>
+  <text font-family="PingFang SC, sans-serif" font-size="11" fill="#cbd5e1" x="54" y="478">• 三路信息压缩进同一序列位置（序列长度 1×，KV Cache 不翻倍，每层 Attention 内同步交互）</text>
+
+  <!-- ==================== RIGHT HALF: MODULE 2 ==================== -->
+  <rect x="550" y="70" width="508" height="448" rx="14" fill="#ffffff" stroke="#2563eb" stroke-width="1.8"/>
+  <rect x="550" y="70" width="508" height="34" rx="14" fill="#dbeafe"/>
+  <text class="lbl" x="566" y="92" fill="#1e40af">Module 2 · 统一因果 LLM 主干（保留 ✅）+ 训练期因果 JEPA（推理删除 ❌）</text>
+
+  <!-- Input box -->
+  <rect x="568" y="118" width="472" height="44" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.3"/>
+  <text class="badge" x="582" y="135" fill="#1d4ed8">ONLINE INPUT</text>
+  <text class="mono" x="678" y="135">当前融合嵌入 e_k: [1, d]  +  历史统一 KV_Cache_(&lt;k)</text>
+  <text class="sm" x="582" y="152">听觉与发声共用同一组 Transformer 层与统一 KV Cache（无模态路由冲突）</text>
+
+  <path class="arr-blue" d="M 804 162 L 804 182" marker-end="url(#m-blue)"/>
+
+  <!-- L1-L20 -->
+  <rect x="568" y="186" width="472" height="72" rx="9" fill="#eef2ff" stroke="#6366f1" stroke-width="1.6"/>
+  <text class="lbl" x="584" y="207">浅中层 Transformer Blocks (L1 – L20)：Frozen Base + 可训练 Acoustic LoRA</text>
+  <text class="txt" x="584" y="226">利用浅中层容量内化裸梅尔时频整合、音素抽象与回声分离</text>
+  <text class="mono" x="584" y="246" fill="#4338ca">中间输出 h_k^mid: [1, d]  ──► 一路继续向上传 L21，一路在训练期送入 JEPA Predictor</text>
+
+  <path class="arr-blue" d="M 690 258 L 690 282" marker-end="url(#m-blue)"/>
+
+  <!-- L21-L32 (Left side of lower half) -->
+  <rect x="568" y="286" width="234" height="106" rx="9" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+  <text class="badge" x="582" y="306" fill="#1d4ed8">推理保留 ✅ · 顶层推理区</text>
+  <text class="lbl" x="582" y="325">顶层 Blocks (L21 – L32)</text>
+  <text class="txt" x="582" y="343">纯冻结预训练权重 (Frozen)</text>
+  <text class="sm" x="582" y="360">死守语言逻辑与 Spoken QA 知识</text>
+  <text class="mono" x="582" y="380" fill="#1d4ed8">OUTPUT h_k: [1, d]</text>
+
+  <!-- Training-only JEPA Branch (Right side of lower half) -->
+  <path class="arr-purple" d="M 922 258 L 922 282" marker-end="url(#m-purple)"/>
+
+  <rect x="814" y="286" width="226" height="214" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.7" stroke-dasharray="6 4"/>
+  <text class="badge" x="826" y="305" fill="#6d28d9">仅训练存在 ❌（推理整块删除）</text>
+
+  <rect x="826" y="314" width="202" height="58" rx="7" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.3"/>
+  <text class="lbl" x="836" y="332">JEPA Predictor P_θ</text>
+  <text class="mono" x="836" y="348">In: h_k^mid [1,d] + Δ∈{1..4}</text>
+  <text class="mono" x="836" y="364" fill="#6d28d9">Out: ĥ_(k+Δ) [4, d]</text>
+
+  <rect x="826" y="384" width="202" height="68" rx="7" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.3"/>
+  <text class="lbl" x="836" y="402">EMA Target (Stop-Grad)</text>
+  <text class="mono" x="836" y="418">In: 干净用户轨 M_(k+Δ)^clean</text>
+  <text class="sm" x="836" y="433">(无系统自声、无外放回声!)</text>
+  <text class="mono" x="836" y="446" fill="#6d28d9">Out: h̄_(k+Δ)^clean [4, d]</text>
+
+  <text class="mono" x="927" y="472" text-anchor="middle" fill="#6d28d9">L_JEPA = Σ‖ĥ - sg(h̄)‖²</text>
+  <text class="sm" x="927" y="489" text-anchor="middle">预测未来 80–320 ms 干净用户表征</text>
+
+  <!-- Online Output Box bottom-left of Module 2 -->
+  <path class="arr-blue" d="M 685 392 L 685 412" marker-end="url(#m-blue)"/>
+  <rect x="568" y="416" width="234" height="84" rx="10" fill="#0f172a"/>
+  <text class="badge" x="582" y="437" fill="#38bdf8">MODULE 2 ONLINE OUTPUT</text>
+  <text font-family="ui-monospace, SF Mono, Menlo, monospace" font-size="12" font-weight="700" fill="#ffffff" x="582" y="458">h_k: [1, d]</text>
+  <text font-family="PingFang SC, sans-serif" font-size="10.5" fill="#cbd5e1" x="582" y="477">同时送往 Module 3（三决策头）</text>
+  <text font-family="PingFang SC, sans-serif" font-size="10.5" fill="#cbd5e1" x="582" y="492">与 Module 4（MeanFlow 发声头）</text>
+</svg>

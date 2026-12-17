@@ -1,0 +1,136 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 540" width="1080" height="540">
+  <style>
+    .bg { fill: #f8fafc; }
+    .title { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 15.5px; font-weight: 700; fill: #0f172a; }
+    .sub { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 12px; fill: #475569; }
+    .lbl { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 12.5px; font-weight: 700; fill: #0f172a; }
+    .txt { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 11px; fill: #334155; }
+    .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 10.5px; font-weight: 600; fill: #0f172a; }
+    .sm { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Inter", sans-serif; font-size: 10px; fill: #64748b; }
+    .badge { font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif; font-size: 10px; font-weight: 700; }
+    .arr { fill: none; stroke: #475569; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .arr-pink { fill: none; stroke: #db2777; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .arr-dash { fill: none; stroke: #db2777; stroke-width: 1.8; stroke-dasharray: 5 3; stroke-linecap: round; stroke-linejoin: round; }
+  </style>
+  <defs>
+    <marker id="m2-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="m2-pink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#db2777"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1080" height="540" rx="16"/>
+  <text class="title" x="26" y="32">分模块详解图 (B) · Module 3（三头决策）、Module 4（单步 MeanFlow）与 Module 5（Vocoder + 播放控制）</text>
+  <text class="sub" x="26" y="52">全链路推理均保留 ✅：先由三头解耦决定“说什么 / 是否发声 / 是否让话轮”，再单步生成 8×80 Mel 并合成 24 kHz 流式波形</text>
+
+  <!-- ==================== COLUMN 1: MODULE 3 (THREE HEADS) ==================== -->
+  <rect x="22" y="70" width="322" height="448" rx="14" fill="#ffffff" stroke="#10b981" stroke-width="1.8"/>
+  <rect x="22" y="70" width="322" height="34" rx="14" fill="#d1fae5"/>
+  <text class="lbl" x="38" y="92" fill="#065f46">Module 3 · 三头解耦决策（全部保留 ✅）</text>
+
+  <rect x="38" y="116" width="290" height="40" rx="8" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3"/>
+  <text class="badge" x="50" y="133" fill="#475569">SHARED INPUT</text>
+  <text class="mono" x="150" y="133">顶层隐状态 h_k: [1, d]</text>
+  <text class="sm" x="50" y="149">来自 Module 2 第 32 层输出</text>
+
+  <!-- Head 3A: Text Head -->
+  <rect x="38" y="172" width="290" height="96" rx="9" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5"/>
+  <text class="lbl" x="50" y="193">3A · Text Head（决定“说什么”）</text>
+  <text class="mono" x="50" y="211">In: h_k [1, d]  →  Linear(d, V)</text>
+  <text class="mono" x="50" y="229" fill="#047857">Out: logits [1, V] → 采样 z_k: [1]</text>
+  <text class="sm" x="50" y="247">• 输出新文本词、稀疏补位 &lt;text_pad&gt; 或 &lt;EOP&gt;</text>
+  <text class="sm" x="50" y="261">• E(z_k) [1,d] 立即作为本拍 MeanFlow 条件</text>
+
+  <!-- Head 3B: Speech Activity Head -->
+  <rect x="38" y="284" width="290" height="96" rx="9" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.5"/>
+  <text class="lbl" x="50" y="305">3B · Speech Activity Head（决定“是否有声”）</text>
+  <text class="mono" x="50" y="323">In: h_k [1, d]  →  MLP(d, 1) + Sigmoid</text>
+  <text class="mono" x="50" y="341" fill="#b45309">Out: 发声概率 p_act ∈ [0, 1]  (Shape: [1, 1])</text>
+  <text class="sm" x="50" y="359">• 关键作用：允许 z_k=&lt;text_pad&gt; 时继续发声，</text>
+  <text class="sm" x="50" y="373">  避免把长拖音（如 240ms“好”）、笑声、呼吸截断！</text>
+
+  <!-- Head 3C: Turn-taking Head -->
+  <rect x="38" y="396" width="290" height="104" rx="9" fill="#eef2ff" stroke="#6366f1" stroke-width="1.5"/>
+  <text class="lbl" x="50" y="417">3C · Turn-taking Head（决定“话轮/停播”）</text>
+  <text class="mono" x="50" y="435">In: h_k [1, d]  →  MLP + Sigmoid/Softmax</text>
+  <text class="mono" x="50" y="453" fill="#4338ca">Out: 话轮决策概率 p_turn  (Shape: [1, C])</text>
+  <text class="sm" x="50" y="471">• 区分“用户真抢话打断（需立即停播让话轮）”</text>
+  <text class="sm" x="50" y="486">  与“用户仅附和嗯哼（继续正常播音）”</text>
+
+  <!-- ==================== COLUMN 2: MODULE 4 (MEANFLOW HEAD) ==================== -->
+  <rect x="366" y="70" width="336" height="448" rx="14" fill="#ffffff" stroke="#ec4899" stroke-width="1.8"/>
+  <rect x="366" y="70" width="336" height="34" rx="14" fill="#fce7f3"/>
+  <text class="lbl" x="382" y="92" fill="#9d174d">Module 4 · Mel 空间单步 MeanFlow 头（保留 ✅）</text>
+
+  <!-- Inputs to MeanFlow -->
+  <rect x="382" y="116" width="304" height="108" rx="9" fill="#fdf2f8" stroke="#f472b6" stroke-width="1.4"/>
+  <text class="badge" x="394" y="135" fill="#be185d">INPUTS（条件 + 初始高斯噪声 + 时间端点）</text>
+  <text class="mono" x="394" y="154">1. 主干隐状态 h_k:       [1, d]</text>
+  <text class="mono" x="394" y="172">2. 本拍文本嵌入 E(z_k):   [1, d]</text>
+  <text class="mono" x="394" y="190">3. 高斯初态 ε ~ N(0,I):  [8, 80] (640维)</text>
+  <text class="sm" x="394" y="210">推理固定 (r=0, τ=1)；训练采样 0≤r≤τ≤1 输入带噪 M_τ</text>
+
+  <path class="arr-pink" d="M 534 224 L 534 246" marker-end="url(#m2-pink)"/>
+
+  <!-- Network body (two ablation variants) -->
+  <rect x="382" y="250" width="304" height="134" rx="9" fill="#ffffff" stroke="#ec4899" stroke-width="1.6"/>
+  <text class="lbl" x="394" y="271">平均速度场网络 u_θ（两种结构消融对比）</text>
+  <rect x="394" y="281" width="280" height="42" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text class="txt" x="404" y="298" font-weight="700">方案 A：4 层 MLP MeanFlow</text>
+  <text class="sm" x="404" y="314">直接预测扁平 640 维平均速度向量，极简高速</text>
+
+  <rect x="394" y="331" width="280" height="44" rx="6" fill="#fdf2f8" stroke="#f472b6"/>
+  <text class="txt" x="404" y="348" font-weight="700">方案 B：轻量 Temporal MeanFlow (8 × 80)</text>
+  <text class="sm" x="404" y="364">用轻量 1D Conv / 局部 Attention 显式建模块内 8 帧连续性</text>
+
+  <path class="arr-pink" d="M 534 384 L 534 408" marker-end="url(#m2-pink)"/>
+
+  <!-- Output of MeanFlow -->
+  <rect x="382" y="412" width="304" height="88" rx="10" fill="#0f172a"/>
+  <text class="badge" x="396" y="433" fill="#f472b6">MODULE 4 OUTPUT · 单步直出本拍梅尔谱</text>
+  <text font-family="ui-monospace, SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#ffffff" x="396" y="454">M̂_k = ε - u_θ(ε, 0, 1; h_k, E(z_k))</text>
+  <text font-family="ui-monospace, SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#38bdf8" x="396" y="474">Shape: [8, 80]  (即 80 ms 连续 Mel)</text>
+  <text font-family="PingFang SC, sans-serif" font-size="10" fill="#cbd5e1" x="396" y="491">仅 1 次网络前向（One-Step Sampling），无需多步迭代</text>
+
+  <!-- Connector Col 1 -> Col 2 -->
+  <path class="arr" d="M 328 220 L 378 172" marker-end="url(#m2-arr)"/>
+
+  <!-- ==================== COLUMN 3: MODULE 5 (VOCODER + PLAYBACK CONTROLLER) ==================== -->
+  <rect x="724" y="70" width="334" height="448" rx="14" fill="#ffffff" stroke="#0284c7" stroke-width="1.8"/>
+  <rect x="724" y="70" width="334" height="34" rx="14" fill="#e0f2fe"/>
+  <text class="lbl" x="740" y="92" fill="#0369a1">Module 5 · 冻结因果 Vocoder 与播放控制（保留 ✅）</text>
+
+  <!-- 5A: Causal Vocoder -->
+  <rect x="740" y="118" width="302" height="142" rx="9" fill="#f0f9ff" stroke="#0ea5e9" stroke-width="1.5"/>
+  <text class="badge" x="752" y="137" fill="#0369a1">5A · Causal Vocoder (2–5M · Stage 0 预训练冻结)</text>
+  <text class="mono" x="752" y="157">In:  预测梅尔 M̂_k [8, 80] + 跨块缓存 state_(k-1)</text>
+  <text class="txt" x="752" y="177">• Stage 0 独立用真实 PCM (Recon + MR-STFT + GAN)</text>
+  <text class="txt" x="752" y="193">  训练完成后全量冻结，彻底隔离发声误差归因</text>
+  <text class="txt" x="752" y="209">• 严格因果流式卷积上采样（Hop 240 × 8 = 1920）</text>
+  <text class="mono" x="752" y="232" fill="#0369a1">Out: 候选波形 x̂_k [1920] + 新缓存 state_k</text>
+  <text class="sm" x="752" y="249">(在 Speech-LLM 语境下属信号级声波渲染器，非 Codec Decoder)</text>
+
+  <path class="arr" d="M 891 260 L 891 286" marker-end="url(#m2-arr)"/>
+
+  <!-- 5B: Playback Controller -->
+  <rect x="740" y="290" width="302" height="210" rx="10" fill="#0f172a" stroke="#38bdf8" stroke-width="1.8"/>
+  <text class="badge" x="754" y="311" fill="#38bdf8">5B · Playback Controller（播放与回灌中枢）</text>
+  <text font-family="ui-monospace, SF Mono, Menlo, monospace" font-size="10.5" fill="#e2e8f0" x="754" y="331">In: x̂_k [1920], M̂_k [8,80], p_act, p_turn</text>
+
+  <rect x="754" y="342" width="274" height="66" rx="7" fill="#1e293b"/>
+  <text font-family="PingFang SC, sans-serif" font-size="10.8" fill="#f8fafc" x="764" y="360">• 正常发声 (p_act 高且未打断)：播出 x̂_k，回灌 M̂_k</text>
+  <text font-family="PingFang SC, sans-serif" font-size="10.8" fill="#f8fafc" x="764" y="378">• 静音或触发打断 (p_turn 高)：淡出停播置零，</text>
+  <text font-family="PingFang SC, sans-serif" font-size="10.8" fill="#94a3b8" x="764" y="396">  回灌静音帧 M_sil（未播音频绝不进入回声参考!）</text>
+
+  <text class="badge" x="754" y="428" fill="#34d399">FINAL OUTPUTS（双路输出）</text>
+  <text font-family="ui-monospace, SF Mono, Menlo, monospace" font-size="11" font-weight="700" fill="#ffffff" x="754" y="448">1. 扬声器音频流 x_k^play:  [1920] (24kHz PCM)</text>
+  <text font-family="ui-monospace, SF Mono, Menlo, monospace" font-size="11" font-weight="700" fill="#f472b6" x="754" y="468">2. 下一拍回灌参考 M_k^play: [8, 80] ──► Module 1</text>
+  <text font-family="PingFang SC, sans-serif" font-size="10" fill="#94a3b8" x="754" y="488">闭环完成第 k 拍（80 ms），无缝进入第 k+1 拍！</text>
+
+  <!-- Connectors into Col 3 -->
+  <path class="arr-pink" d="M 686 456 L 712 456 L 712 185 L 736 185" marker-end="url(#m2-pink)"/>
+  <path class="arr-dash" d="M 328 340 L 352 340 L 352 526 L 705 526 L 705 335 L 736 335" marker-end="url(#m2-pink)"/>
+</svg>
