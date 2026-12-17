@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""P0-3 Controlled 3-Arm Training & Evaluation Script on real Qwen2.5 / Qwen3.
+
+Runs exact controlled comparison on GPU 2 / 3 / 9 with identical backbone, data,
+noise augmentation, and 0-overhead inference architecture:
+  - Arm 1 (`--aux-mode none`): Pure Encoder-Free Mel-LLM baseline (L_text only)
+  - Arm 2 (`--aux-mode jepa`): Clean-Target Multi-Horizon Causal JEPA (core innovation)
+  - Arm 3 (`--aux-mode vap`):  Voice Activity Projection control baseline
+
+Evaluates on:
+  1. LibriSpeech dev-clean & test-clean (clean WER)
+  2. LibriSpeech test-other (harder acoustic WER)
+  3. LibriSpeech test-clean + MUSAN noise at SNR=5 dB & 0 dB (noise robustness WER)
+  4. VoiceBench OpenBookQA Spoken QA (if parquet downloaded + pyarrow installed)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import random
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+
+from jepa_duplex.config import AudioConfig
+from jepa_duplex.data_p0 import (
+    MusanNoisePool,
+    P0ASRDataset,
+    collate_p0_asr,
+    fit_or_load_librispeech_mvn,
+    load_librispeech_manifest,
+    load_voicebench_subset,
+    normalize_english_text,
+)
+from jepa_duplex.qwen_p0_asr import ASR_PROMPT, SPOKEN_QA_PROMPT, QwenEncoderFreeModel, QwenP0Config
+
+
+def compute_wer_list(refs: List[str], hyps: List[str]) -> float:
+    """Compute corpus Word Error Rate using jiwer (or pure-Python edit distance fallback)."""
+    norm_refs = [normalize_english_text(r) for r in refs]
+    norm_hyps = [normalize_english_text(h) for h in hyps]
+    try:
+        import jiwer
+
+        return float(jiwer.wer(norm_refs, norm_hyps))
+    except ImportError:
+        total_err = 0
+        total_words = 0
+        for r, h in zip(norm_refs, norm_hyps):
+            rw, hw = r.split(), h.split()
+            total_words += max(len(rw), 1)
+            dp = list(range(len(hw) + 1))
+            for i in range(1, len(rw) + 1):
+                prev = dp[0]
+                dp[0] = i
+                for j in range(1, len(hw) + 1):
+                    cur = dp[j]
+                    dp[j] = prev if rw[i - 1] == hw[j - 1] else 1 + min(prev, dp[j], dp[j - 1])
+                    prev = cur
+            total_err += dp[-1]
+        return float(total_err) / max(total_words, 1)
+
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+@torch.no_grad()
+def evaluate_asr_split(
+    model: QwenEncoderFreeModel,
+    dataset: P0ASRDataset,
+    batch_size: int,
+    device: torch.device,
+    max_samples: Optional[int] = None,
+    num_workers: int = 4,
+) -> Dict[str, object]:
+    model.eval()
+    sub_ds = dataset
+    if max_samples is not None and max_samples < len(dataset):
+        sub_ds = torch.utils.data.Subset(dataset, list(range(max_samples)))
+
+    loader = DataLoader(
+        sub_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        collate_fn=collate_p0_asr,
+        pin_memory=True,
+    )
+    refs: List[str] = []
+    hyps: List[str] = []
+    t0 = time.perf_counter()
+    for batch in loader:
+        user_mel = batch["user_mel"].to(device, non_blocking=True)
+        audio_lens = batch["audio_lens"].to(device, non_blocking=True)
+        preds = model.generate_text(user_mel, audio_lens, prompt_text=ASR_PROMPT, max_new_tokens=96)
+        refs.extend(batch["texts"])
+        hyps.extend(preds)
+    elapsed = time.perf_counter() - t0
+    wer = compute_wer_list(refs, hyps)
+    samples = [{"ref": refs[i], "hyp": normalize_english_text(hyps[i])} for i in range(min(5, len(refs)))]
+    return {"wer": round(wer * 100.0, 2), "n": len(refs), "sec": round(elapsed, 1), "samples": samples}
+
+
+@torch.no_grad()
+def evaluate_voicebench_openbookqa(
+    model: QwenEncoderFreeModel,
+    voicebench_dir: str,
+    mvn,
+    audio_cfg: AudioConfig,
+    device: torch.device,
+    max_samples: int = 200,
+) -> Optional[Dict[str, object]]:
+    rows = load_voicebench_subset(voicebench_dir, "openbookqa", mvn=mvn, cfg=audio_cfg, max_items=max_samples)
+    if not rows:
+        return None
+    model.eval()
+    correct = 0
+    for r in rows:
+        mel = r["user_mel"].unsqueeze(0).to(device)  # [1, K, 8, 80]
+        alen = torch.tensor([mel.size(1)], device=device, dtype=torch.long)
+        pred = model.generate_text(mel, alen, prompt_text=SPOKEN_QA_PROMPT, max_new_tokens=32)[0]
+        m = re.search(r"\b([A-D])\b", pred.upper())
+        ans = m.group(1) if m else ""
+        ref = str(r["reference"]).strip().upper()[:1]
+        if ans == ref:
+            correct += 1
+    return {"openbookqa_acc": round(100.0 * correct / len(rows), 2), "n": len(rows)}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="P0-3: Qwen2.5 Encoder-Free +/- Causal JEPA +/- VAP")
+    parser.add_argument(
+        "--model-path",
+        type=str,
+        default="/home/pxieaf/home2/hf_cache/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775",
+    )
+    parser.add_argument("--data-root", type=str, default="/home/pxieaf/home2/jepa_duplex_data")
+    parser.add_argument("--out-dir", type=str, required=True)
+    parser.add_argument("--aux-mode", choices=["none", "jepa", "vap"], required=True)
+    parser.add_argument("--lora-end-layer", type=int, default=16)
+    parser.add_argument("--lora-rank", type=int, default=64)
+    parser.add_argument("--lora-alpha", type=int, default=128)
+    parser.add_argument("--lambda-aux", type=float, default=0.5)
+    parser.add_argument("--aux-warmup-steps", type=int, default=200)
+    parser.add_argument("--p-noise", type=float, default=0.6)
+    parser.add_argument("--snr-min", type=float, default=0.0)
+    parser.add_argument("--snr-max", type=float, default=20.0)
+    parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--max-steps", type=int, default=0, help="If >0, stops after max optimizer steps (smoke test)")
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--grad-accum", type=int, default=4)
+    parser.add_argument("--eval-batch-size", type=int, default=16)
+    parser.add_argument("--dev-max-samples", type=int, default=400)
+    parser.add_argument("--lr-proj", type=float, default=5e-4)
+    parser.add_argument("--lr-lora", type=float, default=2e-4)
+    parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--eval-only", action="store_true")
+    parser.add_argument("--ckpt", type=str, default=None)
+    args = parser.parse_args()
+
+    set_seed(args.seed)
+    os.makedirs(args.out_dir, exist_ok=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    audio_cfg = AudioConfig()
+    libri_root = os.path.join(args.data_root, "librispeech")
+    musan_root = os.path.join(args.data_root, "musan")
+    vb_root = os.path.join(args.data_root, "voicebench")
+
+    train_items = load_librispeech_manifest(libri_root, "train-clean-100")
+    dev_clean_items = load_librispeech_manifest(libri_root, "dev-clean")
+    test_clean_items = load_librispeech_manifest(libri_root, "test-clean")
+    test_other_items = load_librispeech_manifest(libri_root, "test-other")
+
+    mvn_path = os.path.join(args.data_root, "mvn_librispeech_100.npz")
+    mvn = fit_or_load_librispeech_mvn(mvn_path, train_items, cfg=audio_cfg)
+    noise_pool = MusanNoisePool(musan_root, target_sr=audio_cfg.sample_rate)
+    print(
+        f"[P0-3:{args.aux_mode}] train={len(train_items)} dev={len(dev_clean_items)} "
+        f"test_clean={len(test_clean_items)} test_other={len(test_other_items)} | musan_files={len(noise_pool)}",
+        flush=True,
+    )
+
+    cfg = QwenP0Config(
+        model_path=args.model_path,
+        audio=audio_cfg,
+        lora_end_layer=args.lora_end_layer,
+        lora_rank=args.lora_rank,
+        lora_alpha=args.lora_alpha,
+        aux_mode=args.aux_mode,
+        lambda_aux=args.lambda_aux,
+        aux_warmup_steps=args.aux_warmup_steps,
+    )
+    model = QwenEncoderFreeModel(cfg).to(device)
+    if args.ckpt is not None:
+        model.load_inference_state_dict(torch.load(args.ckpt, map_location=device))
+
+    n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    n_total = sum(p.numel() for p in model.parameters())
+    print(
+        f"[P0-3:{args.aux_mode}] device={device} | trainable={n_train/1e6:.2f}M / total={n_total/1e6:.2f}M "
+        f"| L0..L{model.lora_end_layer-1} LoRA, L{model.lora_end_layer}..L{model.num_layers-1} Frozen",
+        flush=True,
+    )
+
+    dev_clean_ds = P0ASRDataset(dev_clean_items, mvn=mvn, cfg=audio_cfg, p_noise=0.0)
+    test_clean_ds = P0ASRDataset(test_clean_items, mvn=mvn, cfg=audio_cfg, p_noise=0.0)
+    test_other_ds = P0ASRDataset(test_other_items, mvn=mvn, cfg=audio_cfg, p_noise=0.0)
+    test_noisy5_ds = P0ASRDataset(
+        test_clean_items, mvn=mvn, cfg=audio_cfg, noise_pool=noise_pool, fixed_eval_snr_db=5.0
+    )
+    test_noisy0_ds = P0ASRDataset(
+        test_clean_items, mvn=mvn, cfg=audio_cfg, noise_pool=noise_pool, fixed_eval_snr_db=0.0
+    )
+
+    metrics_file = Path(args.out_dir) / "metrics.jsonl"
+
+    if not args.eval_only:
+        train_ds = P0ASRDataset(
+            train_items,
+            mvn=mvn,
+            cfg=audio_cfg,
+            noise_pool=noise_pool,
+            p_noise=args.p_noise,
+            snr_range=(args.snr_min, args.snr_max),
+        )
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=args.batch_size,
+            shuffle=True,
+            drop_last=True,
+            num_workers=args.num_workers,
+            collate_fn=collate_p0_asr,
+            pin_memory=True,
+        )
+
+        steps_per_epoch = max(1, len(train_loader) // args.grad_accum)
+        total_opt_steps = args.max_steps if args.max_steps > 0 else steps_per_epoch * args.epochs
+        warmup_steps = max(20, int(0.05 * total_opt_steps))
+
+        opt = torch.optim.AdamW(
+            model.trainable_param_groups(lr_proj=args.lr_proj, lr_lora=args.lr_lora),
+            betas=(0.9, 0.95),
+        )
+
+        def lr_lambda(step_idx: int) -> float:
+            if step_idx < warmup_steps:
+                return float(step_idx + 1) / float(warmup_steps)
+            progress = (step_idx - warmup_steps) / max(1, total_opt_steps - warmup_steps)
+            return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
+        best_dev_wer = 999.0
+        opt_step = 0
+        t_start = time.perf_counter()
+
+        for epoch in range(1, args.epochs + 1):
+            model.train()
+            opt.zero_grad(set_to_none=True)
+            accum_text = 0.0
+            accum_aux = 0.0
+            accum_cos = 0.0
+            accum_std = 0.0
+            micro_count = 0
+
+            for batch in train_loader:
+                aux_scale = (
+                    min(1.0, float(opt_step + 1) / float(max(1, args.aux_warmup_steps)))
+                    if args.aux_mode != "none"
+                    else 0.0
+                )
+                out = model.forward_train(
+                    user_mel=batch["user_mel"].to(device, non_blocking=True),
+                    clean_mel=batch["clean_mel"].to(device, non_blocking=True),
+                    audio_lens=batch["audio_lens"].to(device, non_blocking=True),
+                    audio_valid_mask=batch["audio_valid_mask"].to(device, non_blocking=True),
+                    texts=batch["texts"],
+                    vad_ticks=batch["vad_ticks"].to(device, non_blocking=True),
+                    aux_weight_scale=aux_scale,
+                )
+                (out["loss_total"] / float(args.grad_accum)).backward()
+
+                accum_text += float(out["loss_text"].item())
+                accum_aux += float(out["loss_aux"].item())
+                accum_cos += float(out["jepa_cos_sim"].item())
+                accum_std += float(out["jepa_target_std"].item())
+                micro_count += 1
+
+                if micro_count == args.grad_accum:
+                    torch.nn.utils.clip_grad_norm_(
+                        [p for p in model.parameters() if p.requires_grad], max_norm=1.0
+                    )
+                    opt.step()
+                    sched.step()
+                    opt.zero_grad(set_to_none=True)
+                    model.update_jepa_ema()
+                    opt_step += 1
+
+                    if opt_step == 1 or opt_step % 50 == 0 or opt_step == total_opt_steps:
+                        rec = {
+                            "type": "train",
+                            "aux_mode": args.aux_mode,
+                            "epoch": epoch,
+                            "step": opt_step,
+                            "total_steps": total_opt_steps,
+                            "loss_text": round(accum_text / micro_count, 4),
+                            "loss_aux": round(accum_aux / micro_count, 4),
+                            "jepa_cos": round(accum_cos / micro_count, 4),
+                            "jepa_std": round(accum_std / micro_count, 4),
+                            "lr": round(sched.get_last_lr()[0], 6),
+                            "elapsed_s": round(time.perf_counter() - t_start, 1),
+                        }
+                        print(json.dumps(rec), flush=True)
+                        with metrics_file.open("a", encoding="utf-8") as mf:
+                            mf.write(json.dumps(rec) + "\n")
+
+                    accum_text = accum_aux = accum_cos = accum_std = 0.0
+                    micro_count = 0
+
+                    if args.max_steps > 0 and opt_step >= args.max_steps:
+                        break
+
+            # End-of-epoch dev-clean evaluation (skip full eval if tiny smoke run)
+            dev_res = evaluate_asr_split(
+                model,
+                dev_clean_ds,
+                batch_size=args.eval_batch_size,
+                device=device,
+                max_samples=args.dev_max_samples if args.max_steps == 0 else min(32, args.dev_max_samples),
+                num_workers=args.num_workers,
+            )
+            dev_rec = {"type": "dev_eval", "aux_mode": args.aux_mode, "epoch": epoch, "step": opt_step, **dev_res}
+            print(json.dumps(dev_rec), flush=True)
+            with metrics_file.open("a", encoding="utf-8") as mf:
+                mf.write(json.dumps(dev_rec) + "\n")
+
+            if float(dev_res["wer"]) < best_dev_wer:
+                best_dev_wer = float(dev_res["wer"])
+                torch.save(model.export_inference_state_dict(), os.path.join(args.out_dir, "best_inference.pt"))
+            torch.save(model.export_inference_state_dict(), os.path.join(args.out_dir, "last_inference.pt"))
+
+            if args.max_steps > 0 and opt_step >= args.max_steps:
+                break
+
+    # Final comprehensive zero-overhead evaluation (loads best checkpoint if available)
+    best_ckpt = os.path.join(args.out_dir, "best_inference.pt")
+    if not args.eval_only and os.path.exists(best_ckpt):
+        model.load_inference_state_dict(torch.load(best_ckpt, map_location=device))
+
+    eval_cap = 64 if args.max_steps > 0 else None
+    summary: Dict[str, object] = {"aux_mode": args.aux_mode, "model_path": args.model_path}
+    summary["test_clean"] = evaluate_asr_split(
+        model, test_clean_ds, batch_size=args.eval_batch_size, device=device, max_samples=eval_cap, num_workers=args.num_workers
+    )
+    summary["test_other"] = evaluate_asr_split(
+        model, test_other_ds, batch_size=args.eval_batch_size, device=device, max_samples=eval_cap, num_workers=args.num_workers
+    )
+    summary["test_clean_snr5"] = evaluate_asr_split(
+        model, test_noisy5_ds, batch_size=args.eval_batch_size, device=device, max_samples=eval_cap, num_workers=args.num_workers
+    )
+    summary["test_clean_snr0"] = evaluate_asr_split(
+        model, test_noisy0_ds, batch_size=args.eval_batch_size, device=device, max_samples=eval_cap, num_workers=args.num_workers
+    )
+    vb_res = evaluate_voicebench_openbookqa(
+        model, vb_root, mvn=mvn, audio_cfg=audio_cfg, device=device, max_samples=64 if args.max_steps > 0 else 455
+    )
+    if vb_res is not None:
+        summary["voicebench"] = vb_res
+
+    summary_path = os.path.join(args.out_dir, "eval_summary.json")
+    with open(summary_path, "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
+    print(f"[P0-3:{args.aux_mode}] FINAL SUMMARY -> {summary_path}\n{json.dumps(summary, indent=2)}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
