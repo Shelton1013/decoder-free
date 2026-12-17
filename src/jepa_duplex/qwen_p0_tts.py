@@ -46,6 +46,7 @@ class QwenTTSConfig:
     vae_kl_beta: float = 0.05
     # Autoregressive exposure-bias regularization
     history_noise_std: float = 0.08
+    spectral_tau_max: float = 0.25
     lambda_stop: float = 1.0
     lambda_spectral: float = 0.2
     # Optional training-only System-Side Clean-Target Causal JEPA (deleted at inference)
@@ -113,7 +114,7 @@ class SingleStepMelVAEHead(nn.Module):
         self,
         h_flat: torch.Tensor,       # [N, d]
         m_target: torch.Tensor,     # [N, 8, 100]
-        lookback_mel: Optional[torch.Tensor] = None,
+        lookback_has_prev: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         n = m_target.size(0)
         m_flat = m_target.reshape(n, -1)
@@ -132,14 +133,16 @@ class SingleStepMelVAEHead(nn.Module):
         var_q, var_p = torch.exp(lv_q), torch.exp(lv_p)
         kl = 0.5 * (lv_p - lv_q + (var_q + (mu_q - mu_p).pow(2)) / var_p - 1.0).mean()
 
-        # Frame-delta spectral flux loss
+        # Intra-tick frame-delta spectral flux + true cross-tick predicted seam continuity
         d_hat = refined[:, 1:] - refined[:, :-1]
         d_ref = m_target[:, 1:] - m_target[:, :-1]
         loss_spec = F.l1_loss(d_hat, d_ref)
-        if lookback_mel is not None:
-            seam_hat = refined[:, 0] - lookback_mel[:, -1]
-            seam_ref = m_target[:, 0] - lookback_mel[:, -1]
-            loss_spec = loss_spec + F.l1_loss(seam_hat, seam_ref)
+        if lookback_has_prev is not None and n > 1:
+            pair_mask = lookback_has_prev[1:]
+            if pair_mask.any():
+                delta_pred = refined[1:][pair_mask, 0] - refined[:-1][pair_mask, -1].detach()
+                delta_true = m_target[1:][pair_mask, 0] - m_target[:-1][pair_mask, -1]
+                loss_spec = loss_spec + F.l1_loss(delta_pred, delta_true)
 
         loss_main = loss_recon + self.cfg.vae_kl_beta * kl
         return {"loss_speech": loss_main, "loss_spectral": loss_spec, "loss_kl": kl.detach()}
@@ -286,19 +289,21 @@ class TTSMeanFlowHead(nn.Module):
         weight = 1.0 / (sq_err.detach() + self.cfg.meanflow_adaptive_c).pow(self.cfg.meanflow_adaptive_p)
         loss_mf = (weight * sq_err).mean()
 
-        # Low-noise intra-tick & cross-tick seam continuity loss
-        low = tau < 0.25
-        if low.any():
-            m_hat = m_tau[low] - tau[low, None, None] * u_pred[low]
-            m_ref = m_target[low]
-            loss_spec = F.l1_loss(m_hat[:, 1:] - m_hat[:, :-1], m_ref[:, 1:] - m_ref[:, :-1])
-            if self.is_temporal and lookback_mel is not None and lookback_has_prev is not None:
-                seam_mask = lookback_has_prev[low]
-                if seam_mask.any():
-                    lb_last = lookback_mel[low][seam_mask][:, -1]
-                    seam_hat = m_hat[seam_mask][:, 0] - lb_last
-                    seam_ref = m_ref[seam_mask][:, 0] - lb_last
-                    loss_spec = loss_spec + F.l1_loss(seam_hat, seam_ref)
+        # Low-noise FM-only (r == tau & tau < spectral_tau_max) clean Mel estimate:
+        # Avoids applying x_0 = x_tau - tau * u to off-diagonal MeanFlow intervals (0 < r < tau).
+        spec_mask = (tau < self.cfg.spectral_tau_max) & fm_mask
+        m_hat_all = m_tau - tau[:, None, None] * u_pred
+        if spec_mask.any():
+            m_hat_low = m_hat_all[spec_mask]
+            m_ref_low = m_target[spec_mask]
+            loss_spec = F.l1_loss(m_hat_low[:, 1:] - m_hat_low[:, :-1], m_ref_low[:, 1:] - m_ref_low[:, :-1])
+            if self.is_temporal and lookback_has_prev is not None and n > 1:
+                # Strictly same-utterance adjacent ticks (k-1, k) where BOTH ticks are valid low-noise FM predictions
+                pair_mask = lookback_has_prev[1:] & spec_mask[1:] & spec_mask[:-1]
+                if pair_mask.any():
+                    delta_pred = m_hat_all[1:][pair_mask, 0] - m_hat_all[:-1][pair_mask, -1].detach()
+                    delta_true = m_target[1:][pair_mask, 0] - m_target[:-1][pair_mask, -1]
+                    loss_spec = loss_spec + F.l1_loss(delta_pred, delta_true)
         else:
             loss_spec = m_target.new_tensor(0.0)
 
@@ -581,7 +586,7 @@ class QwenCodecFreeTTSModel(nn.Module):
         if self.cfg.head_type == "temporal_mf":
             sp_out = self.speech_head.compute_loss(h_flat, m_flat, lookback_mel=lb_flat, lookback_has_prev=hp_flat)
         elif self.cfg.head_type == "vae":
-            sp_out = self.speech_head.compute_loss(h_flat, m_flat, lookback_mel=lb_flat)
+            sp_out = self.speech_head.compute_loss(h_flat, m_flat, lookback_has_prev=hp_flat)
         else:
             sp_out = self.speech_head.compute_loss(h_flat, m_flat)
 
