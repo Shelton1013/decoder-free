@@ -614,7 +614,7 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     mvn_path = os.path.join(args.data_root, "mvn_libritts_r_vocos100.npz")
-    test_items = load_libritts_r_manifest(args.data_root, ("test-clean",))
+    test_items = load_libritts_r_manifest(args.data_root, "test-clean")
     mvn = fit_or_load_vocos_mvn(mvn_path, test_items, args.vocos_dir)
     test_ds = P0TTSDataset(test_items, vocos_dir=args.vocos_dir, mvn=mvn, deterministic_eval=True)
 
