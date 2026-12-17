@@ -1,11 +1,14 @@
-"""P0-3 Real Backbone Implementation: HuggingFace Qwen2.5 / Qwen3 Encoder-Free Speech LLM
-with strictly controlled 3-arm ablation:
-  1. `none`: Baseline Encoder-Free Speech LLM (Mel-LLM style, L_text only).
-  2. `jepa`: Our Core Innovation — Clean-User Multi-Horizon Causal JEPA on L1..L_mid.
-  3. `vap`:  Voice Activity Projection control predicting future speech activity on L1..L_mid.
+"""P0-3 Route-B Pure Encoder-Free Qwen2.5 / Qwen3 Speech LLM (NO CTC, NO Speech Encoder).
 
-All three arms have IDENTICAL inference architecture, parameter count, and FLOPs
-(auxiliary JEPA / VAP modules exist strictly during training).
+Follows Mel-LLM's full-layer LoRA design so upper layers can establish cross-modal
+audio->text attention naturally, while tapping `h_mid` at layer `jepa_layer` (~2/3 depth)
+for strictly controlled 3-arm comparison:
+  1. `none`: Pure Encoder-Free Mel-LLM baseline (L_text only).
+  2. `jepa`: Our Core Innovation — Clean-User Multi-Horizon Causal JEPA on L0..L_{jepa_layer-1}.
+  3. `vap`:  Voice Activity Projection control predicting future speech activity on h_mid.
+
+All three arms have IDENTICAL zero-overhead inference architecture (auxiliary JEPA/VAP
+modules exist strictly during training).
 """
 
 from __future__ import annotations
@@ -30,7 +33,8 @@ SPOKEN_QA_PROMPT = "Listen carefully to the spoken multiple-choice question and 
 class QwenP0Config:
     model_path: str
     audio: AudioConfig = AudioConfig()
-    lora_end_layer: int = -1       # <= 0 auto-sets round(num_layers * 2/3): 16/24 for Qwen2.5-0.5B
+    lora_end_layer: int = -1       # <= 0 puts LoRA on ALL layers (Mel-LLM design); >0 caps LoRA layers
+    jepa_layer: int = -1           # <= 0 auto-sets round(num_layers * 2/3): 16/24 for Qwen2.5-0.5B
     lora_rank: int = 64
     lora_alpha: int = 128
     lora_dropout: float = 0.05
@@ -82,7 +86,7 @@ class VAPAuxiliaryHead(nn.Module):
 
 
 class QwenEncoderFreeModel(nn.Module):
-    """Encoder-Free 12.5 Hz Speech LLM built on pretrained Qwen2.5 / Qwen3."""
+    """Pure Encoder-Free 12.5 Hz Speech LLM built on pretrained Qwen2.5 / Qwen3."""
 
     def __init__(self, cfg: QwenP0Config):
         super().__init__()
@@ -104,13 +108,14 @@ class QwenEncoderFreeModel(nn.Module):
         self.num_layers = int(base_llm.config.num_hidden_layers)
         self.hidden_dim = int(base_llm.config.hidden_size)
         self.lora_end_layer = (
-            cfg.lora_end_layer if cfg.lora_end_layer > 0 else max(1, round(self.num_layers * 2 / 3))
+            self.num_layers if cfg.lora_end_layer <= 0 else min(cfg.lora_end_layer, self.num_layers)
         )
-        assert 1 <= self.lora_end_layer < self.num_layers, (
-            f"Expected 1 <= lora_end_layer < {self.num_layers}, got {self.lora_end_layer}"
+        self.jepa_layer = (
+            cfg.jepa_layer if cfg.jepa_layer > 0 else max(1, round(self.num_layers * 2 / 3))
         )
+        assert 1 <= self.jepa_layer <= self.num_layers
 
-        # Freeze entire base model, then inject LoRA strictly into shallow-mid L0..L_{lora_end_layer-1}
+        # Freeze entire base model, then inject LoRA into L0..L_{lora_end_layer-1}
         for p in base_llm.parameters():
             p.requires_grad = False
 
@@ -124,26 +129,31 @@ class QwenEncoderFreeModel(nn.Module):
         )
         self.llm = get_peft_model(base_llm, lora_cfg)
 
-        # Verify deep layers remain 100% frozen (preserves LLM language reasoning & Spoken QA)
         inner_model = self._inner_transformer()
         for deep_idx in range(self.lora_end_layer, self.num_layers):
             for p in inner_model.layers[deep_idx].parameters():
-                assert not p.requires_grad, f"Deep layer {deep_idx} must remain strictly frozen!"
+                assert not p.requires_grad, f"Layer {deep_idx} should be frozen!"
 
-        # M1: Zero-encoder 12.5 Hz Acoustic Linear Projection matched to pretrained text embedding scale
-        embed_std = float(inner_model.embed_tokens.weight.detach().float().std().item())
-        self.linear_user = nn.Linear(cfg.audio.patch_dim, self.hidden_dim)
+        # M1: Strictly frame-wise (zero-conv, 0 temporal mixing) 2-layer MLP acoustic projector
+        # with floored scale >= pretrained token embedding RMS so audio can never be shrunk away.
+        embed_rms = float(inner_model.embed_tokens.weight.detach().float().pow(2).mean().sqrt().item())
+        self.min_audio_scale = max(embed_rms, 0.03)
+        self.audio_proj = nn.Sequential(
+            nn.Linear(cfg.audio.patch_dim, self.hidden_dim * 2),
+            nn.GELU(),
+            nn.Linear(self.hidden_dim * 2, self.hidden_dim),
+        )
         self.audio_norm = nn.LayerNorm(self.hidden_dim)
-        self.audio_scale = nn.Parameter(torch.tensor(embed_std, dtype=torch.float32))
+        self.audio_scale = nn.Parameter(torch.tensor(self.min_audio_scale * 1.5, dtype=torch.float32))
 
-        # Capture shallow-mid hidden state h_mid via forward hook (avoids storing all layers)
+        # Capture shallow-mid hidden state h_mid at jepa_layer via forward hook
         self._captured_h_mid: Optional[torch.Tensor] = None
-        inner_model.layers[self.lora_end_layer - 1].register_forward_hook(self._hook_h_mid)
+        inner_model.layers[self.jepa_layer - 1].register_forward_hook(self._hook_h_mid)
 
         # Auxiliary training-only branches (never run during evaluation/inference)
         self.jepa_predictor: Optional[HorizonJEPAPredictor] = None
         self.vap_head: Optional[VAPAuxiliaryHead] = None
-        self.ema_linear_user: Optional[nn.Linear] = None
+        self.ema_audio_proj: Optional[nn.Sequential] = None
         self.ema_audio_norm: Optional[nn.LayerNorm] = None
         self.ema_audio_scale: Optional[nn.Parameter] = None
         self.ema_shallow_layers: Optional[nn.ModuleList] = None
@@ -166,32 +176,31 @@ class QwenEncoderFreeModel(nn.Module):
         return self.llm.get_base_model().model
 
     def _hook_h_mid(self, _module: nn.Module, _inp: tuple, out: object) -> None:
-        # transformers 5.x returns Tensor directly; 4.x returns tuple (hidden_states, ...)
         self._captured_h_mid = out[0] if isinstance(out, tuple) else out  # type: ignore[assignment]
 
     def _init_jepa_ema_teacher(self) -> None:
-        """Create stop-gradient shadow copy of (linear_user, audio_norm, audio_scale, L0..L_mid-1)."""
+        """Create stop-gradient shadow copy of (audio_proj, audio_norm, audio_scale, L0..L_{jepa_layer-1})."""
         inner = self._inner_transformer()
-        self.ema_linear_user = copy.deepcopy(self.linear_user)
+        self.ema_audio_proj = copy.deepcopy(self.audio_proj)
         self.ema_audio_norm = copy.deepcopy(self.audio_norm)
         self.ema_audio_scale = nn.Parameter(self.audio_scale.detach().clone(), requires_grad=False)
         self.ema_shallow_layers = nn.ModuleList(
-            [copy.deepcopy(inner.layers[i]) for i in range(self.lora_end_layer)]
+            [copy.deepcopy(inner.layers[i]) for i in range(self.jepa_layer)]
         )
-        for mod in (self.ema_linear_user, self.ema_audio_norm, self.ema_shallow_layers):
+        for mod in (self.ema_audio_proj, self.ema_audio_norm, self.ema_shallow_layers):
             for p in mod.parameters():
                 p.requires_grad = False
 
-        # Cache direct (ema, online) pairs ONLY for trainable params so EMA update is < 0.5 ms
+        # Cache direct (ema, online) pairs ONLY for trainable params so EMA update takes < 0.5 ms
         self._ema_pairs = [(self.ema_audio_scale, self.audio_scale)]
         for ema_mod, onl_mod in (
-            (self.ema_linear_user, self.linear_user),
+            (self.ema_audio_proj, self.audio_proj),
             (self.ema_audio_norm, self.audio_norm),
         ):
             for pe, po in zip(ema_mod.parameters(), onl_mod.parameters()):
                 self._ema_pairs.append((pe, po))
-        for i in range(self.lora_end_layer):
-            for (name, pe), (_, po) in zip(
+        for i in range(self.jepa_layer):
+            for (_, pe), (_, po) in zip(
                 self.ema_shallow_layers[i].named_parameters(),
                 inner.layers[i].named_parameters(),
             ):
@@ -206,26 +215,27 @@ class QwenEncoderFreeModel(nn.Module):
         for pe, po in self._ema_pairs:
             pe.data.mul_(tau).add_(po.data.to(pe.dtype), alpha=1.0 - tau)
 
+    def _eff_scale(self, scale_param: nn.Parameter) -> torch.Tensor:
+        return scale_param.clamp_min(self.min_audio_scale)
+
     def project_audio(self, mel: torch.Tensor) -> torch.Tensor:
-        """[B, K, 8, 80] -> [B, K, d] matched to LLM embedding scale & dtype."""
-        flat = mel.reshape(mel.size(0), mel.size(1), -1).to(self.linear_user.weight.dtype)
-        x = self.audio_norm(self.linear_user(flat)) * self.audio_scale
+        """Strictly frame-wise [B, K, 8, 80] -> [B, K, d] matched to LLM embedding magnitude."""
+        proj_dtype = self.audio_proj[0].weight.dtype
+        flat = mel.reshape(mel.size(0), mel.size(1), -1).to(proj_dtype)
+        x = self.audio_norm(self.audio_proj(flat)) * self._eff_scale(self.audio_scale)
         return x.to(self._inner_transformer().embed_tokens.weight.dtype)
 
     @torch.no_grad()
     def encode_clean_ema_target(self, clean_mel: torch.Tensor) -> torch.Tensor:
-        """Run stop-grad EMA teacher strictly on clean user-only Mel [B, K, 8, 80] -> [B, K, d].
-
-        Because audio sequences are right-padded and every layer uses strictly causal attention,
-        valid token i < len NEVER attends to any right-padded key j >= len.
-        """
-        assert self.ema_linear_user is not None and self.ema_shallow_layers is not None
+        """Run stop-grad EMA teacher strictly on clean user-only Mel [B, K, 8, 80] -> [B, K, d]."""
+        assert self.ema_audio_proj is not None and self.ema_shallow_layers is not None
         assert self.ema_audio_norm is not None and self.ema_audio_scale is not None
 
         inner = self._inner_transformer()
         llm_dtype = inner.embed_tokens.weight.dtype
-        flat = clean_mel.reshape(clean_mel.size(0), clean_mel.size(1), -1).to(self.ema_linear_user.weight.dtype)
-        x = (self.ema_audio_norm(self.ema_linear_user(flat)) * self.ema_audio_scale).to(llm_dtype)
+        proj_dtype = self.ema_audio_proj[0].weight.dtype
+        flat = clean_mel.reshape(clean_mel.size(0), clean_mel.size(1), -1).to(proj_dtype)
+        x = (self.ema_audio_norm(self.ema_audio_proj(flat)) * self._eff_scale(self.ema_audio_scale)).to(llm_dtype)
 
         bsz, seq_len, _ = x.shape
         pos_ids = torch.arange(seq_len, device=x.device).unsqueeze(0).expand(bsz, -1)
@@ -245,12 +255,12 @@ class QwenEncoderFreeModel(nn.Module):
 
     def forward_train(
         self,
-        user_mel: torch.Tensor,          # [B, max_K, 8, 80]
-        clean_mel: torch.Tensor,         # [B, max_K, 8, 80]
-        audio_lens: torch.Tensor,        # [B]
-        audio_valid_mask: torch.Tensor,  # [B, max_K] bool
+        user_mel: torch.Tensor,
+        clean_mel: torch.Tensor,
+        audio_lens: torch.Tensor,
+        audio_valid_mask: torch.Tensor,
         texts: List[str],
-        vad_ticks: Optional[torch.Tensor] = None,  # [B, max_K] float {0, 1}
+        vad_ticks: Optional[torch.Tensor] = None,
         prompt_text: str = ASR_PROMPT,
         aux_weight_scale: float = 1.0,
     ) -> Dict[str, torch.Tensor]:
@@ -261,11 +271,11 @@ class QwenEncoderFreeModel(nn.Module):
         bsz, max_k = user_mel.shape[:2]
 
         prefix_ids, suffix_ids = self._encode_prompt_parts(prompt_text, device)
-        prefix_emb = embed_fn(prefix_ids)  # [P, d]
-        suffix_emb = embed_fn(suffix_ids)  # [S, d]
+        prefix_emb = embed_fn(prefix_ids)
+        suffix_emb = embed_fn(suffix_ids)
         p_len, s_len = prefix_emb.size(0), suffix_emb.size(0)
 
-        audio_emb = self.project_audio(user_mel)  # [B, max_K, d]
+        audio_emb = self.project_audio(user_mel)
 
         eos_id = self.tokenizer.eos_token_id
         pad_id = self.tokenizer.pad_token_id
@@ -310,7 +320,6 @@ class QwenEncoderFreeModel(nn.Module):
         loss_text = out.loss
         assert self._captured_h_mid is not None
 
-        # Extract h_mid strictly at audio positions [p_len : p_len + a_len] -> [B, max_K, d]
         h_mid_audio = self._captured_h_mid.new_zeros((bsz, max_k, self.hidden_dim))
         for i in range(bsz):
             a_len = int(audio_lens[i].item())
@@ -322,8 +331,8 @@ class QwenEncoderFreeModel(nn.Module):
         jepa_target_std = zero
 
         if self.cfg.aux_mode == "jepa" and self.jepa_predictor is not None:
-            preds = self.jepa_predictor(h_mid_audio.float())  # [B, max_K, H, d]
-            targets = self.encode_clean_ema_target(clean_mel).float()  # [B, max_K, d]
+            preds = self.jepa_predictor(h_mid_audio.float())
+            targets = self.encode_clean_ema_target(clean_mel).float()
             targets_norm = F.layer_norm(targets, (self.hidden_dim,))
 
             h_loss_sum = zero
@@ -337,7 +346,7 @@ class QwenEncoderFreeModel(nn.Module):
                     continue
                 p_slice = preds[:, :-delta, h_idx, :]
                 t_slice = targets_norm[:, delta:, :].detach()
-                sq_err = (p_slice - t_slice).pow(2).mean(dim=-1)  # [B, max_K - delta]
+                sq_err = (p_slice - t_slice).pow(2).mean(dim=-1)
                 m = valid_pair.float()
                 h_loss_sum = h_loss_sum + (sq_err * m).sum() / m.sum().clamp_min(1.0)
                 with torch.no_grad():
@@ -354,7 +363,7 @@ class QwenEncoderFreeModel(nn.Module):
                     jepa_target_std = valid_t.std(dim=0).mean()
 
         elif self.cfg.aux_mode == "vap" and self.vap_head is not None and vad_ticks is not None:
-            vap_logits = self.vap_head(h_mid_audio.float())  # [B, max_K, H]
+            vap_logits = self.vap_head(h_mid_audio.float())
             h_loss_sum = zero
             n_h = 0
             for h_idx, delta in enumerate(self.cfg.jepa_horizons):
@@ -386,8 +395,8 @@ class QwenEncoderFreeModel(nn.Module):
     @torch.no_grad()
     def generate_text(
         self,
-        user_mel: torch.Tensor,          # [B, max_K, 8, 80]
-        audio_lens: torch.Tensor,        # [B]
+        user_mel: torch.Tensor,
+        audio_lens: torch.Tensor,
         prompt_text: str = ASR_PROMPT,
         max_new_tokens: int = 96,
     ) -> List[str]:
@@ -405,7 +414,6 @@ class QwenEncoderFreeModel(nn.Module):
 
         audio_emb = self.project_audio(user_mel)
 
-        # Left-pad prompt+audio+suffix for batched greedy generation
         seqs: List[torch.Tensor] = []
         for i in range(bsz):
             a_len = int(audio_lens[i].item())
@@ -431,10 +439,32 @@ class QwenEncoderFreeModel(nn.Module):
         self.llm.config.use_cache = False
         return [self.tokenizer.decode(ids, skip_special_tokens=True).strip() for ids in gen_ids]
 
+    def layer_lora_norm_summary(self) -> Dict[str, float]:
+        """Measure shallow (L0..jepa_layer-1) vs deep (L_{jepa_layer}..L_{N-1}) LoRA_B norms."""
+        inner = self._inner_transformer()
+        shallow_norms, deep_norms = [], []
+        for i, layer in enumerate(inner.layers):
+            norms = [p.detach().float().norm().item() for n, p in layer.named_parameters() if "lora_B" in n]
+            if not norms:
+                continue
+            mean_n = sum(norms) / len(norms)
+            if i < self.jepa_layer:
+                shallow_norms.append(mean_n)
+            else:
+                deep_norms.append(mean_n)
+        return {
+            "shallow_lora_b": round(sum(shallow_norms) / max(len(shallow_norms), 1), 4),
+            "deep_lora_b": round(sum(deep_norms) / max(len(deep_norms), 1), 4),
+            "audio_scale": round(float(self._eff_scale(self.audio_scale).item()), 4),
+        }
+
     def trainable_param_groups(self, lr_proj: float, lr_lora: float, weight_decay: float = 0.01) -> List[Dict[str, object]]:
         proj_params: List[nn.Parameter] = []
         other_params: List[nn.Parameter] = []
-        proj_ids = {id(p) for p in list(self.linear_user.parameters()) + list(self.audio_norm.parameters()) + [self.audio_scale]}
+        proj_ids = {
+            id(p)
+            for p in list(self.audio_proj.parameters()) + list(self.audio_norm.parameters()) + [self.audio_scale]
+        }
         for p in self.parameters():
             if not p.requires_grad:
                 continue
@@ -448,17 +478,17 @@ class QwenEncoderFreeModel(nn.Module):
         ]
 
     def export_inference_state_dict(self) -> Dict[str, torch.Tensor]:
-        """Export strictly inference-needed weights (Linear_user + AudioNorm + L1..L_mid LoRA); drops JEPA/VAP."""
+        """Export strictly inference-needed weights (audio_proj + audio_norm + audio_scale + LoRA); drops JEPA/VAP."""
         state: Dict[str, torch.Tensor] = {}
         for k, v in self.state_dict().items():
             if k.startswith(("jepa_predictor.", "vap_head.", "ema_")):
                 continue
-            if k.startswith(("linear_user.", "audio_norm.", "audio_scale")) or "lora_" in k:
+            if k.startswith(("audio_proj.", "audio_norm.", "audio_scale")) or "lora_" in k:
                 state[k] = v.detach().cpu()
         return state
 
     def load_inference_state_dict(self, state: Dict[str, torch.Tensor]) -> None:
-        missing, unexpected = self.load_state_dict(state, strict=False)
+        _, unexpected = self.load_state_dict(state, strict=False)
         bad = [u for u in unexpected if not u.startswith(("jepa_predictor.", "vap_head.", "ema_"))]
         if bad:
             raise RuntimeError(f"Unexpected keys when loading inference checkpoint: {bad}")
