@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""P0-2 Controlled 3-Arm Codec-Free Streaming TTS Training & Evaluation Script.
+
+Compares 3 Mel-space streaming generation heads on identical Qwen2.5-0.5B + LibriTTS-R + Vocos-24kHz:
+  - GPU 2 (`--head-type vae`):         Single-Step Mel VAE + PostNet (MELLE / Mel-LLM baseline)
+  - GPU 3 (`--head-type mlp_mf`):      4-Layer Flat MLP One-Step MeanFlow (800-dim)
+  - GPU 9 (`--head-type temporal_mf`): 4-Layer Temporal MeanFlow + 2-Frame Lookback (main proposal)
+
+Evaluates synthesized .wav samples using local Whisper-large-v3 WER, 85 ms seam jump ratio,
+and median per-tick synthesis latency across 1-step / 2-step / 8-step sampling.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import random
+import sys
+import time
+from pathlib import Path
+from typing import Dict, List, Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+import numpy as np
+import soundfile as sf
+import torch
+from torch.utils.data import DataLoader
+
+from jepa_duplex.data_p0 import LengthBucketBatchSampler, normalize_english_text, resample_to_24k
+from jepa_duplex.data_p0_tts import (
+    P0TTSDataset,
+    VocosMelHelper,
+    collate_p0_tts,
+    fit_or_load_vocos_mvn,
+    load_libritts_r_manifest,
+)
+from jepa_duplex.qwen_p0_tts import QwenCodecFreeTTSModel, QwenTTSConfig
+
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+def compute_wer_list(refs: List[str], hyps: List[str]) -> float:
+    norm_refs = [normalize_english_text(r) for r in refs]
+    norm_hyps = [normalize_english_text(h) for h in hyps]
+    try:
+        import jiwer
+
+        return float(jiwer.wer(norm_refs, norm_hyps))
+    except ImportError:
+        err, words = 0, 0
+        for r, h in zip(norm_refs, norm_hyps):
+            rw, hw = r.split(), h.split()
+            words += max(len(rw), 1)
+            dp = list(range(len(hw) + 1))
+            for i in range(1, len(rw) + 1):
+                prev, dp[0] = dp[0], i
+                for j in range(1, len(hw) + 1):
+                    cur = dp[j]
+                    dp[j] = prev if rw[i - 1] == hw[j - 1] else 1 + min(prev, dp[j], dp[j - 1])
+                    prev = cur
+            err += dp[-1]
+        return float(err) / max(words, 1)
+
+
+class WhisperEvaluator:
+    """Lazy-loaded local Whisper-large-v3 ASR evaluator for synthesized TTS intelligibility WER."""
+
+    def __init__(self, whisper_path: str, device: torch.device):
+        self.whisper_path = whisper_path
+        self.device = device
+        self.model = None
+        self.processor = None
+
+    def transcribe_batch(self, wavs_24k: List[np.ndarray]) -> List[str]:
+        if not self.whisper_path or not os.path.exists(self.whisper_path):
+            return [""] * len(wavs_24k)
+        if self.model is None:
+            from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+
+            self.processor = AutoProcessor.from_pretrained(self.whisper_path)
+            self.model = AutoModelForSpeechSeq2Seq.from_pretrained(
+                self.whisper_path, dtype=torch.bfloat16
+            ).to(self.device)
+            self.model.eval()
+
+        outs: List[str] = []
+        with torch.no_grad():
+            for wav in wavs_24k:
+                wav_16k = resample_to_24k(wav, 24_000, 16_000)
+                inp = self.processor(wav_16k, sampling_rate=16_000, return_tensors="pt")
+                feats = inp.input_features.to(self.device, dtype=torch.bfloat16)
+                gen_ids = self.model.generate(feats, language="en", task="transcribe", max_new_tokens=128)
+                txt = self.processor.batch_decode(gen_ids, skip_special_tokens=True)[0]
+                outs.append(normalize_english_text(txt))
+        return outs
+
+
+@torch.no_grad()
+def evaluate_tts(
+    model: QwenCodecFreeTTSModel,
+    eval_ds: P0TTSDataset,
+    vocos: VocosMelHelper,
+    mvn,
+    device: torch.device,
+    out_wav_dir: str,
+    n_samples: int = 24,
+    step_list: Tuple[int, ...] = (1, 2, 8),
+    whisper_eval: Optional[WhisperEvaluator] = None,
+) -> Dict[str, object]:
+    model.eval()
+    os.makedirs(out_wav_dir, exist_ok=True)
+    mvn_mean = torch.from_numpy(mvn.mean).to(device)
+    mvn_std = torch.from_numpy(mvn.std).to(device)
+
+    indices = list(range(min(n_samples, len(eval_ds))))
+    eval_steps = (1,) if model.cfg.head_type == "vae" else step_list
+    results: Dict[str, object] = {}
+
+    for ns in eval_steps:
+        refs, wavs_np, jump_ratios, tick_ms, gen_ticks = [], [], [], [], []
+        for rank_i, idx in enumerate(indices):
+            sample = eval_ds[idx]
+            ref_mel = sample["ref_mel"].to(device)
+            mel_norm, st = model.synthesize_mel(
+                text=str(sample["text"]),
+                ref_mel=ref_mel,
+                n_steps=ns,
+                max_ticks=160,
+            )
+            mel_raw = mel_norm * mvn_std + mvn_mean
+            wav_t = vocos.patches_to_wav(mel_raw).cpu().numpy()
+            wav_t = np.clip(wav_t, -0.99, 0.99).astype(np.float32)
+
+            refs.append(str(sample["norm_text"]))
+            wavs_np.append(wav_t)
+            jump_ratios.append(st["seam_jump_ratio"])
+            tick_ms.append(st["median_tick_ms"])
+            gen_ticks.append(st["gen_ticks"])
+
+            if rank_i < 6:
+                sf.write(os.path.join(out_wav_dir, f"sample{rank_i:02d}_s{ns}_{sample['utt_id']}.wav"), wav_t, 24_000)
+
+        hyps = whisper_eval.transcribe_batch(wavs_np) if whisper_eval is not None else []
+        wer = round(compute_wer_list(refs, hyps) * 100.0, 2) if hyps and any(hyps) else -1.0
+        results[f"steps_{ns}"] = {
+            "whisper_wer": wer,
+            "mean_seam_jump_ratio": round(float(np.mean(jump_ratios)), 3),
+            "median_tick_ms": round(float(np.median(tick_ms)), 2),
+            "mean_gen_ticks": round(float(np.mean(gen_ticks)), 1),
+            "preview": [{"ref": refs[i], "hyp": hyps[i] if hyps else ""} for i in range(min(3, len(refs)))],
+        }
+    return results
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="P0-2: Codec-Free Streaming TTS (VAE vs MLP-MF vs Temporal-MF)")
+    parser.add_argument(
+        "--model-path",
+        type=str,
+        default="/home/pxieaf/home2/hf_cache/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775",
+    )
+    parser.add_argument("--data-root", type=str, default="/home/pxieaf/home2/jepa_duplex_data/libritts_r")
+    parser.add_argument("--vocos-dir", type=str, default="/home/pxieaf/home2/jepa_duplex_data/vocos_24khz")
+    parser.add_argument("--whisper-dir", type=str, default="/home/pxieaf/home2/hf_cache/hub/models--openai--whisper-large-v3/snapshots")
+    parser.add_argument("--out-dir", type=str, required=True)
+    parser.add_argument("--head-type", choices=["vae", "mlp_mf", "temporal_mf"], required=True)
+    parser.add_argument("--epochs", type=int, default=12)
+    parser.add_argument("--max-steps", type=int, default=0)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--grad-accum", type=int, default=4)
+    parser.add_argument("--lr-head", type=float, default=5e-4)
+    parser.add_argument("--lr-lora", type=float, default=2e-4)
+    parser.add_argument("--history-noise", type=float, default=0.08)
+    parser.add_argument("--eval-samples", type=int, default=24)
+    parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    set_seed(args.seed)
+    os.makedirs(args.out_dir, exist_ok=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    train_items = load_libritts_r_manifest(args.data_root, "train-clean-100")
+    dev_items = load_libritts_r_manifest(args.data_root, "dev-clean")
+    test_items = load_libritts_r_manifest(args.data_root, "test-clean")
+    mvn_path = os.path.join(args.data_root, "mvn_libritts_r_vocos100.npz")
+    mvn = fit_or_load_vocos_mvn(mvn_path, train_items, args.vocos_dir)
+
+    print(
+        f"[P0-2:{args.head_type}] train={len(train_items)} dev={len(dev_items)} test={len(test_items)} | "
+        f"mvn mean=[{mvn.mean.min():.2f},{mvn.mean.max():.2f}] std=[{mvn.std.min():.2f},{mvn.std.max():.2f}]",
+        flush=True,
+    )
+
+    cfg = QwenTTSConfig(
+        model_path=args.model_path,
+        head_type=args.head_type,
+        history_noise_std=args.history_noise,
+    )
+    model = QwenCodecFreeTTSModel(cfg).to(device)
+    vocos = VocosMelHelper(args.vocos_dir, device=device)
+
+    whisper_snap = None
+    if os.path.isdir(args.whisper_dir):
+        snaps = sorted(Path(args.whisper_dir).iterdir())
+        if snaps:
+            whisper_snap = str(snaps[0])
+    whisper_eval = WhisperEvaluator(whisper_snap, device=device) if whisper_snap else None
+
+    n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"[P0-2:{args.head_type}] trainable={n_train/1e6:.2f}M on {device} | whisper={whisper_snap}", flush=True)
+
+    train_ds = P0TTSDataset(train_items, args.vocos_dir, mvn, deterministic_eval=False)
+    dev_ds = P0TTSDataset(dev_items, args.vocos_dir, mvn, deterministic_eval=True)
+    test_ds = P0TTSDataset(test_items, args.vocos_dir, mvn, deterministic_eval=True)
+
+    sampler = LengthBucketBatchSampler(
+        lengths=[it.byte_size for it in train_items],
+        batch_size=args.batch_size,
+        drop_last=True,
+        seed=args.seed,
+    )
+    steps_per_epoch = max(1, len(sampler) // args.grad_accum)
+    total_opt_steps = args.max_steps if args.max_steps > 0 else steps_per_epoch * args.epochs
+    warmup_steps = max(50, int(0.05 * total_opt_steps))
+
+    opt = torch.optim.AdamW(model.trainable_param_groups(lr_head=args.lr_head, lr_lora=args.lr_lora), betas=(0.9, 0.95))
+
+    def lr_lambda(step_idx: int) -> float:
+        if step_idx < warmup_steps:
+            return float(step_idx + 1) / float(warmup_steps)
+        prog = (step_idx - warmup_steps) / max(1, total_opt_steps - warmup_steps)
+        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
+    metrics_file = Path(args.out_dir) / "metrics.jsonl"
+
+    opt_step = 0
+    best_wer = 999.0
+    t_start = time.perf_counter()
+
+    for epoch in range(1, args.epochs + 1):
+        sampler.set_epoch(epoch)
+        loader = DataLoader(
+            train_ds,
+            batch_sampler=sampler,
+            num_workers=args.num_workers,
+            collate_fn=collate_p0_tts,
+            pin_memory=True,
+        )
+        model.train()
+        opt.zero_grad(set_to_none=True)
+        a_sp = a_spec = a_stop = a_kl = 0.0
+        mc = 0
+
+        for batch in loader:
+            out = model.forward_train(
+                texts=batch["texts"],
+                ref_mel=batch["ref_mel"].to(device, non_blocking=True),
+                ref_lens=batch["ref_lens"].to(device, non_blocking=True),
+                target_mel=batch["target_mel"].to(device, non_blocking=True),
+                target_lens=batch["target_lens"].to(device, non_blocking=True),
+                target_valid_mask=batch["target_valid_mask"].to(device, non_blocking=True),
+            )
+            (out["loss_total"] / float(args.grad_accum)).backward()
+            a_sp += float(out["loss_speech"].item())
+            a_spec += float(out["loss_spectral"].item())
+            a_stop += float(out["loss_stop"].item())
+            a_kl += float(out["loss_kl"].item())
+            mc += 1
+
+            if mc == args.grad_accum:
+                torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
+                opt.step()
+                sched.step()
+                opt.zero_grad(set_to_none=True)
+                opt_step += 1
+
+                if opt_step == 1 or opt_step % 50 == 0 or opt_step == total_opt_steps:
+                    vram = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
+                    rec = {
+                        "type": "train",
+                        "head_type": args.head_type,
+                        "epoch": epoch,
+                        "step": opt_step,
+                        "total_steps": total_opt_steps,
+                        "loss_speech": round(a_sp / mc, 4),
+                        "loss_spectral": round(a_spec / mc, 4),
+                        "loss_stop": round(a_stop / mc, 4),
+                        "loss_kl": round(a_kl / mc, 4),
+                        "lr_head": round(sched.get_last_lr()[0], 6),
+                        "peak_vram_gb": round(vram, 2),
+                        "elapsed_s": round(time.perf_counter() - t_start, 1),
+                    }
+                    print(json.dumps(rec), flush=True)
+                    with metrics_file.open("a", encoding="utf-8") as mf:
+                        mf.write(json.dumps(rec) + "\n")
+                a_sp = a_spec = a_stop = a_kl = 0.0
+                mc = 0
+
+                if args.max_steps > 0 and opt_step >= args.max_steps:
+                    break
+
+        # Evaluate every 2 epochs (and epoch 1 / final epoch)
+        if epoch == 1 or epoch % 2 == 0 or epoch == args.epochs or (args.max_steps > 0 and opt_step >= args.max_steps):
+            wav_dir = os.path.join(args.out_dir, "samples", f"ep{epoch:02d}")
+            eval_res = evaluate_tts(
+                model,
+                dev_ds,
+                vocos,
+                mvn,
+                device,
+                out_wav_dir=wav_dir,
+                n_samples=min(8, args.eval_samples) if args.max_steps > 0 else args.eval_samples,
+                whisper_eval=whisper_eval,
+            )
+            rec = {"type": "dev_eval", "head_type": args.head_type, "epoch": epoch, "step": opt_step, **eval_res}
+            print(json.dumps(rec), flush=True)
+            with metrics_file.open("a", encoding="utf-8") as mf:
+                mf.write(json.dumps(rec) + "\n")
+
+            s1_wer = float(eval_res["steps_1"]["whisper_wer"])  # type: ignore[index]
+            if s1_wer >= 0 and s1_wer < best_wer:
+                best_wer = s1_wer
+                torch.save(model.export_state_dict(), os.path.join(args.out_dir, "best_tts.pt"))
+        torch.save(model.export_state_dict(), os.path.join(args.out_dir, "last_tts.pt"))
+
+        if args.max_steps > 0 and opt_step >= args.max_steps:
+            break
+
+    # Final test-clean evaluation on best checkpoint
+    best_p = os.path.join(args.out_dir, "best_tts.pt")
+    if os.path.exists(best_p):
+        model.load_state_dict(torch.load(best_p, map_location=device), strict=False)
+    final_res = evaluate_tts(
+        model,
+        test_ds,
+        vocos,
+        mvn,
+        device,
+        out_wav_dir=os.path.join(args.out_dir, "samples", "test_final"),
+        n_samples=min(12, args.eval_samples) if args.max_steps > 0 else 50,
+        whisper_eval=whisper_eval,
+    )
+    summary_path = os.path.join(args.out_dir, "eval_summary.json")
+    with open(summary_path, "w", encoding="utf-8") as f:
+        json.dump({"head_type": args.head_type, "test_clean": final_res}, f, indent=2)
+    print(f"[P0-2:{args.head_type}] FINAL SUMMARY -> {summary_path}\n{json.dumps(final_res, indent=2)}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
