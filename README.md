@@ -24,16 +24,64 @@
   - 个人研读版：`https://shelton1013.github.io/decoder-free/`
   - 专家汇报版：`https://shelton1013.github.io/decoder-free/expert.html`
 
+## JEPA-Duplex Track-A 可运行代码与验证套件
+
+本仓库同时提供 **JEPA-Duplex Track-A（Encoder-free · VQ-free · Codec-free · Single-Backbone · One-Step Full-Duplex）** 的模块化 PyTorch 实现、P0–P2 分阶段验证脚本与严格因果测试套件：
+
+### 快速运行（本地测试 & GPU 服务器 P0→P2 冒烟）
+
+```bash
+# 1. 本地无 PyTorch 也可直接验证 Step 0 严格零前瞻因果 Mel、流式等价性、Per-Bin MVN 与 PlaybackController
+PYTHONPATH=src pytest -v tests/
+
+# 2. 在 GPU 服务器安装 PyTorch 依赖后，运行完整单元测试（含 Vocoder 流式等价、MeanFlow JVP、JEPA EMA/剪枝与 80 ms 闭环）
+pip install -r requirements.txt
+PYTHONPATH=src pytest -v tests/
+
+# 3. P0-1 / Stage 0：独立预训练 2–5M 轻量因果 Vocoder + 计算全局 Per-Bin MVN（先跑 --synthetic 冒烟，再接 --wav-dir）
+python3 scripts/train_p0_vocoder.py --synthetic --steps 20 --initial-channels 128 --out-dir runs/stage0_debug
+
+# 4. P0-2 / Stage 2：640 维 Mel 空间 One-Step MeanFlow 消融（对比 mlp vs temporal / lookback 与 1 vs 2 vs 8 步采样）
+python3 scripts/train_p0_meanflow_tts.py --synthetic --head-type temporal --steps 30
+python3 scripts/train_p0_meanflow_tts.py --synthetic --head-type mlp --no-lookback --steps 30
+
+# 5. P0-3 / Stage 1：Encoder-free LLM +/- Clean-User Causal JEPA 严格对照（推理自动剪枝 JEPA 保持零开销）
+python3 scripts/train_p0_jepa_asr.py --synthetic --enable-jepa --steps 30
+python3 scripts/train_p0_jepa_asr.py --synthetic --no-jepa --steps 30
+
+# 6. P1 & P2 / Stage 3–4：抗回声混合输入全双工联调 + 策略微调 + 80 ms 实时闭环测速
+python3 scripts/train_full_duplex.py --synthetic --stage3-steps 20 --stage4-steps 10 --infer-ticks 15
+```
+
 ## 目录结构
 
 ```text
 .
-├── index.html                   # 个人研读版（从零精读 + PyTorch 伪代码）
-├── expert.html                  # 专家汇报版（设计原理深挖 + 内置 PPT 翻页模式）
+├── index.html                           # 个人研读版（从零精读 + PyTorch 伪代码 + 模块拆解图）
+├── expert.html                          # 专家汇报版（设计原理深挖 + 内置 PPT 翻页模式）
+├── requirements.txt                     # Python / PyTorch 依赖清单
 ├── README.md
+├── src/jepa_duplex/                     # JEPA-Duplex Track-A 核心包（Modules 1–5）
+│   ├── config.py                        # 统一 24 kHz / 12.5 Hz (80 ms) 音频与架构超参
+│   ├── causal_mel.py                    # Step 0 严格零前瞻 Causal Mel（NumPy + PyTorch）与 Per-Bin MVN
+│   ├── causal_vocoder.py                # Stage 0 轻量流式因果 Vocoder (2–5M) + MR-STFT / 多尺度判别器
+│   ├── frontend.py                      # M1 三流单位置相加前端（Linear_user / Linear_sys / Text Embedding）
+│   ├── backbone_jepa.py                 # M2 Unified Causal LLM (L1–20 LoRA, L21–32 冻结) + 训练态干净用户 JEPA
+│   ├── heads.py                         # M3 三路解耦输出头（Text / Speech Activity / Turn-taking）
+│   ├── meanflow.py                      # M4 8×80 Mel 空间 One-Step MeanFlow（支持 mlp 与 temporal+lookback 消融）
+│   ├── playback.py                      # M5B PlaybackController（防截断持续音、8 ms 淡出与实际播放回灌）
+│   └── model.py                         # 完整 JEPADuplexModel（Stage 1–4 冻结调度、JEPA 剪枝与 80 ms 流式推理）
+├── scripts/                             # P0–P2 分阶段实验与训练入口
+│   ├── train_p0_vocoder.py              # P0-1 / Stage 0 轻量因果 Vocoder 独立预训练与流式验收
+│   ├── train_p0_meanflow_tts.py         # P0-2 / Stage 2 Mel 空间 MeanFlow 4L MLP vs Temporal 消融
+│   ├── train_p0_jepa_asr.py             # P0-3 / Stage 1 Encoder-free LLM ± Causal JEPA 对照实验
+│   └── train_full_duplex.py             # P1/P2 / Stage 3–4 全双工抗回声联调、策略微调与 80 ms 实时推理测速
+├── tests/                               # 自动化验证套件
+│   ├── test_causal_mel_and_playback.py  # 纯 NumPy 严格因果零前瞻、流式等价、MVN 与 PlaybackController 测试
+│   └── test_torch_pipeline.py           # PyTorch 全链路单元测试（Vocoder/JEPA/MeanFlow JVP/Stage 冻结/流式推理）
 └── assets/
-    ├── style.css / app.js       # 个人版样式与交互
-    ├── expert.css / expert.js   # 专家版样式与 PPT 演讲翻页引擎
-    ├── figures/                 # 13 张官方论文原图（含 Haru-4B 动态架构 SVG）
-    └── diagrams/                # 5 张原创高清原理与架构蓝图矢量 SVG
+    ├── style.css / app.js               # 个人版样式与交互
+    ├── expert.css / expert.js           # 专家版样式与 PPT 演讲翻页引擎
+    ├── figures/                         # 13 张官方论文原图（含 Haru-4B 动态架构 SVG）
+    └── diagrams/                        # 原创高清原理与架构蓝图矢量 SVG
 ```
