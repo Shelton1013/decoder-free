@@ -7,6 +7,7 @@ frames into 8-frame ticks (8 x 10.67 ms = 85.33 ms, 11.72 Hz, 800-dim).
 
 from __future__ import annotations
 
+import json
 import os
 import random
 from dataclasses import dataclass
@@ -32,14 +33,25 @@ class LibriTTSRItem:
 
 
 def load_libritts_r_manifest(root_dir: str, split: str) -> List[LibriTTSRItem]:
-    """Walk LibriTTS_R/{split}/<spk>/<chap>/<utt>.wav + .normalized.txt."""
+    """Walk LibriTTS_R/{split}/<spk>/<chap>/<utt>.wav + .normalized.txt (cached to JSONL)."""
     base = Path(root_dir)
+    cache_path = base / f"manifest_{split}.jsonl"
+    if cache_path.exists():
+        items: List[LibriTTSRItem] = []
+        with cache_path.open("r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    d = json.loads(line)
+                    items.append(LibriTTSRItem(**d))
+        if items:
+            return items
+
     candidates = [base / split, base / "LibriTTS_R" / split, base / "extracted" / "LibriTTS_R" / split]
     split_dir = next((p for p in candidates if p.is_dir()), None)
     if split_dir is None:
         raise FileNotFoundError(f"LibriTTS-R split '{split}' not found under {root_dir}")
 
-    items: List[LibriTTSRItem] = []
+    items = []
     for wav_path in sorted(split_dir.rglob("*.wav")):
         stem = wav_path.stem
         txt_path = wav_path.with_name(f"{stem}.normalized.txt")
@@ -63,6 +75,11 @@ def load_libritts_r_manifest(root_dir: str, split: str) -> List[LibriTTSRItem]:
         )
     if not items:
         raise RuntimeError(f"Found 0 LibriTTS-R utterances in {split_dir}")
+    tmp_cache = cache_path.with_suffix(".jsonl.tmp")
+    with tmp_cache.open("w", encoding="utf-8") as f:
+        for it in items:
+            f.write(json.dumps(it.__dict__, ensure_ascii=False) + "\n")
+    tmp_cache.replace(cache_path)
     return items
 
 
