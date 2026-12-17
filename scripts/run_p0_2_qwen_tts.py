@@ -179,6 +179,9 @@ def main() -> None:
     parser.add_argument("--lr-head", type=float, default=5e-4)
     parser.add_argument("--lr-lora", type=float, default=2e-4)
     parser.add_argument("--history-noise", type=float, default=0.08)
+    parser.add_argument("--enable-jepa", action="store_true", help="Enable training-only System-Side Clean-Target Causal JEPA")
+    parser.add_argument("--lambda-jepa", type=float, default=0.2)
+    parser.add_argument("--jepa-warmup-steps", type=int, default=200)
     parser.add_argument("--eval-samples", type=int, default=24)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
@@ -204,6 +207,9 @@ def main() -> None:
         model_path=args.model_path,
         head_type=args.head_type,
         history_noise_std=args.history_noise,
+        enable_jepa=args.enable_jepa,
+        lambda_jepa=args.lambda_jepa,
+        jepa_warmup_steps=args.jepa_warmup_steps,
     )
     model = QwenCodecFreeTTSModel(cfg).to(device)
     vocos = VocosMelHelper(args.vocos_dir, device=device)
@@ -258,10 +264,15 @@ def main() -> None:
         )
         model.train()
         opt.zero_grad(set_to_none=True)
-        a_sp = a_spec = a_stop = a_kl = 0.0
+        a_sp = a_spec = a_stop = a_kl = a_jepa = a_cos = a_std = 0.0
         mc = 0
 
         for batch in loader:
+            jepa_scale = (
+                min(1.0, float(opt_step + 1) / float(max(1, args.jepa_warmup_steps)))
+                if args.enable_jepa
+                else 0.0
+            )
             out = model.forward_train(
                 texts=batch["texts"],
                 ref_mel=batch["ref_mel"].to(device, non_blocking=True),
@@ -269,12 +280,16 @@ def main() -> None:
                 target_mel=batch["target_mel"].to(device, non_blocking=True),
                 target_lens=batch["target_lens"].to(device, non_blocking=True),
                 target_valid_mask=batch["target_valid_mask"].to(device, non_blocking=True),
+                jepa_weight_scale=jepa_scale,
             )
             (out["loss_total"] / float(args.grad_accum)).backward()
             a_sp += float(out["loss_speech"].item())
             a_spec += float(out["loss_spectral"].item())
             a_stop += float(out["loss_stop"].item())
             a_kl += float(out["loss_kl"].item())
+            a_jepa += float(out["loss_jepa"].item())
+            a_cos += float(out["jepa_cos"].item())
+            a_std += float(out["jepa_std"].item())
             mc += 1
 
             if mc == args.grad_accum:
@@ -282,6 +297,7 @@ def main() -> None:
                 opt.step()
                 sched.step()
                 opt.zero_grad(set_to_none=True)
+                model.update_jepa_ema()
                 opt_step += 1
 
                 if opt_step == 1 or opt_step % 50 == 0 or opt_step == total_opt_steps:
@@ -289,6 +305,7 @@ def main() -> None:
                     rec = {
                         "type": "train",
                         "head_type": args.head_type,
+                        "enable_jepa": args.enable_jepa,
                         "epoch": epoch,
                         "step": opt_step,
                         "total_steps": total_opt_steps,
@@ -296,6 +313,9 @@ def main() -> None:
                         "loss_spectral": round(a_spec / mc, 4),
                         "loss_stop": round(a_stop / mc, 4),
                         "loss_kl": round(a_kl / mc, 4),
+                        "loss_jepa": round(a_jepa / mc, 4),
+                        "jepa_cos": round(a_cos / mc, 4),
+                        "jepa_std": round(a_std / mc, 4),
                         "lr_head": round(sched.get_last_lr()[0], 6),
                         "peak_vram_gb": round(vram, 2),
                         "elapsed_s": round(time.perf_counter() - t_start, 1),
@@ -303,7 +323,7 @@ def main() -> None:
                     print(json.dumps(rec), flush=True)
                     with metrics_file.open("a", encoding="utf-8") as mf:
                         mf.write(json.dumps(rec) + "\n")
-                a_sp = a_spec = a_stop = a_kl = 0.0
+                a_sp = a_spec = a_stop = a_kl = a_jepa = a_cos = a_std = 0.0
                 mc = 0
 
                 if args.max_steps > 0 and opt_step >= args.max_steps:

@@ -9,6 +9,7 @@ Mel interface, Diffusion-Forcing history noise injection, and streaming KV-Cache
 
 from __future__ import annotations
 
+import copy
 import math
 from dataclasses import dataclass
 from typing import Dict, List, Literal, Optional, Tuple
@@ -20,6 +21,7 @@ from peft import LoraConfig, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from .meanflow import AdaLNResBlock, SinusoidalTimeEmbed, TemporalAdaLNBlock
+from .qwen_p0_asr import HorizonJEPAPredictor
 
 
 @dataclass
@@ -46,6 +48,15 @@ class QwenTTSConfig:
     history_noise_std: float = 0.08
     lambda_stop: float = 1.0
     lambda_spectral: float = 0.2
+    # Optional training-only System-Side Clean-Target Causal JEPA (deleted at inference)
+    enable_jepa: bool = False
+    jepa_layer: int = 16
+    jepa_horizons: Tuple[int, ...] = (0, 1, 2, 3)  # Clean k, k+1, k+2, k+3 (+85..+341 ms ahead of input k-1)
+    jepa_predictor_dim: int = 512
+    jepa_predictor_layers: int = 2
+    jepa_ema_decay: float = 0.996
+    lambda_jepa: float = 0.2
+    jepa_warmup_steps: int = 200
     dtype: str = "bfloat16"
 
     @property
@@ -375,6 +386,86 @@ class QwenCodecFreeTTSModel(nn.Module):
         else:
             raise ValueError(f"Unsupported head_type: {cfg.head_type}")
 
+        # Optional Training-Only System-Side Clean-Target Causal JEPA (0 overhead at inference)
+        self.num_layers = int(base_llm.config.num_hidden_layers)
+        self.jepa_layer = cfg.jepa_layer if cfg.jepa_layer > 0 else max(1, round(self.num_layers * 2 / 3))
+        self._captured_h_mid: Optional[torch.Tensor] = None
+        self._capture_mid: bool = False
+        self.jepa_predictor: Optional[HorizonJEPAPredictor] = None
+        self.ema_sys_proj: Optional[nn.Sequential] = None
+        self.ema_sys_norm: Optional[nn.LayerNorm] = None
+        self.ema_sys_scale: Optional[nn.Parameter] = None
+        self.ema_shallow_layers: Optional[nn.ModuleList] = None
+        self._ema_pairs: List[Tuple[nn.Parameter, nn.Parameter]] = []
+
+        if cfg.enable_jepa:
+            inner.layers[self.jepa_layer - 1].register_forward_hook(self._hook_h_mid)
+            self.jepa_predictor = HorizonJEPAPredictor(
+                hidden_dim=self.hidden_dim,
+                pred_dim=cfg.jepa_predictor_dim,
+                num_layers=cfg.jepa_predictor_layers,
+                horizons=cfg.jepa_horizons,
+            )
+            self._init_jepa_ema_teacher()
+
+    def _hook_h_mid(self, _module: nn.Module, _inp: tuple, out: object) -> None:
+        if self._capture_mid:
+            self._captured_h_mid = out[0] if isinstance(out, tuple) else out  # type: ignore[assignment]
+
+    def _init_jepa_ema_teacher(self) -> None:
+        """Stop-gradient shadow copy of (sys_proj, sys_norm, sys_scale, L0..L_{jepa_layer-1})."""
+        inner = self._inner_transformer()
+        self.ema_sys_proj = copy.deepcopy(self.sys_proj)
+        self.ema_sys_norm = copy.deepcopy(self.sys_norm)
+        self.ema_sys_scale = nn.Parameter(self.sys_scale.detach().clone(), requires_grad=False)
+        self.ema_shallow_layers = nn.ModuleList(
+            [copy.deepcopy(inner.layers[i]) for i in range(self.jepa_layer)]
+        )
+        for mod in (self.ema_sys_proj, self.ema_sys_norm, self.ema_shallow_layers):
+            for p in mod.parameters():
+                p.requires_grad = False
+
+        self._ema_pairs = [(self.ema_sys_scale, self.sys_scale)]
+        for ema_mod, onl_mod in ((self.ema_sys_proj, self.sys_proj), (self.ema_sys_norm, self.sys_norm)):
+            for pe, po in zip(ema_mod.parameters(), onl_mod.parameters()):
+                self._ema_pairs.append((pe, po))
+        for i in range(self.jepa_layer):
+            for (_, pe), (_, po) in zip(
+                self.ema_shallow_layers[i].named_parameters(),
+                inner.layers[i].named_parameters(),
+            ):
+                if po.requires_grad:
+                    self._ema_pairs.append((pe, po))
+
+    @torch.no_grad()
+    def update_jepa_ema(self, decay: Optional[float] = None) -> None:
+        if not self.cfg.enable_jepa or not self._ema_pairs:
+            return
+        tau = self.cfg.jepa_ema_decay if decay is None else decay
+        for pe, po in self._ema_pairs:
+            pe.data.mul_(tau).add_(po.data.to(pe.dtype), alpha=1.0 - tau)
+
+    @torch.no_grad()
+    def encode_clean_ema_target(self, clean_mel: torch.Tensor) -> torch.Tensor:
+        """Run stop-grad EMA teacher strictly on 100% clean target Mel [B, max_K, 8, 100] -> [B, max_K, d]."""
+        assert self.ema_sys_proj is not None and self.ema_shallow_layers is not None
+        assert self.ema_sys_norm is not None and self.ema_sys_scale is not None
+        self.ema_shallow_layers.eval()
+        inner = self._inner_transformer()
+        llm_dtype = inner.embed_tokens.weight.dtype
+        proj_dtype = self.ema_sys_proj[0].weight.dtype
+        flat = clean_mel.reshape(clean_mel.size(0), clean_mel.size(1), -1).to(proj_dtype)
+        scale = self.ema_sys_scale.clamp_min(self.min_audio_scale)
+        x = (self.ema_sys_norm(self.ema_sys_proj(flat)) * scale).to(llm_dtype)
+
+        bsz, seq_len, _ = x.shape
+        pos_ids = torch.arange(seq_len, device=x.device).unsqueeze(0).expand(bsz, -1)
+        pos_emb = inner.rotary_emb(x, pos_ids)
+        for layer in self.ema_shallow_layers:
+            out = layer(x, attention_mask=None, position_ids=pos_ids, position_embeddings=pos_emb)
+            x = out[0] if isinstance(out, tuple) else out
+        return x
+
     def _inner_transformer(self) -> nn.Module:
         return self.llm.get_base_model().model
 
@@ -398,6 +489,7 @@ class QwenCodecFreeTTSModel(nn.Module):
         target_mel: torch.Tensor,         # [B, max_K, 8, 100]
         target_lens: torch.Tensor,        # [B]
         target_valid_mask: torch.Tensor,  # [B, max_K] bool
+        jepa_weight_scale: float = 1.0,
     ) -> Dict[str, torch.Tensor]:
         device = target_mel.device
         inner = self._inner_transformer()
@@ -439,7 +531,12 @@ class QwenCodecFreeTTSModel(nn.Module):
             inputs_embeds[i, :L] = s
             attention_mask[i, :L] = 1
 
-        out = inner(inputs_embeds=inputs_embeds, attention_mask=attention_mask, use_cache=False)
+        self._captured_h_mid = None
+        self._capture_mid = bool(self.cfg.enable_jepa)
+        try:
+            out = inner(inputs_embeds=inputs_embeds, attention_mask=attention_mask, use_cache=False)
+        finally:
+            self._capture_mid = False
         hidden = out.last_hidden_state  # [B, max_seq, d]
 
         # Gather active target ticks across the batch for parallel speech head & stop loss
@@ -488,10 +585,61 @@ class QwenCodecFreeTTSModel(nn.Module):
         else:
             sp_out = self.speech_head.compute_loss(h_flat, m_flat)
 
+        # Optional System-Side Clean-Target Causal JEPA Loss on L0..L_{jepa_layer-1}
+        zero = loss_stop.new_tensor(0.0)
+        loss_jepa = zero
+        jepa_cos = zero
+        jepa_std = zero
+        if self.cfg.enable_jepa and self.jepa_predictor is not None:
+            assert self._captured_h_mid is not None
+            h_mid_full = self._captured_h_mid
+            self._captured_h_mid = None
+            max_k = target_mel.size(1)
+            h_mid_audio = h_mid_full.new_zeros((bsz, max_k, self.hidden_dim))
+            for i in range(bsz):
+                st = audio_starts[i]
+                k_len = int(target_lens[i].item())
+                h_mid_audio[i, :k_len] = h_mid_full[i, st : st + k_len]
+
+            preds = self.jepa_predictor(h_mid_audio.float())  # [B, max_K, H, d]
+            targets = self.encode_clean_ema_target(target_mel).float()  # [B, max_K, d]
+            targets_norm = F.layer_norm(targets, (self.hidden_dim,))
+
+            h_sum, c_sum, n_h = zero, zero, 0
+            for h_idx, delta in enumerate(self.cfg.jepa_horizons):
+                if max_k <= delta:
+                    continue
+                if delta == 0:
+                    valid_pair = target_valid_mask
+                    p_slice = preds[:, :, h_idx, :]
+                    t_slice = targets_norm.detach()
+                else:
+                    valid_pair = target_valid_mask[:, :-delta] & target_valid_mask[:, delta:]
+                    p_slice = preds[:, :-delta, h_idx, :]
+                    t_slice = targets_norm[:, delta:, :].detach()
+                if not valid_pair.any():
+                    continue
+                sq_err = (p_slice - t_slice).pow(2).mean(dim=-1)
+                m = valid_pair.float()
+                h_sum = h_sum + (sq_err * m).sum() / m.sum().clamp_min(1.0)
+                with torch.no_grad():
+                    cos = F.cosine_similarity(p_slice, t_slice, dim=-1)
+                    c_sum = c_sum + (cos * m).sum() / m.sum().clamp_min(1.0)
+                n_h += 1
+            if n_h > 0:
+                loss_jepa = h_sum / float(n_h)
+                jepa_cos = c_sum / float(n_h)
+            with torch.no_grad():
+                valid_t = targets[target_valid_mask]
+                if valid_t.size(0) > 1:
+                    jepa_std = valid_t.std(dim=0).mean()
+
+        eff_jepa = self.cfg.lambda_jepa * jepa_weight_scale if self.cfg.enable_jepa else 0.0
         loss_total = (
             sp_out["loss_speech"]
             + self.cfg.lambda_spectral * sp_out["loss_spectral"]
             + self.cfg.lambda_stop * loss_stop
+            + eff_jepa * loss_jepa
         )
         return {
             "loss_total": loss_total,
@@ -499,6 +647,9 @@ class QwenCodecFreeTTSModel(nn.Module):
             "loss_spectral": sp_out["loss_spectral"].detach(),
             "loss_stop": loss_stop.detach(),
             "loss_kl": sp_out["loss_kl"].detach(),
+            "loss_jepa": loss_jepa.detach(),
+            "jepa_cos": jepa_cos.detach(),
+            "jepa_std": jepa_std.detach(),
         }
 
     @torch.no_grad()
@@ -584,6 +735,7 @@ class QwenCodecFreeTTSModel(nn.Module):
                 + [self.sys_scale, self.bos_audio_embed]
                 + list(self.stop_head.parameters())
                 + list(self.speech_head.parameters())
+                + (list(self.jepa_predictor.parameters()) if self.jepa_predictor is not None else [])
             )
         }
         head_p, lora_p = [], []
@@ -597,8 +749,10 @@ class QwenCodecFreeTTSModel(nn.Module):
         ]
 
     def export_state_dict(self) -> Dict[str, torch.Tensor]:
+        """Export strictly inference-needed weights (drops JEPA Predictor & EMA Teacher -> 0 overhead)."""
         return {
             k: v.detach().cpu()
             for k, v in self.state_dict().items()
-            if (not k.startswith("llm.")) or ("lora_" in k)
+            if (not k.startswith(("jepa_predictor.", "ema_")))
+            and ((not k.startswith("llm.")) or ("lora_" in k))
         }
