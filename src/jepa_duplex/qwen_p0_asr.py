@@ -23,7 +23,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from .config import AudioConfig
 
 ASR_PROMPT = "Transcribe the following English speech verbatim in lowercase:"
-SPOKEN_QA_PROMPT = "Listen carefully to the spoken question and answer concisely:"
+SPOKEN_QA_PROMPT = "Listen carefully to the spoken multiple-choice question and answer with the single correct option letter (A, B, C, or D):"
 
 
 @dataclass
@@ -95,7 +95,7 @@ class QwenEncoderFreeModel(nn.Module):
 
         base_llm = AutoModelForCausalLM.from_pretrained(
             cfg.model_path,
-            torch_dtype=torch_dtype,
+            dtype=torch_dtype,
             attn_implementation="sdpa",
             trust_remote_code=False,
         )

@@ -315,7 +315,7 @@ def load_voicebench_subset(
                 continue
             wav, sr = sf.read(io.BytesIO(audio_obj["bytes"]), dtype="float32")
             wav = resample_to_24k(wav, sr, cfg.sample_rate)
-            wav = pad_or_trim_to_ticks(wav, cfg, max_ticks=300)
+            wav = pad_or_trim_to_ticks(wav, cfg, max_ticks=400)
             mel = ext.extract_patches(wav, normalize=True)
             rows.append(
                 {

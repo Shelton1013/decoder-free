@@ -248,6 +248,7 @@ def main() -> None:
             num_workers=args.num_workers,
             collate_fn=collate_p0_asr,
             pin_memory=True,
+            persistent_workers=args.num_workers > 0,
         )
 
         steps_per_epoch = max(1, len(train_loader) // args.grad_accum)
