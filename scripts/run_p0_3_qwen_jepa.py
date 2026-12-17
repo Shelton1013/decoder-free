@@ -313,7 +313,8 @@ def main() -> None:
                     model.update_jepa_ema()
                     opt_step += 1
 
-                    if opt_step == 1 or opt_step % 50 == 0 or opt_step == total_opt_steps:
+                    if opt_step == 1 or opt_step % 25 == 0 or opt_step == total_opt_steps:
+                        vram_gb = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
                         rec = {
                             "type": "train",
                             "aux_mode": args.aux_mode,
@@ -325,6 +326,7 @@ def main() -> None:
                             "jepa_cos": round(accum_cos / micro_count, 4),
                             "jepa_std": round(accum_std / micro_count, 4),
                             "lr": round(sched.get_last_lr()[0], 6),
+                            "peak_vram_gb": round(vram_gb, 2),
                             "elapsed_s": round(time.perf_counter() - t_start, 1),
                         }
                         print(json.dumps(rec), flush=True)
