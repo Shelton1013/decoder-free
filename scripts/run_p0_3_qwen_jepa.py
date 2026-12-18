@@ -154,8 +154,16 @@ def main() -> None:
     )
     parser.add_argument("--out-dir", type=str, required=True)
     parser.add_argument("--aux-mode", choices=["none", "jepa", "vap"], required=True)
+    parser.add_argument(
+        "--jepa-predictor-mode",
+        choices=["mlp", "upper_llm"],
+        default="mlp",
+        help="mlp = external HorizonJEPAPredictor on h_mid; upper_llm = upper LLM layers L_{jepa}..L_{N-1} as predictor + linear readout",
+    )
+    parser.add_argument("--jepa-horizons", type=str, default="1,2,3,4", help="Comma-separated future JEPA horizons (ticks)")
+    parser.add_argument("--jepa-ema-decay", type=float, default=0.996)
     parser.add_argument("--lora-end-layer", type=int, default=-1, help="-1 = all layers (Mel-LLM)")
-    parser.add_argument("--jepa-layer", type=int, default=16, help="Tap layer for h_mid JEPA/VAP")
+    parser.add_argument("--jepa-layer", type=int, default=-1, help="EMA shallow depth (-1 = round(2/3 * num_layers))")
     parser.add_argument("--lora-rank", type=int, default=64)
     parser.add_argument("--lora-alpha", type=int, default=128)
     parser.add_argument("--lambda-aux", type=float, default=0.5)
@@ -181,6 +189,9 @@ def main() -> None:
 
     set_seed(args.seed)
     os.makedirs(args.out_dir, exist_ok=True)
+    if not args.eval_only:
+        with open(os.path.join(args.out_dir, "config.json"), "w", encoding="utf-8") as cf:
+            json.dump(vars(args), cf, indent=2)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     audio_cfg = AudioConfig()
@@ -203,6 +214,7 @@ def main() -> None:
         flush=True,
     )
 
+    horizons_tuple = tuple(int(x.strip()) for x in args.jepa_horizons.split(",") if x.strip())
     cfg = QwenP0Config(
         model_path=args.model_path,
         audio=audio_cfg,
@@ -211,6 +223,9 @@ def main() -> None:
         lora_rank=args.lora_rank,
         lora_alpha=args.lora_alpha,
         aux_mode=args.aux_mode,
+        jepa_predictor_mode=args.jepa_predictor_mode,
+        jepa_horizons=horizons_tuple,
+        jepa_ema_decay=args.jepa_ema_decay,
         lambda_aux=args.lambda_aux,
         aux_warmup_steps=args.aux_warmup_steps,
     )
@@ -221,8 +236,9 @@ def main() -> None:
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
     n_total = sum(p.numel() for p in model.parameters())
     print(
-        f"[P0-3-V2:{args.aux_mode}] device={device} | trainable={n_train/1e6:.2f}M / total={n_total/1e6:.2f}M "
-        f"| LoRA=L0..L{model.lora_end_layer-1} | JEPA/VAP tap=L{model.jepa_layer-1} | min_audio_scale={model.min_audio_scale:.4f}",
+        f"[P0-3-V2:{args.aux_mode}:{args.jepa_predictor_mode}] device={device} | trainable={n_train/1e6:.2f}M / total={n_total/1e6:.2f}M "
+        f"| LoRA=L0..L{model.lora_end_layer-1} | EMA=L0..L{model.jepa_layer-1} | horizons={horizons_tuple} "
+        f"| min_audio_scale={model.min_audio_scale:.4f}",
         flush=True,
     )
 
@@ -335,6 +351,7 @@ def main() -> None:
                         rec = {
                             "type": "train",
                             "aux_mode": args.aux_mode,
+                            "jepa_predictor_mode": args.jepa_predictor_mode,
                             "epoch": epoch,
                             "p_noise": cur_p_noise,
                             "step": opt_step,
@@ -369,6 +386,7 @@ def main() -> None:
             dev_rec = {
                 "type": "dev_eval",
                 "aux_mode": args.aux_mode,
+                "jepa_predictor_mode": args.jepa_predictor_mode,
                 "epoch": epoch,
                 "step": opt_step,
                 **layer_stats,
@@ -391,7 +409,12 @@ def main() -> None:
         model.load_inference_state_dict(torch.load(best_ckpt, map_location=device))
 
     eval_cap = 64 if args.max_steps > 0 else None
-    summary: Dict[str, object] = {"aux_mode": args.aux_mode, "model_path": args.model_path, "splits": splits}
+    summary: Dict[str, object] = {
+        "aux_mode": args.aux_mode,
+        "jepa_predictor_mode": args.jepa_predictor_mode,
+        "model_path": args.model_path,
+        "splits": splits,
+    }
     summary["test_clean"] = evaluate_asr_split(
         model, test_clean_ds, batch_size=args.eval_batch_size, device=device, max_samples=eval_cap, num_workers=args.num_workers
     )

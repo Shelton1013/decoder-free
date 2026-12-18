@@ -223,7 +223,13 @@ def main() -> None:
     parser.add_argument("--learnable-mask-embed", action="store_true")
     parser.add_argument("--lookback-drop-prob", type=float, default=0.0)
     parser.add_argument("--enable-jepa", action="store_true", help="Enable training-only System-Side Clean-Target Causal JEPA")
-    parser.add_argument("--jepa-layer", type=int, default=-1, help="Tap layer (-1 = 2/3 depth automatically)")
+    parser.add_argument(
+        "--jepa-predictor-mode",
+        choices=["mlp", "upper_llm"],
+        default="mlp",
+        help="mlp = external HorizonJEPAPredictor on h_mid; upper_llm = upper LLM layers L_{jepa}..L_{N-1} as predictor + linear readout",
+    )
+    parser.add_argument("--jepa-layer", type=int, default=-1, help="Tap/EMA shallow depth (-1 = 2/3 depth automatically)")
     parser.add_argument("--jepa-ema-decay", type=float, default=0.996)
     parser.add_argument("--jepa-horizons", type=str, default="0,1,2,3")
     parser.add_argument("--lambda-jepa", type=float, default=0.2)
@@ -279,6 +285,7 @@ def main() -> None:
         use_learnable_mask_embed=args.learnable_mask_embed,
         lookback_drop_prob=args.lookback_drop_prob,
         enable_jepa=args.enable_jepa,
+        jepa_predictor_mode=args.jepa_predictor_mode,
         jepa_layer=args.jepa_layer,
         jepa_ema_decay=args.jepa_ema_decay,
         jepa_horizons=horizons_tuple,
@@ -297,7 +304,8 @@ def main() -> None:
 
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(
-        f"[P0-2:{args.head_type}] pf={args.patch_frames} trainable={n_train/1e6:.2f}M on {device} | whisper={whisper_snap}",
+        f"[P0-2:{args.head_type}] pf={args.patch_frames} trainable={n_train/1e6:.2f}M on {device} "
+        f"| jepa={args.enable_jepa}({args.jepa_predictor_mode}, EMA=L0..L{model.jepa_layer-1}) | whisper={whisper_snap}",
         flush=True,
     )
 
@@ -445,6 +453,7 @@ def main() -> None:
                         "ar_input_mode": args.ar_input_mode,
                         "enable_ctc": args.enable_ctc,
                         "enable_jepa": args.enable_jepa,
+                        "jepa_predictor_mode": args.jepa_predictor_mode,
                         "epoch": epoch,
                         "step": opt_step,
                         "total_steps": total_opt_steps,
@@ -487,7 +496,15 @@ def main() -> None:
                 cfg_scale=args.eval_cfg_scale,
                 whisper_eval=whisper_eval,
             )
-            rec = {"type": "dev_eval", "head_type": args.head_type, "epoch": epoch, "step": opt_step, **eval_res}
+            rec = {
+                "type": "dev_eval",
+                "head_type": args.head_type,
+                "enable_jepa": args.enable_jepa,
+                "jepa_predictor_mode": args.jepa_predictor_mode,
+                "epoch": epoch,
+                "step": opt_step,
+                **eval_res,
+            }
             print(json.dumps(rec), flush=True)
             with metrics_file.open("a", encoding="utf-8") as mf:
                 mf.write(json.dumps(rec) + "\n")
@@ -524,7 +541,16 @@ def main() -> None:
     )
     summary_path = os.path.join(args.out_dir, "eval_summary.json")
     with open(summary_path, "w", encoding="utf-8") as f:
-        json.dump({"head_type": args.head_type, "test_clean": final_res}, f, indent=2)
+        json.dump(
+            {
+                "head_type": args.head_type,
+                "enable_jepa": args.enable_jepa,
+                "jepa_predictor_mode": args.jepa_predictor_mode,
+                "test_clean": final_res,
+            },
+            f,
+            indent=2,
+        )
     print(f"[P0-2:{args.head_type}] FINAL SUMMARY -> {summary_path}\n{json.dumps(final_res, indent=2)}", flush=True)
 
 

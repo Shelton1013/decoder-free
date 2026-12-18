@@ -39,6 +39,7 @@ class QwenP0Config:
     lora_alpha: int = 128
     lora_dropout: float = 0.05
     aux_mode: Literal["none", "jepa", "vap"] = "jepa"
+    jepa_predictor_mode: Literal["mlp", "upper_llm"] = "mlp"
     jepa_horizons: Tuple[int, ...] = (1, 2, 3, 4)  # 80, 160, 240, 320 ms ahead
     jepa_predictor_dim: int = 512
     jepa_predictor_layers: int = 2
@@ -67,6 +68,28 @@ class HorizonJEPAPredictor(nn.Module):
         h_idx = torch.arange(self.num_horizons, device=h_mid.device)
         delta_emb = self.horizon_embed(h_idx)[None, None, :, :]
         return self.net(h_mid.unsqueeze(2) + delta_emb)
+
+
+class LinearJEPAReadout(nn.Module):
+    """Activation-free single linear readout for Upper-LLM-as-JEPA-Predictor.
+
+    When upper LLM layers L_{jepa_layer}..L_{N-1} serve directly as the Causal JEPA
+    Predictor (with full causal & cross-modal attention), this thin linear map aligns
+    top-layer RMSNorm hidden states to the L_{jepa_layer-1} clean EMA target basis
+    per horizon without distorting lm_head / speech_head, and is deleted at inference.
+    """
+
+    def __init__(self, hidden_dim: int, horizons: Tuple[int, ...]):
+        super().__init__()
+        self.horizons = horizons
+        self.num_horizons = len(horizons)
+        self.hidden_dim = hidden_dim
+        self.norm = nn.LayerNorm(hidden_dim)
+        self.proj = nn.Linear(hidden_dim, self.num_horizons * hidden_dim)
+
+    def forward(self, h_top: torch.Tensor) -> torch.Tensor:
+        bsz, max_k, _ = h_top.shape
+        return self.proj(self.norm(h_top)).view(bsz, max_k, self.num_horizons, self.hidden_dim)
 
 
 class VAPAuxiliaryHead(nn.Module):
@@ -146,12 +169,12 @@ class QwenEncoderFreeModel(nn.Module):
         self.audio_norm = nn.LayerNorm(self.hidden_dim)
         self.audio_scale = nn.Parameter(torch.tensor(self.min_audio_scale * 1.5, dtype=torch.float32))
 
-        # Capture shallow-mid hidden state h_mid at jepa_layer via forward hook
+        # Capture hidden state for auxiliary training-only JEPA/VAP (gated by _capture_jepa)
         self._captured_h_mid: Optional[torch.Tensor] = None
-        inner_model.layers[self.jepa_layer - 1].register_forward_hook(self._hook_h_mid)
+        self._capture_jepa: bool = False
 
         # Auxiliary training-only branches (never run during evaluation/inference)
-        self.jepa_predictor: Optional[HorizonJEPAPredictor] = None
+        self.jepa_predictor: Optional[nn.Module] = None
         self.vap_head: Optional[VAPAuxiliaryHead] = None
         self.ema_audio_proj: Optional[nn.Sequential] = None
         self.ema_audio_norm: Optional[nn.LayerNorm] = None
@@ -160,14 +183,32 @@ class QwenEncoderFreeModel(nn.Module):
         self._ema_pairs: List[Tuple[nn.Parameter, nn.Parameter]] = []
 
         if cfg.aux_mode == "jepa":
-            self.jepa_predictor = HorizonJEPAPredictor(
-                hidden_dim=self.hidden_dim,
-                pred_dim=cfg.jepa_predictor_dim,
-                num_layers=cfg.jepa_predictor_layers,
-                horizons=cfg.jepa_horizons,
-            )
+            if cfg.jepa_predictor_mode == "upper_llm":
+                assert self.jepa_layer < self.num_layers, (
+                    f"upper_llm predictor requires jepa_layer ({self.jepa_layer}) < num_layers ({self.num_layers})"
+                )
+                assert all(d >= 1 for d in cfg.jepa_horizons), (
+                    f"ASR upper_llm JEPA requires strictly future horizons (delta >= 1) to prevent "
+                    f"residual identity shortcut, got {cfg.jepa_horizons}"
+                )
+                inner_model.norm.register_forward_hook(self._hook_h_mid)
+                self.jepa_predictor = LinearJEPAReadout(
+                    hidden_dim=self.hidden_dim,
+                    horizons=cfg.jepa_horizons,
+                )
+            elif cfg.jepa_predictor_mode == "mlp":
+                inner_model.layers[self.jepa_layer - 1].register_forward_hook(self._hook_h_mid)
+                self.jepa_predictor = HorizonJEPAPredictor(
+                    hidden_dim=self.hidden_dim,
+                    pred_dim=cfg.jepa_predictor_dim,
+                    num_layers=cfg.jepa_predictor_layers,
+                    horizons=cfg.jepa_horizons,
+                )
+            else:
+                raise ValueError(f"Unsupported jepa_predictor_mode: {cfg.jepa_predictor_mode}")
             self._init_jepa_ema_teacher()
         elif cfg.aux_mode == "vap":
+            inner_model.layers[self.jepa_layer - 1].register_forward_hook(self._hook_h_mid)
             self.vap_head = VAPAuxiliaryHead(self.hidden_dim, len(cfg.jepa_horizons))
         elif cfg.aux_mode != "none":
             raise ValueError(f"Unsupported aux_mode: {cfg.aux_mode}")
@@ -176,7 +217,8 @@ class QwenEncoderFreeModel(nn.Module):
         return self.llm.get_base_model().model
 
     def _hook_h_mid(self, _module: nn.Module, _inp: tuple, out: object) -> None:
-        self._captured_h_mid = out[0] if isinstance(out, tuple) else out  # type: ignore[assignment]
+        if self._capture_jepa:
+            self._captured_h_mid = out[0] if isinstance(out, tuple) else out  # type: ignore[assignment]
 
     def _init_jepa_ema_teacher(self) -> None:
         """Create stop-gradient shadow copy of (audio_proj, audio_norm, audio_scale, L0..L_{jepa_layer-1})."""
@@ -311,19 +353,27 @@ class QwenEncoderFreeModel(nn.Module):
             labels[i, :L] = label_seqs[i]
 
         self._captured_h_mid = None
-        out = self.llm(
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            labels=labels,
-            use_cache=False,
-        )
+        self._capture_jepa = self.cfg.aux_mode in ("jepa", "vap")
+        try:
+            out = self.llm(
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                labels=labels,
+                use_cache=False,
+            )
+        finally:
+            self._capture_jepa = False
         loss_text = out.loss
-        assert self._captured_h_mid is not None
 
-        h_mid_audio = self._captured_h_mid.new_zeros((bsz, max_k, self.hidden_dim))
-        for i in range(bsz):
-            a_len = int(audio_lens[i].item())
-            h_mid_audio[i, :a_len] = self._captured_h_mid[i, p_len : p_len + a_len]
+        h_mid_audio: Optional[torch.Tensor] = None
+        if self.cfg.aux_mode in ("jepa", "vap"):
+            assert self._captured_h_mid is not None
+            h_src = self._captured_h_mid
+            self._captured_h_mid = None
+            h_mid_audio = h_src.new_zeros((bsz, max_k, self.hidden_dim))
+            for i in range(bsz):
+                a_len = int(audio_lens[i].item())
+                h_mid_audio[i, :a_len] = h_src[i, p_len : p_len + a_len]
 
         zero = loss_text.new_tensor(0.0)
         loss_aux = zero
@@ -331,6 +381,7 @@ class QwenEncoderFreeModel(nn.Module):
         jepa_target_std = zero
 
         if self.cfg.aux_mode == "jepa" and self.jepa_predictor is not None:
+            assert h_mid_audio is not None
             preds = self.jepa_predictor(h_mid_audio.float())
             targets = self.encode_clean_ema_target(clean_mel).float()
             targets_norm = F.layer_norm(targets, (self.hidden_dim,))
@@ -363,6 +414,7 @@ class QwenEncoderFreeModel(nn.Module):
                     jepa_target_std = valid_t.std(dim=0).mean()
 
         elif self.cfg.aux_mode == "vap" and self.vap_head is not None and vad_ticks is not None:
+            assert h_mid_audio is not None
             vap_logits = self.vap_head(h_mid_audio.float())
             h_loss_sum = zero
             n_h = 0
