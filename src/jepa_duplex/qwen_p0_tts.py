@@ -589,9 +589,11 @@ class QwenCodecFreeTTSModel(nn.Module):
             goal = int(round(p_span * k_len))
             masked = 0
             tries = 0
+            lo = min(s_min, k_len)
+            hi = max(lo, min(s_max, k_len))
             while masked < goal and tries < 32:
                 tries += 1
-                span = random.randint(s_min, min(s_max, k_len))
+                span = random.randint(lo, hi)
                 st = random.randint(0, max(0, k_len - span))
                 new_cnt = int((~mask[i, st : st + span]).sum().item())
                 mask[i, st : st + span] = True
