@@ -54,7 +54,7 @@ from jepa_duplex.data_p0_tts import (
     fit_or_load_vocos_mvn,
     load_libritts_r_manifest,
 )
-from jepa_duplex.qwen_p0_tts import QwenCodecFreeTTSModel, QwenTTSConfig
+from jepa_duplex.qwen_p0_tts import QwenCodecFreeTTSModel, QwenTTSConfig, TrueMELLEHead
 
 
 def set_all_seeds(seed: int) -> None:
@@ -211,9 +211,10 @@ class LocalSpeakerSimEvaluator:
 def teacher_forced_onestep_mel_l1(
     model: QwenCodecFreeTTSModel,
     text: str,
-    ref_mel: torch.Tensor,     # [R, 8, 100]
-    target_mel: torch.Tensor,  # [K, 8, 100]
+    ref_mel: torch.Tensor,     # [R, pf, 100]
+    target_mel: torch.Tensor,  # [K, pf, 100]
     seed: int,
+    ref_text: str = "",
 ) -> float:
     """1-step Mel L1 under identical ground-truth history M_{<k} and fixed sampling noise."""
     model.eval()
@@ -222,10 +223,12 @@ def teacher_forced_onestep_mel_l1(
     llm_dtype = inner.embed_tokens.weight.dtype
     k_len = target_mel.size(0)
 
+    set_all_seeds(seed - 1)
     r_emb = model.project_mel(ref_mel.unsqueeze(0))[0]
     bos_emb = model.bos_audio_embed.to(llm_dtype)
-    prefix = model._build_prefix_with_bos(text, r_emb, bos_emb, device)
+    prefix = model._build_prefix_with_bos(text, r_emb, bos_emb, device, ref_text=ref_text)
     ar_in = model._prepare_ar_feedback_mel(target_mel)
+    set_all_seeds(seed - 2)
     ar_emb = model.project_mel(ar_in.unsqueeze(0))[0]
     seq = torch.cat([prefix, ar_emb[: max(k_len - 1, 0)]], dim=0).unsqueeze(0)
 
@@ -242,7 +245,9 @@ def teacher_forced_onestep_mel_l1(
     if model.cfg.head_type == "temporal_mf":
         m_pred = model.speech_head.sample(h_flat, lookback_mel=lb, n_steps=1, temp=1.0)
     else:
-        m_pred = model.speech_head.sample(h_flat, n_steps=1, temp=0.8 if model.cfg.head_type == "vae" else 1.0)
+        m_pred = model.speech_head.sample(
+            h_flat, n_steps=1, temp=0.8 if model.cfg.head_type in ("vae", "melle") else 1.0
+        )
     return float(F.l1_loss(m_pred, target_mel.float()).item())
 
 
@@ -271,6 +276,7 @@ def run_exp_a_text_reliance(
         valid_mask = batch["target_valid_mask"].to(device)
 
         s_seed = base_seed + idx * 17
+        ref_txt = str(sample.get("ref_text", ""))
         variants = [str(sample["text"]), str(wrong_sample["text"]), ""]
         losses, mels = [], []
         for txt in variants:
@@ -282,10 +288,16 @@ def run_exp_a_text_reliance(
                 target_mel=tgt_mel,
                 target_lens=tgt_lens,
                 target_valid_mask=valid_mask,
+                ref_texts=[ref_txt],
+                ref_truncated=batch["ref_truncated"].to(device) if "ref_truncated" in batch else None,
                 jepa_weight_scale=0.0,
             )
             losses.append(float(out["loss_speech"].item()))
-            mels.append(teacher_forced_onestep_mel_l1(model, txt, ref_mel[0], tgt_mel[0], seed=s_seed + 999))
+            mels.append(
+                teacher_forced_onestep_mel_l1(
+                    model, txt, ref_mel[0], tgt_mel[0], seed=s_seed + 999, ref_text=ref_txt
+                )
+            )
 
         loss_c.append(losses[0])
         loss_w.append(losses[1])
@@ -315,13 +327,14 @@ def run_exp_a_text_reliance(
 def scheduled_window_rollout(
     model: QwenCodecFreeTTSModel,
     text: str,
-    ref_mel: torch.Tensor,     # [R, 8, 100]
-    target_mel: torch.Tensor,  # [K, 8, 100]
-    window_size: int,          # 1 (TF), 4 (Short), 16 (Medium), or >=K (Full over K ticks)
+    ref_mel: torch.Tensor,     # [R, pf, 100]
+    target_mel: torch.Tensor,  # [K, pf, 100]
+    window_size: int,          # 1 (TF), 4*s (Short), 16*s (Medium), or >=K (Full over K ticks)
     n_steps: int = 1,
     seed: int = 42,
+    ref_text: str = "",
 ) -> torch.Tensor:
-    """Generate [K, 8, 100] Mel where every `window_size` ticks re-anchors to ground-truth history."""
+    """Generate [K, pf, 100] Mel where every `window_size` ticks re-anchors to ground-truth history."""
     model.eval()
     set_all_seeds(seed)
     device = target_mel.device
@@ -329,11 +342,11 @@ def scheduled_window_rollout(
     llm_dtype = inner.embed_tokens.weight.dtype
     k_len = target_mel.size(0)
     lb_n = model.cfg.lookback_frames
-    temp = 0.8 if model.cfg.head_type == "vae" else 1.0
+    temp = 0.8 if model.cfg.head_type in ("vae", "melle") else 1.0
 
     r_emb_1d = model.project_mel(ref_mel.unsqueeze(0))[0]
     bos_emb = model.bos_audio_embed.to(llm_dtype)
-    prefix_1d = model._build_prefix_with_bos(text, r_emb_1d, bos_emb, device)
+    prefix_1d = model._build_prefix_with_bos(text, r_emb_1d, bos_emb, device, ref_text=ref_text)
     ar_in = model._prepare_ar_feedback_mel(target_mel)
 
     if window_size == 1:
@@ -369,7 +382,10 @@ def scheduled_window_rollout(
         h_k = out.last_hidden_state[:, -1, :].float()
 
         for k in range(b0, b_end):
-            if model.cfg.head_type == "temporal_mf":
+            if model.cfg.head_type == "melle":
+                assert isinstance(model.speech_head, TrueMELLEHead)
+                m_k = model.speech_head.sample_step(h_k, temp=temp)
+            elif model.cfg.head_type == "temporal_mf":
                 m_k = model.speech_head.sample(h_k, lookback_mel=prev_lb, n_steps=n_steps, temp=temp)
             else:
                 m_k = model.speech_head.sample(h_k, n_steps=n_steps, temp=temp)
@@ -383,7 +399,11 @@ def scheduled_window_rollout(
                 past_kv = out.past_key_values
                 h_k = out.last_hidden_state[:, -1, :].float()
 
-    return torch.stack(preds_list, dim=0)
+    mel_out = torch.stack(preds_list, dim=0)
+    if model.cfg.head_type == "melle":
+        assert isinstance(model.speech_head, TrueMELLEHead)
+        mel_out = model.speech_head.apply_postnet_single(mel_out).clamp(-5.0, 5.0)
+    return mel_out
 
 
 @torch.no_grad()
@@ -400,7 +420,14 @@ def run_exp_b_rollout_accumulation(
     mvn_mean = torch.from_numpy(mvn.mean).to(device)
     mvn_std = torch.from_numpy(mvn.std).to(device)
     n = min(n_utts, len(ds))
-    modes = [("teacher_forcing_w1", 1), ("short_rollout_w4", 4), ("medium_rollout_w16", 16), ("full_rollout_oracle_len", 10_000)]
+    pf = model.cfg.patch_frames
+    s_fac = max(1, 8 // pf)
+    modes = [
+        ("teacher_forcing_w1", 1),
+        ("short_rollout_w4", 4 * s_fac),
+        ("medium_rollout_w16", 16 * s_fac),
+        ("full_rollout_oracle_len", 10_000),
+    ]
     results: Dict[str, object] = {}
 
     for name, w in modes:
@@ -409,9 +436,17 @@ def run_exp_b_rollout_accumulation(
             s = ds[idx]
             ref_mel = s["ref_mel"].to(device)
             tgt_mel = s["target_mel"].to(device)
-            pred_norm = scheduled_window_rollout(model, str(s["text"]), ref_mel, tgt_mel, window_size=w, seed=100 + idx)
+            pred_norm = scheduled_window_rollout(
+                model,
+                str(s["text"]),
+                ref_mel,
+                tgt_mel,
+                window_size=w,
+                seed=100 + idx,
+                ref_text=str(s.get("ref_text", "")),
+            )
             l1s.append(float(F.l1_loss(pred_norm.float(), tgt_mel.float()).item()))
-            seams.append(compute_seam_jump_ratio(pred_norm))
+            seams.append(compute_seam_jump_ratio(pred_norm, patch_frames=pf))
             wav_t = vocos.patches_to_wav(pred_norm * mvn_std + mvn_mean).cpu().numpy()
             wavs.append(np.clip(wav_t, -0.99, 0.99).astype(np.float32))
             refs.append(str(s["norm_text"]))
@@ -439,8 +474,17 @@ def run_exp_c_length_buckets(
     n_per_bucket: int = 16,
 ) -> Dict[str, object]:
     """Experiment C: Stratified evaluation across 0-5s, 5-10s, 10-20s, and 20-30s buckets."""
-    # Allow up to 360 ticks (~30.7 s) so 20-30 s utterances are never truncated
-    long_ds = P0TTSDataset(items, vocos_dir=vocos_dir, mvn=mvn, max_target_ticks=360, deterministic_eval=True)
+    pf = model.cfg.patch_frames
+    s_fac = max(1, 8 // pf)
+    long_ds = P0TTSDataset(
+        items,
+        vocos_dir=vocos_dir,
+        mvn=mvn,
+        max_target_ticks=360 * s_fac,
+        deterministic_eval=True,
+        patch_frames=pf,
+        full_ref_utterance=(model.cfg.prompt_order == "melle_icl"),
+    )
     mvn_mean = torch.from_numpy(mvn.mean).to(device)
     mvn_std = torch.from_numpy(mvn.std).to(device)
 
@@ -477,12 +521,15 @@ def run_exp_c_length_buckets(
             s = long_ds[idx]
             ref_mel = s["ref_mel"].to(device)
             k_true = int(s["target_mel"].shape[0])
-            max_gen = min(380, max(int(k_true * 1.6) + 12, 40))
+            max_gen = min(380 * s_fac, max(int(k_true * 1.6) + 12 * s_fac, 40 * s_fac))
             mel_norm, _ = model.synthesize_mel(
                 text=str(s["text"]),
                 ref_mel=ref_mel,
                 n_steps=1,
                 max_ticks=max_gen,
+                min_ticks=max(5, 5 * s_fac),
+                temp=0.8 if model.cfg.head_type in ("vae", "melle") else 1.0,
+                ref_text=str(s.get("ref_text", "")),
             )
             k_gen = int(mel_norm.size(0))
             if k_gen < int(0.70 * k_true):
@@ -605,8 +652,10 @@ def main() -> None:
     parser.add_argument("--vocos-dir", type=str, default="/home/pxieaf/home2/jepa_duplex_data/vocos_24khz")
     parser.add_argument("--hf-cache", type=str, default="/home/pxieaf/home2/hf_cache/hub")
     parser.add_argument("--whisper-dir", type=str, default="/home/pxieaf/home2/hf_cache/hub/models--openai--whisper-large-v3/snapshots")
-    parser.add_argument("--head-type", choices=["vae", "mlp_mf", "temporal_mf"], required=True)
-    parser.add_argument("--prompt-order", choices=["text_first", "ref_first"], default="ref_first")
+    parser.add_argument("--head-type", choices=["vae", "melle", "mlp_mf", "temporal_mf"], required=True)
+    parser.add_argument("--patch-frames", type=int, default=8)
+    parser.add_argument("--prenet-dropout", type=float, default=0.0)
+    parser.add_argument("--prompt-order", choices=["text_first", "ref_first", "melle_icl"], default="ref_first")
     parser.add_argument("--ar-input-mode", choices=["full", "haar_coarse"], default="full")
     parser.add_argument("--ckpt", type=str, required=True, help="Path to best_tts.pt or last_tts.pt")
     parser.add_argument("--out-json", type=str, required=True)
@@ -620,12 +669,23 @@ def main() -> None:
     mvn_path = os.path.join(args.data_root, "mvn_libritts_r_vocos100.npz")
     test_items = load_libritts_r_manifest(args.data_root, "test-clean")
     mvn = fit_or_load_vocos_mvn(mvn_path, test_items, args.vocos_dir)
-    test_ds = P0TTSDataset(test_items, vocos_dir=args.vocos_dir, mvn=mvn, deterministic_eval=True)
+    test_ds = P0TTSDataset(
+        test_items,
+        vocos_dir=args.vocos_dir,
+        mvn=mvn,
+        max_target_ticks=240 * max(1, 8 // args.patch_frames),
+        deterministic_eval=True,
+        patch_frames=args.patch_frames,
+        full_ref_utterance=(args.prompt_order == "melle_icl"),
+    )
 
     cfg = QwenTTSConfig(
         model_path=args.model_path,
+        patch_frames=args.patch_frames,
         head_type=args.head_type,
         prompt_order=args.prompt_order,
+        prenet_layers=3 if args.head_type == "melle" else 2,
+        prenet_dropout=args.prenet_dropout,
         ar_input_mode=args.ar_input_mode,
         enable_jepa=False,
     )
@@ -635,7 +695,7 @@ def main() -> None:
     print(f"[Diag:{args.head_type}] Loaded {args.ckpt} (unexpected={len(unexpected)})")
     model.eval()
 
-    vocos = VocosMelHelper(args.vocos_dir, device=device)
+    vocos = VocosMelHelper(args.vocos_dir, device=device, patch_frames=args.patch_frames)
     whisper_path = args.whisper_dir
     if os.path.isdir(whisper_path) and not os.path.exists(os.path.join(whisper_path, "config.json")):
         snaps = [os.path.join(whisper_path, d) for d in os.listdir(whisper_path) if not d.startswith(".")]

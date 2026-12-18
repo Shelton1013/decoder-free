@@ -54,8 +54,8 @@ def haar_coarse_mel(mel: torch.Tensor, kt: int = 2, kf: int = 4) -> torch.Tensor
 class QwenTTSConfig:
     model_path: str
     n_mels: int = 100
-    patch_frames: int = 8  # 8 x 10.67 ms = 85.33 ms (Vocos-24kHz)
-    head_type: Literal["vae", "mlp_mf", "temporal_mf"] = "temporal_mf"
+    patch_frames: int = 8  # r=8 (85.33ms, 11.72Hz) or r=2 (21.33ms, 46.88Hz exact Mel-LLM/MELLE)
+    head_type: Literal["vae", "melle", "mlp_mf", "temporal_mf"] = "temporal_mf"
     lora_rank: int = 64
     lora_alpha: int = 128
     lora_dropout: float = 0.05
@@ -67,11 +67,25 @@ class QwenTTSConfig:
     meanflow_flow_ratio: float = 0.75
     meanflow_adaptive_p: float = 0.5
     meanflow_adaptive_c: float = 1e-3
-    # VAE baseline hyperparameters (MELLE-style)
+    # VAE baseline hyperparameters (legacy CVAE)
     vae_latent_dim: int = 128
     vae_kl_beta: float = 0.05
+    # True MELLE / Mel-LLM Latent Sampling hyperparameters (arXiv:2407.08551 & 2606.10231)
+    prenet_layers: int = 2
+    prenet_dim: int = 512
+    prenet_dropout: float = 0.0      # 0.5 for MELLE/Mel-LLM (active in BOTH train & AR inference)
+    melle_mlp_dim: int = 256         # 3-layer tanh residual MLP dim 256 (Mel-LLM Sec 4.1)
+    melle_postnet_layers: int = 5    # 5-layer Conv1D Post-Net kernel=5, ch=256 (MELLE Sec 4.2)
+    melle_postnet_dim: int = 256
+    melle_dropout: float = 0.5       # 0.5 output head dropout (Mel-LLM Sec 4.2)
+    melle_kl_weight: float = 0.05    # lambda_KL = 0.05 (Mel-LLM Sec 4.2)
+    melle_kl_warmup_steps: int = 400
+    melle_flux_weight: float = 0.5   # lambda_flux = 0.5 (MELLE & Mel-LLM Sec 4.2)
+    melle_stop_pos_weight: float = 50.0
+    melle_icl_prob: float = 0.75     # 75% cross-sentence [Ref_Text+Text, Ref_Mel+Mel] + 25% single-utt
+    lambda_asr: float = 0.0          # Joint Speech->Text alignment weight (replaces Phi-4-MM pre-init)
     # Autoregressive exposure-bias & anti-shortcut regularization
-    prompt_order: Literal["text_first", "ref_first"] = "text_first"
+    prompt_order: Literal["text_first", "ref_first", "melle_icl"] = "text_first"
     ar_input_mode: Literal["full", "haar_coarse"] = "full"
     history_noise_std: float = 0.08
     history_span_mask_prob: float = 0.0
@@ -203,6 +217,199 @@ class SingleStepMelVAEHead(nn.Module):
         z = mu_p + temp * std_p * torch.randn_like(std_p)
         _, refined = self._decode(h_k, z)
         return refined
+
+
+class MelPreNet(nn.Module):
+    """MELLE / Tacotron-2 style 3-layer MLP Pre-Net with optional inference-active 0.5 dropout."""
+
+    def __init__(self, in_dim: int, hid_dim: int, out_dim: int, num_layers: int = 3, dropout: float = 0.5):
+        super().__init__()
+        self.dropout = float(dropout)
+        layers: List[nn.Module] = []
+        d_prev = in_dim
+        for _ in range(max(1, num_layers - 1)):
+            layers.append(nn.Linear(d_prev, hid_dim))
+            d_prev = hid_dim
+        self.hidden_fcs = nn.ModuleList(layers)
+        self.out_fc = nn.Linear(d_prev, out_dim)
+
+    def forward(self, x: torch.Tensor, apply_dropout: bool = True) -> torch.Tensor:
+        h = x
+        use_drop = apply_dropout and self.dropout > 0.0
+        for fc in self.hidden_fcs:
+            h = F.relu(fc(h))
+            if use_drop:
+                # Verbatim MELLE Sec 4.2 & Mel-LLM Sec 5.3: 0.5 dropout enabled in BOTH train & AR inference
+                h = F.dropout(h, p=self.dropout, training=True)
+        return self.out_fc(h)
+
+
+class TrueMELLEHead(nn.Module):
+    """Exact MELLE (arXiv:2407.08551) & Mel-LLM (arXiv:2606.10231 Sec 3.3) Latent Sampling Head.
+
+    Key differences vs CVAE:
+      1. NO target-leaking posterior network q(z | M_k): (mu, log_var) come 100% from LLM hidden h_k!
+      2. Mel-dimensional latent z = mu + sigma * eps, followed by 3-layer tanh Residual MLP:
+           m_coarse = z + MLP_res(z)   (dim 256, dropout 0.5)
+      3. Whole-sequence 5-layer Conv1D Post-Net (kernel_size=5, channels=256) across full utterance:
+           m_final = m_coarse + PostNet(m_coarse)
+      4. 4-term MELLE objective: L_reg(L1+L2 on coarse & final) + lambda_KL * KL(N(mu,sigma^2)||N(y,I))
+         + lambda_flux * (-||mu_t - y_{t-1}||_1) + L_stop.
+    """
+
+    def __init__(self, llm_dim: int, cfg: QwenTTSConfig):
+        super().__init__()
+        self.cfg = cfg
+        pdim = cfg.patch_dim
+        mdim = cfg.melle_mlp_dim
+
+        self.in_norm = nn.LayerNorm(llm_dim)
+        self.latent_proj = nn.Linear(llm_dim, pdim * 2)
+        with torch.no_grad():
+            self.latent_proj.bias[pdim:].fill_(-2.0)
+
+        self.res_fc1 = nn.Linear(pdim, mdim)
+        self.res_fc2 = nn.Linear(mdim, mdim)
+        self.res_fc3 = nn.Linear(mdim, pdim)
+        self.res_drop = nn.Dropout(cfg.melle_dropout)
+        nn.init.normal_(self.res_fc3.weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.res_fc3.bias)
+
+        p_ch = cfg.melle_postnet_dim
+        n_post = max(2, cfg.melle_postnet_layers)
+        convs: List[nn.Module] = []
+        norms: List[nn.Module] = []
+        for idx in range(n_post - 1):
+            c_in = cfg.n_mels if idx == 0 else p_ch
+            convs.append(nn.Conv1d(c_in, p_ch, kernel_size=5, padding=2))
+            norms.append(nn.LayerNorm(p_ch))
+        self.post_convs = nn.ModuleList(convs)
+        self.post_norms = nn.ModuleList(norms)
+        self.post_drop = nn.Dropout(cfg.melle_dropout)
+        self.post_out = nn.Conv1d(p_ch, cfg.n_mels, kernel_size=5, padding=2)
+        nn.init.zeros_(self.post_out.weight)
+        nn.init.zeros_(self.post_out.bias)
+
+    def _mlp_res(self, z: torch.Tensor) -> torch.Tensor:
+        h = self.res_drop(torch.tanh(self.res_fc1(z)))
+        h = self.res_drop(torch.tanh(self.res_fc2(h)))
+        return self.res_fc3(h)
+
+    def apply_postnet_padded(self, m_coarse: torch.Tensor, tick_lens: List[int]) -> torch.Tensor:
+        """Apply 5-layer Conv1D Post-Net across full utterance frames [B, max_K, pf, n_mels] with mask."""
+        bsz, max_k, pf, nm = m_coarse.shape
+        t_frames = max_k * pf
+        x_in = m_coarse.reshape(bsz, t_frames, nm).transpose(1, 2)  # [B, nm, T]
+        fmask = torch.zeros((bsz, 1, t_frames), device=m_coarse.device, dtype=m_coarse.dtype)
+        for i, kl in enumerate(tick_lens):
+            fmask[i, :, : kl * pf] = 1.0
+
+        h = x_in * fmask
+        for conv, ln in zip(self.post_convs, self.post_norms):
+            c_out = conv(h)
+            c_norm = ln(c_out.transpose(1, 2)).transpose(1, 2)
+            h = self.post_drop(torch.tanh(c_norm)) * fmask
+        res = (self.post_out(h) * fmask).transpose(1, 2).reshape(bsz, max_k, pf, nm)
+        return m_coarse + res
+
+    @torch.no_grad()
+    def apply_postnet_single(self, m_coarse_1d: torch.Tensor) -> torch.Tensor:
+        """Apply Post-Net after AR loop finishes on [K, pf, n_mels] -> [K, pf, n_mels]."""
+        if m_coarse_1d.size(0) == 0:
+            return m_coarse_1d
+        return self.apply_postnet_padded(m_coarse_1d.unsqueeze(0), [int(m_coarse_1d.size(0))])[0]
+
+    def compute_utterance_loss(
+        self,
+        h_list: List[torch.Tensor],
+        m_list: List[torch.Tensor],
+        kl_scale: float = 1.0,
+    ) -> Dict[str, torch.Tensor]:
+        """Exact MELLE / Mel-LLM loss over a batch of variable-length utterances."""
+        bsz = len(h_list)
+        klens = [int(h.size(0)) for h in h_list]
+        max_k = max(klens)
+        pf, nm, pdim = self.cfg.patch_frames, self.cfg.n_mels, self.cfg.patch_dim
+
+        h_flat = torch.cat(h_list, dim=0)            # [N_act, d]
+        y_flat_3d = torch.cat(m_list, dim=0)         # [N_act, pf, nm]
+        y_flat = y_flat_3d.reshape(-1, pdim)         # [N_act, pdim]
+
+        mu, log_var = self.latent_proj(self.in_norm(h_flat)).chunk(2, dim=-1)
+        log_var = log_var.clamp(-7.0, 2.0)
+        sigma = torch.exp(0.5 * log_var)
+        z = mu + sigma * torch.randn_like(sigma)
+        coarse_flat = (z + self._mlp_res(z)).view(-1, pf, nm)
+        mu_3d_flat = mu.view(-1, pf, nm)
+
+        coarse_pad = coarse_flat.new_zeros((bsz, max_k, pf, nm))
+        cur = 0
+        for i, kl in enumerate(klens):
+            coarse_pad[i, :kl] = coarse_flat[cur : cur + kl]
+            cur += kl
+        final_pad = self.apply_postnet_padded(coarse_pad, klens)
+        final_flat = torch.cat([final_pad[i, :kl] for i, kl in enumerate(klens)], dim=0)
+
+        loss_reg = (
+            F.l1_loss(coarse_flat, y_flat_3d)
+            + F.mse_loss(coarse_flat, y_flat_3d)
+            + F.l1_loss(final_flat, y_flat_3d)
+            + F.mse_loss(final_flat, y_flat_3d)
+            + 0.5 * F.l1_loss(mu_3d_flat, y_flat_3d)
+        )
+
+        kl_raw = 0.5 * (sigma.pow(2) + (mu - y_flat).pow(2) - 1.0 - log_var).mean()
+
+        flux_terms: List[torch.Tensor] = []
+        cur = 0
+        for i, kl in enumerate(klens):
+            if kl > 1:
+                mu_i = mu_3d_flat[cur + 1 : cur + kl]
+                y_prev = y_flat_3d[cur : cur + kl - 1]
+                y_cur = y_flat_3d[cur + 1 : cur + kl]
+                f_pred = (mu_i - y_prev).abs().mean(dim=(-1, -2))
+                f_true = (y_cur - y_prev).abs().mean(dim=(-1, -2))
+                f_cap = torch.minimum(f_pred, (1.25 * f_true + 0.15).detach())
+                flux_terms.append(f_cap)
+            cur += kl
+        if flux_terms:
+            loss_flux = -torch.cat(flux_terms, dim=0).mean()
+        else:
+            loss_flux = loss_reg.new_tensor(0.0)
+
+        eff_kl = self.cfg.melle_kl_weight * kl_scale
+        loss_main = loss_reg + eff_kl * kl_raw + self.cfg.melle_flux_weight * loss_flux
+        return {
+            "loss_speech": loss_main,
+            "loss_reg": loss_reg.detach(),
+            "loss_flux": loss_flux.detach(),
+            "loss_spectral": loss_flux.detach(),
+            "loss_kl": kl_raw.detach(),
+        }
+
+    @torch.no_grad()
+    def sample_step(self, h_k: torch.Tensor, temp: float = 0.8) -> torch.Tensor:
+        """Single AR step [B, d] -> coarse Mel [B, pf, n_mels] (Post-Net runs after AR finishes)."""
+        mu, log_var = self.latent_proj(self.in_norm(h_k)).chunk(2, dim=-1)
+        sigma = torch.exp(0.5 * log_var.clamp(-7.0, 2.0))
+        z = mu if temp <= 0.0 else (mu + temp * sigma * torch.randn_like(sigma))
+        return (z + self._mlp_res(z)).view(h_k.size(0), self.cfg.patch_frames, self.cfg.n_mels)
+
+    @torch.no_grad()
+    def sample(
+        self,
+        h_k: torch.Tensor,
+        lookback_mel: Optional[torch.Tensor] = None,
+        n_steps: int = 1,
+        temp: float = 0.8,
+        apply_postnet: Optional[bool] = None,
+    ) -> torch.Tensor:
+        del lookback_mel, n_steps
+        coarse = self.sample_step(h_k, temp=temp)
+        do_post = (h_k.size(0) > 1) if apply_postnet is None else apply_postnet
+        if do_post:
+            return self.apply_postnet_single(coarse)
+        return coarse
 
 
 class TTSMeanFlowHead(nn.Module):
@@ -415,12 +622,21 @@ class QwenCodecFreeTTSModel(nn.Module):
         embed_rms = float(inner.embed_tokens.weight.detach().float().pow(2).mean().sqrt().item())
         self.min_audio_scale = max(embed_rms, 0.03)
 
-        # Strictly frame-wise 2-layer MLP acoustic input projector (800 -> d)
-        self.sys_proj = nn.Sequential(
-            nn.Linear(cfg.patch_dim, self.hidden_dim * 2),
-            nn.GELU(),
-            nn.Linear(self.hidden_dim * 2, self.hidden_dim),
-        )
+        # Strictly frame-wise MLP acoustic input Pre-Net (3-layer 0.5-dropout Pre-Net for MELLE/Mel-LLM)
+        if cfg.head_type == "melle" or cfg.prenet_dropout > 0.0 or cfg.prenet_layers > 2:
+            self.sys_proj: nn.Module = MelPreNet(
+                in_dim=cfg.patch_dim,
+                hid_dim=cfg.prenet_dim,
+                out_dim=self.hidden_dim,
+                num_layers=max(3 if cfg.head_type == "melle" else 2, cfg.prenet_layers),
+                dropout=cfg.prenet_dropout,
+            )
+        else:
+            self.sys_proj = nn.Sequential(
+                nn.Linear(cfg.patch_dim, self.hidden_dim * 2),
+                nn.GELU(),
+                nn.Linear(self.hidden_dim * 2, self.hidden_dim),
+            )
         self.sys_norm = nn.LayerNorm(self.hidden_dim)
         self.sys_scale = nn.Parameter(torch.tensor(self.min_audio_scale * 1.5, dtype=torch.float32))
         self.bos_audio_embed = nn.Parameter(torch.randn(1, self.hidden_dim) * self.min_audio_scale)
@@ -438,9 +654,11 @@ class QwenCodecFreeTTSModel(nn.Module):
             nn.Linear(self.hidden_dim // 2, 1),
         )
 
-        # M4 Generation Head (always kept in float32 for clean JVP / VAE stability)
+        # M4 Generation Head (always kept in float32 for clean JVP / VAE / MELLE stability)
         if cfg.head_type == "vae":
             self.speech_head: nn.Module = SingleStepMelVAEHead(self.hidden_dim, cfg)
+        elif cfg.head_type == "melle":
+            self.speech_head = TrueMELLEHead(self.hidden_dim, cfg)
         elif cfg.head_type in ("mlp_mf", "temporal_mf"):
             self.speech_head = TTSMeanFlowHead(self.hidden_dim, cfg)
         else:
@@ -471,7 +689,7 @@ class QwenCodecFreeTTSModel(nn.Module):
         self._captured_h_mid: Optional[torch.Tensor] = None
         self._capture_mid: bool = False
         self.jepa_predictor: Optional[HorizonJEPAPredictor] = None
-        self.ema_sys_proj: Optional[nn.Sequential] = None
+        self.ema_sys_proj: Optional[nn.Module] = None
         self.ema_sys_norm: Optional[nn.LayerNorm] = None
         self.ema_sys_scale: Optional[nn.Parameter] = None
         self.ema_shallow_layers: Optional[nn.ModuleList] = None
@@ -526,16 +744,21 @@ class QwenCodecFreeTTSModel(nn.Module):
 
     @torch.no_grad()
     def encode_clean_ema_target(self, clean_mel: torch.Tensor) -> torch.Tensor:
-        """Run stop-grad EMA teacher strictly on 100% clean target Mel [B, max_K, 8, 100] -> [B, max_K, d]."""
+        """Run stop-grad EMA teacher strictly on 100% clean, 0-dropout target Mel [B, max_K, pf, 100] -> [B, max_K, d]."""
         assert self.ema_sys_proj is not None and self.ema_shallow_layers is not None
         assert self.ema_sys_norm is not None and self.ema_sys_scale is not None
         self.ema_shallow_layers.eval()
         inner = self._inner_transformer()
         llm_dtype = inner.embed_tokens.weight.dtype
-        proj_dtype = self.ema_sys_proj[0].weight.dtype
+        proj_dtype = next(self.ema_sys_proj.parameters()).dtype
         flat = clean_mel.reshape(clean_mel.size(0), clean_mel.size(1), -1).to(proj_dtype)
         scale = self.ema_sys_scale.clamp_min(self.min_audio_scale)
-        x = (self.ema_sys_norm(self.ema_sys_proj(flat)) * scale).to(llm_dtype)
+        raw_p = (
+            self.ema_sys_proj(flat, apply_dropout=False)
+            if isinstance(self.ema_sys_proj, MelPreNet)
+            else self.ema_sys_proj(flat)
+        )
+        x = (self.ema_sys_norm(raw_p) * scale).to(llm_dtype)
 
         bsz, seq_len, _ = x.shape
         pos_ids = torch.arange(seq_len, device=x.device).unsqueeze(0).expand(bsz, -1)
@@ -548,11 +771,17 @@ class QwenCodecFreeTTSModel(nn.Module):
     def _inner_transformer(self) -> nn.Module:
         return self.llm.get_base_model().model
 
-    def project_mel(self, mel: torch.Tensor) -> torch.Tensor:
-        """[B, K, 8, 100] -> [B, K, d] matched to LLM embedding dtype & scale."""
-        flat = mel.reshape(mel.size(0), mel.size(1), -1).to(self.sys_proj[0].weight.dtype)
+    def project_mel(self, mel: torch.Tensor, apply_dropout: bool = True) -> torch.Tensor:
+        """[B, K, pf, 100] -> [B, K, d] matched to LLM embedding dtype & scale."""
+        proj_dtype = next(self.sys_proj.parameters()).dtype
+        flat = mel.reshape(mel.size(0), mel.size(1), -1).to(proj_dtype)
         scale = self.sys_scale.clamp_min(self.min_audio_scale)
-        x = self.sys_norm(self.sys_proj(flat)) * scale
+        raw_p = (
+            self.sys_proj(flat, apply_dropout=apply_dropout)
+            if isinstance(self.sys_proj, MelPreNet)
+            else self.sys_proj(flat)
+        )
+        x = self.sys_norm(raw_p) * scale
         return x.to(self._inner_transformer().embed_tokens.weight.dtype)
 
     def _embed_str(self, s: str, device: torch.device) -> torch.Tensor:
@@ -569,8 +798,21 @@ class QwenCodecFreeTTSModel(nn.Module):
         ref_emb_1d: torch.Tensor,  # [R, d]
         bos_emb: torch.Tensor,     # [1, d]
         device: torch.device,
+        ref_text: str = "",
     ) -> torch.Tensor:
-        """Unified prefix builder shared identically by training and KV-cache inference."""
+        """Unified prefix builder shared identically by training and KV-cache inference.
+
+        In `melle_icl` mode, builds `[Text(ref_text + " " + text), <BOS_AUDIO>, ref_emb_1d]`,
+        whose final position (`size - 1`) is `ref_emb_1d[-1]` (or `<BOS_AUDIO>` when R=0),
+        predicting `target_mel[0]` identically in teacher-forced training and zero-shot inference.
+        """
+        if self.cfg.prompt_order == "melle_icl":
+            if ref_emb_1d.size(0) > 0 and ref_text.strip():
+                comb = f"{ref_text.strip()} {text.strip()}".strip()
+            else:
+                comb = text.strip()
+            t_emb = self._encode_text_prompt(comb, device)
+            return torch.cat([t_emb, bos_emb, ref_emb_1d], dim=0)
         if self.cfg.prompt_order == "ref_first":
             p1 = self._embed_str("<|im_start|>user\nVoice reference: ", device)
             p2 = self._embed_str(
@@ -623,13 +865,16 @@ class QwenCodecFreeTTSModel(nn.Module):
     def forward_train(
         self,
         texts: List[str],
-        ref_mel: torch.Tensor,            # [B, max_R, 8, 100]
+        ref_mel: torch.Tensor,            # [B, max_R, pf, 100]
         ref_lens: torch.Tensor,           # [B]
-        target_mel: torch.Tensor,         # [B, max_K, 8, 100]
+        target_mel: torch.Tensor,         # [B, max_K, pf, 100]
         target_lens: torch.Tensor,        # [B]
         target_valid_mask: torch.Tensor,  # [B, max_K] bool
         target_truncated: Optional[torch.Tensor] = None,  # [B] bool
+        ref_texts: Optional[List[str]] = None,
+        ref_truncated: Optional[torch.Tensor] = None,
         jepa_weight_scale: float = 1.0,
+        kl_scale: float = 1.0,
     ) -> Dict[str, torch.Tensor]:
         device = target_mel.device
         inner = self._inner_transformer()
@@ -673,8 +918,19 @@ class QwenCodecFreeTTSModel(nn.Module):
         for i in range(bsz):
             r_len = int(ref_lens[i].item())
             k_len = int(target_lens[i].item())
-            prefix_i = self._build_prefix_with_bos(active_texts[i], ref_emb[i, :r_len], bos_emb, device)
-            # Position `start + k` holds <BOS> (k=0) or M_{k-1} (k>=1), predicting target M_k & stop_k!
+            r_txt_i = ref_texts[i] if (ref_texts is not None and i < len(ref_texts)) else ""
+            r_trunc_i = bool(ref_truncated[i].item()) if ref_truncated is not None else False
+            if self.cfg.prompt_order == "melle_icl":
+                use_ref = (not r_trunc_i) and bool(r_txt_i.strip()) and (
+                    (not self.training) or (random.random() < self.cfg.melle_icl_prob)
+                )
+                ref_slice = ref_emb[i, :r_len] if use_ref else ref_emb[i, :0]
+                prefix_i = self._build_prefix_with_bos(
+                    active_texts[i], ref_slice, bos_emb, device, ref_text=r_txt_i if use_ref else ""
+                )
+            else:
+                prefix_i = self._build_prefix_with_bos(active_texts[i], ref_emb[i, :r_len], bos_emb, device)
+            # Position `start + k` holds <BOS>/ref_end (k=0) or M_{k-1} (k>=1), predicting target M_k & stop_k!
             prev_embs = ar_emb[i, : max(k_len - 1, 0)]
             seq_i = torch.cat([prefix_i, prev_embs], dim=0)
             audio_starts.append(prefix_i.size(0) - 1)
@@ -738,10 +994,14 @@ class QwenCodecFreeTTSModel(nn.Module):
 
         # Stop Head BCE (weighted positive class for balanced end-of-utterance detection)
         stop_logits = self.stop_head(h_flat).squeeze(-1)
-        pos_w = stop_logits.new_tensor(10.0)
+        pos_w_val = self.cfg.melle_stop_pos_weight if self.cfg.head_type == "melle" else 10.0
+        pos_w = stop_logits.new_tensor(pos_w_val)
         loss_stop = F.binary_cross_entropy_with_logits(stop_logits, stop_tgt, pos_weight=pos_w)
 
-        if self.cfg.head_type == "temporal_mf":
+        if self.cfg.head_type == "melle":
+            assert isinstance(self.speech_head, TrueMELLEHead)
+            sp_out = self.speech_head.compute_utterance_loss(h_list, m_list, kl_scale=kl_scale)
+        elif self.cfg.head_type == "temporal_mf":
             sp_out = self.speech_head.compute_loss(h_flat, m_flat, lookback_mel=lb_flat, lookback_has_prev=hp_flat)
         elif self.cfg.head_type == "vae":
             sp_out = self.speech_head.compute_loss(h_flat, m_flat, lookback_has_prev=hp_flat)
@@ -927,9 +1187,10 @@ class QwenCodecFreeTTSModel(nn.Module):
         eff_jepa = self.cfg.lambda_jepa * jepa_weight_scale if self.cfg.enable_jepa else 0.0
         eff_ctc = self.cfg.lambda_ctc if self.cfg.enable_ctc else 0.0
         eff_mel_ctc = self.cfg.lambda_mel_ctc if self.mel_ctc_ear is not None else 0.0
+        eff_spec = 0.0 if self.cfg.head_type == "melle" else self.cfg.lambda_spectral
         loss_total = (
             sp_out["loss_speech"]
-            + self.cfg.lambda_spectral * sp_out["loss_spectral"]
+            + eff_spec * sp_out["loss_spectral"]
             + self.cfg.lambda_stop * loss_stop
             + eff_ctc * loss_ctc
             + eff_mel_ctc * loss_mel_ctc
@@ -950,19 +1211,86 @@ class QwenCodecFreeTTSModel(nn.Module):
             "jepa_std": jepa_std.detach(),
         }
 
+    def compute_asr_loss(
+        self,
+        target_mel: torch.Tensor,
+        target_lens: torch.Tensor,
+        texts: List[str],
+        target_truncated: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        """Shared-backbone Encoder-Free Mel->Text alignment loss (Mel-LLM Fig. 1a + 1b unified training).
+
+        Uses zero extra parameters: shares `sys_proj` (with apply_dropout=False), all LLM LoRA layers,
+        and the frozen `lm_head`, providing the multimodal speech-text BPE alignment that Mel-LLM Table 5
+        identifies as essential for encoder-free TTS.
+        """
+        device = target_mel.device
+        inner = self._inner_transformer()
+        embed_fn = inner.embed_tokens
+        llm_dtype = embed_fn.weight.dtype
+
+        valid_indices = [
+            i
+            for i in range(target_mel.size(0))
+            if texts[i].strip()
+            and not (bool(target_truncated[i].item()) if target_truncated is not None else False)
+        ]
+        if not valid_indices:
+            return None
+
+        audio_emb = self.project_mel(target_mel, apply_dropout=False)  # [B, max_K, d]
+        p_emb = self._embed_str("<|im_start|>user\nTranscribe the following speech verbatim:\n", device)
+        s_emb = self._embed_str("<|im_end|>\n<|im_start|>assistant\n", device)
+        p_len, s_len = p_emb.size(0), s_emb.size(0)
+        eos_id = self.tokenizer.eos_token_id
+        pad_emb = embed_fn(torch.tensor([self.tokenizer.pad_token_id], device=device, dtype=torch.long))[0]
+
+        seqs: List[torch.Tensor] = []
+        labs: List[torch.Tensor] = []
+        lens: List[int] = []
+        for i in valid_indices:
+            k_len = int(target_lens[i].item())
+            t_ids = self.tokenizer.encode(texts[i].strip(), add_special_tokens=False) + [eos_id]
+            t_t = torch.tensor(t_ids, device=device, dtype=torch.long)
+            seq_i = torch.cat([p_emb, audio_emb[i, :k_len], s_emb, embed_fn(t_t)], dim=0)
+            ign = torch.full((p_len + k_len + s_len,), -100, device=device, dtype=torch.long)
+            lab_i = torch.cat([ign, t_t], dim=0)
+            seqs.append(seq_i)
+            labs.append(lab_i)
+            lens.append(seq_i.size(0))
+
+        bv = len(seqs)
+        max_l = max(lens)
+        inp = pad_emb[None, None, :].expand(bv, max_l, -1).clone().to(llm_dtype)
+        amask = torch.zeros((bv, max_l), device=device, dtype=torch.long)
+        labels = torch.full((bv, max_l), -100, device=device, dtype=torch.long)
+        for j, L in enumerate(lens):
+            inp[j, :L] = seqs[j]
+            amask[j, :L] = 1
+            labels[j, :L] = labs[j]
+
+        prev_cap = self._capture_mid
+        self._capture_mid = False
+        try:
+            out = self.llm(inputs_embeds=inp, attention_mask=amask, labels=labels, use_cache=False)
+        finally:
+            self._capture_mid = prev_cap
+        return out.loss
+
     @torch.no_grad()
     def synthesize_mel(
         self,
         text: str,
-        ref_mel: torch.Tensor,          # [R, 8, 100] normalized
+        ref_mel: torch.Tensor,          # [R, pf, 100] normalized
         n_steps: int = 1,
         max_ticks: int = 240,
         min_ticks: int = 5,
         stop_threshold: float = 0.5,
         temp: float = 1.0,
         cfg_scale: float = 1.0,
+        ref_text: str = "",
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
-        """Streaming tick-by-tick autoregressive Mel synthesis with KV Cache (and optional Text CFG)."""
+        """Streaming tick-by-tick autoregressive Mel synthesis with KV Cache (and Post-Net for MELLE)."""
         import time
 
         device = ref_mel.device
@@ -971,7 +1299,7 @@ class QwenCodecFreeTTSModel(nn.Module):
 
         r_emb_1d = self.project_mel(ref_mel.unsqueeze(0))[0]               # [R, d]
         bos_emb = self.bos_audio_embed.to(llm_dtype)                       # [1, d]
-        prefill_cond = self._build_prefix_with_bos(text, r_emb_1d, bos_emb, device).unsqueeze(0)
+        prefill_cond = self._build_prefix_with_bos(text, r_emb_1d, bos_emb, device, ref_text=ref_text).unsqueeze(0)
 
         out_c = inner(inputs_embeds=prefill_cond, use_cache=True)
         past_kv_c = out_c.past_key_values
@@ -981,7 +1309,7 @@ class QwenCodecFreeTTSModel(nn.Module):
         past_kv_u = None
         h_u: Optional[torch.Tensor] = None
         if use_cfg:
-            prefill_uncond = self._build_prefix_with_bos("", r_emb_1d, bos_emb, device).unsqueeze(0)
+            prefill_uncond = self._build_prefix_with_bos("", r_emb_1d, bos_emb, device, ref_text=ref_text).unsqueeze(0)
             out_u = inner(inputs_embeds=prefill_uncond, use_cache=True)
             past_kv_u = out_u.past_key_values
             h_u = out_u.last_hidden_state[:, -1, :].float()
@@ -993,7 +1321,10 @@ class QwenCodecFreeTTSModel(nn.Module):
 
         for k in range(max_ticks):
             t0 = time.perf_counter()
-            if self.cfg.head_type == "temporal_mf":
+            if self.cfg.head_type == "melle":
+                assert isinstance(self.speech_head, TrueMELLEHead)
+                m_k = self.speech_head.sample_step(h_k, temp=temp)
+            elif self.cfg.head_type == "temporal_mf":
                 m_k = self.speech_head.sample(
                     h_k, lookback_mel=prev_lb, n_steps=n_steps, temp=temp, h_uncond=h_u, cfg_scale=cfg_scale
                 )
@@ -1023,7 +1354,10 @@ class QwenCodecFreeTTSModel(nn.Module):
                 h_u = out_u.last_hidden_state[:, -1, :].float()
             tick_times_ms.append((time.perf_counter() - t0) * 1000.0)
 
-        mel_seq = torch.stack(generated, dim=0)  # [K_gen, 8, 100]
+        mel_seq = torch.stack(generated, dim=0)  # [K_gen, pf, 100]
+        if self.cfg.head_type == "melle":
+            assert isinstance(self.speech_head, TrueMELLEHead)
+            mel_seq = self.speech_head.apply_postnet_single(mel_seq).clamp(-5.0, 5.0)
         # Compute 85 ms seam boundary jump ratio vs intra-tick frame jump
         flat_frames = mel_seq.reshape(-1, self.cfg.n_mels)  # [8*K_gen, 100]
         if flat_frames.size(0) > self.cfg.patch_frames:

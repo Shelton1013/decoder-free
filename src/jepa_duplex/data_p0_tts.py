@@ -86,7 +86,7 @@ def load_libritts_r_manifest(root_dir: str, split: str) -> List[LibriTTSRItem]:
 class VocosMelHelper:
     """Exact 24 kHz 100-bin Log-Mel extractor & waveform decoder matching charactr/vocos-mel-24khz."""
 
-    def __init__(self, vocos_dir: str, device: torch.device = torch.device("cpu")):
+    def __init__(self, vocos_dir: str, device: torch.device = torch.device("cpu"), patch_frames: int = 8):
         from vocos import Vocos
 
         self.vocos = Vocos.from_hparams(os.path.join(vocos_dir, "config.yaml"))
@@ -100,7 +100,7 @@ class VocosMelHelper:
         self.sample_rate = 24_000
         self.hop_length = 256
         self.n_mels = 100
-        self.patch_frames = 8  # 8 * 256 = 2048 samples = 85.33 ms (11.72 Hz)
+        self.patch_frames = int(patch_frames)  # r=8 (85.33ms, 11.72Hz) or r=2 (21.33ms, 46.88Hz Mel-LLM)
 
     @torch.no_grad()
     def wav_to_patches_with_flag(self, wav_1d: np.ndarray, max_ticks: int = 240) -> Tuple[np.ndarray, bool]:
@@ -174,17 +174,20 @@ def fit_or_load_vocos_mvn(
 
 
 class P0TTSDataset(Dataset):
-    """LibriTTS-R dataset yielding (text, ref_speaker_mel [R, 8, 100], target_mel [K, 8, 100])."""
+    """LibriTTS-R dataset yielding (text, ref_text, ref_speaker_mel [R, pf, 100], target_mel [K, pf, 100])."""
 
     def __init__(
         self,
         items: List[LibriTTSRItem],
         vocos_dir: str,
         mvn: PerBinMVN,
-        max_target_ticks: int = 240,  # ~20.5 s max target utterance (>99% untruncated)
-        ref_ticks_range: Tuple[int, int] = (24, 36),  # 2.0 - 3.1 s reference speaker prompt
+        max_target_ticks: int = 240,  # ~20.5 s at pf=8 (auto-scaled when patch_frames != 8 if desired)
+        ref_ticks_range: Tuple[int, int] = (24, 36),  # 2.0 - 3.1 s reference speaker prompt (when sliced)
         deterministic_eval: bool = False,
         mel_clip: float = 5.0,
+        patch_frames: int = 8,
+        full_ref_utterance: bool = False,
+        max_ref_sec: float = 4.8,
     ):
         self.items = items
         self.vocos_dir = vocos_dir
@@ -193,15 +196,25 @@ class P0TTSDataset(Dataset):
         self.ref_ticks_range = ref_ticks_range
         self.deterministic_eval = deterministic_eval
         self.mel_clip = mel_clip
+        self.patch_frames = int(patch_frames)
+        self.full_ref_utterance = bool(full_ref_utterance)
+        self.max_ref_ticks = max(16, int(round(max_ref_sec * 24_000 / (256 * self.patch_frames))))
         self._helper: Optional[VocosMelHelper] = None
 
         self.spk_to_indices: Dict[str, List[int]] = {}
+        self.spk_short_indices: Dict[str, List[int]] = {}
+        # 24 kHz 16-bit mono WAV ~ 48,000 bytes/s -> [1.2s, 4.5s] complete utterances for exact Ref_Text alignment
+        lo_bytes, hi_bytes = int(1.2 * 48_000), int(4.5 * 48_000)
         for idx, it in enumerate(items):
             self.spk_to_indices.setdefault(it.speaker_id, []).append(idx)
+            if lo_bytes <= it.byte_size <= hi_bytes:
+                self.spk_short_indices.setdefault(it.speaker_id, []).append(idx)
 
     def _get_helper(self) -> VocosMelHelper:
         if self._helper is None:
-            self._helper = VocosMelHelper(self.vocos_dir, device=torch.device("cpu"))
+            self._helper = VocosMelHelper(
+                self.vocos_dir, device=torch.device("cpu"), patch_frames=self.patch_frames
+            )
         return self._helper
 
     def _load_norm_patches_with_flag(self, wav_path: str, max_ticks: int) -> Tuple[np.ndarray, bool]:
@@ -225,25 +238,52 @@ class P0TTSDataset(Dataset):
         it = self.items[idx]
         target_mel, was_truncated = self._load_norm_patches_with_flag(it.wav_path, max_ticks=self.max_target_ticks)
 
-        # Pick a different utterance from the same speaker for 2-3 s zero-shot timbre anchoring
+        # Pick a different utterance from the same speaker for zero-shot timbre anchoring
         same_spk = self.spk_to_indices[it.speaker_id]
         others = [j for j in same_spk if j != idx]
-        if self.deterministic_eval:
-            ref_idx = others[idx % len(others)] if others else idx
-            ref_len = 32  # ~2.73 s fixed reference during eval
-        else:
-            ref_idx = random.choice(others) if others else idx
-            ref_len = random.randint(self.ref_ticks_range[0], self.ref_ticks_range[1])
+        ref_truncated = False
 
-        ref_full = self._load_norm_patches(self.items[ref_idx].wav_path, max_ticks=120)
-        if ref_full.shape[0] > ref_len:
-            start = 0 if self.deterministic_eval else random.randint(0, ref_full.shape[0] - ref_len)
-            ref_mel = ref_full[start : start + ref_len]
+        if self.full_ref_utterance:
+            short_others = [j for j in self.spk_short_indices.get(it.speaker_id, []) if j != idx]
+            pool = short_others if short_others else others
+            if not pool:
+                ref_idx = idx
+            elif self.deterministic_eval:
+                if short_others:
+                    ref_idx = short_others[idx % len(short_others)]
+                else:
+                    ref_idx = min(others, key=lambda j: self.items[j].byte_size)
+            else:
+                if short_others:
+                    ref_idx = random.choice(short_others)
+                else:
+                    sorted_o = sorted(others, key=lambda j: self.items[j].byte_size)[:4]
+                    ref_idx = random.choice(sorted_o)
+            ref_mel, ref_truncated = self._load_norm_patches_with_flag(
+                self.items[ref_idx].wav_path, max_ticks=self.max_ref_ticks
+            )
         else:
-            ref_mel = ref_full
+            scale = max(1, 8 // self.patch_frames)
+            if self.deterministic_eval:
+                ref_idx = others[idx % len(others)] if others else idx
+                ref_len = 32 * scale  # ~2.73 s fixed reference during eval
+            else:
+                ref_idx = random.choice(others) if others else idx
+                ref_len = random.randint(self.ref_ticks_range[0] * scale, self.ref_ticks_range[1] * scale)
 
+            ref_full = self._load_norm_patches(self.items[ref_idx].wav_path, max_ticks=120 * scale)
+            if ref_full.shape[0] > ref_len:
+                start = 0 if self.deterministic_eval else random.randint(0, ref_full.shape[0] - ref_len)
+                ref_mel = ref_full[start : start + ref_len]
+            else:
+                ref_mel = ref_full
+
+        ref_text = self.items[ref_idx].text
         return {
             "ref_mel": torch.from_numpy(ref_mel),
+            "ref_text": ref_text,
+            "norm_ref_text": normalize_english_text(ref_text),
+            "ref_truncated": ref_truncated,
             "target_mel": torch.from_numpy(target_mel),
             "is_truncated": was_truncated,
             "text": it.text,
@@ -277,6 +317,8 @@ def collate_p0_tts(batch: List[Dict[str, object]]) -> Dict[str, object]:
     return {
         "ref_mel": ref_mel,
         "ref_lens": torch.tensor(ref_lens, dtype=torch.long),
+        "ref_texts": [str(b.get("ref_text", "")) for b in batch],
+        "ref_truncated": torch.tensor([bool(b.get("ref_truncated", False)) for b in batch], dtype=torch.bool),
         "target_mel": target_mel,
         "target_lens": torch.tensor(tgt_lens, dtype=torch.long),
         "target_valid_mask": valid_mask,

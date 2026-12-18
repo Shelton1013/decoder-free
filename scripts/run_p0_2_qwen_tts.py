@@ -20,7 +20,7 @@ import random
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -122,28 +122,39 @@ def evaluate_tts(
     mvn_std = torch.from_numpy(mvn.std).to(device)
 
     indices = list(range(min(n_samples, len(eval_ds))))
+    pf = model.cfg.patch_frames
+    scale = 8.0 / float(pf)
+    min_t = max(5, int(round(5 * scale)))
     if model.cfg.head_type == "vae":
-        eval_modes: List[Tuple[str, int, float]] = [("steps_1", 1, 1.0)]
+        eval_modes: List[Tuple[str, int, float, float]] = [("steps_1", 1, 1.0, 0.8)]
+    elif model.cfg.head_type == "melle":
+        # Evaluate both stochastic Latent Sampling (temp=0.8) and mean decoding (temp=0.0, MELLE Table 4 ✦)
+        eval_modes = [("steps_1", 1, 1.0, 0.8), ("steps_1_mean", 1, 1.0, 0.0)]
     else:
-        eval_modes = [(f"steps_{ns}", ns, 1.0) for ns in step_list]
+        eval_modes = [(f"steps_{ns}", ns, 1.0, 1.0) for ns in step_list]
         if cfg_scale > 1.01:
-            eval_modes.append((f"steps_1_cfg{cfg_scale:g}", 1, cfg_scale))
+            eval_modes.append((f"steps_1_cfg{cfg_scale:g}", 1, cfg_scale, 1.0))
             if 2 in step_list:
-                eval_modes.append((f"steps_2_cfg{cfg_scale:g}", 2, cfg_scale))
+                eval_modes.append((f"steps_2_cfg{cfg_scale:g}", 2, cfg_scale, 1.0))
 
     results: Dict[str, object] = {}
 
-    for mode_key, ns, cs in eval_modes:
+    for mode_key, ns, cs, smp_temp in eval_modes:
         refs, wavs_np, jump_ratios, tick_ms, gen_ticks = [], [], [], [], []
         for rank_i, idx in enumerate(indices):
             sample = eval_ds[idx]
             ref_mel = sample["ref_mel"].to(device)
+            norm_t = str(sample["norm_text"])
+            max_t = min(int(round(220 * scale)), max(int(round(35 * scale)), len(norm_t) * int(round(4 * scale))))
             mel_norm, st = model.synthesize_mel(
                 text=str(sample["text"]),
                 ref_mel=ref_mel,
                 n_steps=ns,
-                max_ticks=220,
+                max_ticks=max_t,
+                min_ticks=min_t,
+                temp=smp_temp,
                 cfg_scale=cs,
+                ref_text=str(sample.get("ref_text", "")),
             )
             mel_raw = mel_norm * mvn_std + mvn_mean
             wav_t = vocos.patches_to_wav(mel_raw).cpu().numpy()
@@ -181,14 +192,23 @@ def main() -> None:
     parser.add_argument("--vocos-dir", type=str, default="/home/pxieaf/home2/jepa_duplex_data/vocos_24khz")
     parser.add_argument("--whisper-dir", type=str, default="/home/pxieaf/home2/hf_cache/hub/models--openai--whisper-large-v3/snapshots")
     parser.add_argument("--out-dir", type=str, required=True)
-    parser.add_argument("--head-type", choices=["vae", "mlp_mf", "temporal_mf"], required=True)
+    parser.add_argument("--head-type", choices=["vae", "melle", "mlp_mf", "temporal_mf"], required=True)
+    parser.add_argument("--patch-frames", type=int, default=8, help="Time reduction factor r (2 for Mel-LLM/MELLE, 8 for MeanFlow)")
+    parser.add_argument("--max-target-sec", type=float, default=14.0, help="Max target utterance seconds during training")
     parser.add_argument("--epochs", type=int, default=12)
     parser.add_argument("--max-steps", type=int, default=0)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--lr-head", type=float, default=5e-4)
     parser.add_argument("--lr-lora", type=float, default=2e-4)
-    parser.add_argument("--prompt-order", choices=["text_first", "ref_first"], default="ref_first")
+    parser.add_argument("--prompt-order", choices=["text_first", "ref_first", "melle_icl"], default="ref_first")
+    parser.add_argument("--prenet-dropout", type=float, default=0.0, help="0.5 for MELLE/Mel-LLM Pre-Net dropout (train & inference)")
+    parser.add_argument("--melle-dropout", type=float, default=0.5)
+    parser.add_argument("--melle-kl-weight", type=float, default=0.05)
+    parser.add_argument("--melle-kl-warmup-steps", type=int, default=400)
+    parser.add_argument("--melle-flux-weight", type=float, default=0.5)
+    parser.add_argument("--melle-icl-prob", type=float, default=0.75)
+    parser.add_argument("--lambda-asr", type=float, default=0.0, help="Shared-backbone Mel->Text alignment weight")
     parser.add_argument("--ar-input-mode", choices=["full", "haar_coarse"], default="full")
     parser.add_argument("--history-noise", type=float, default=0.08)
     parser.add_argument("--span-mask-prob", type=float, default=0.0)
@@ -216,6 +236,8 @@ def main() -> None:
 
     set_seed(args.seed)
     os.makedirs(args.out_dir, exist_ok=True)
+    with open(os.path.join(args.out_dir, "config.json"), "w", encoding="utf-8") as cf:
+        json.dump(vars(args), cf, indent=2)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     train_items = load_libritts_r_manifest(args.data_root, "train-clean-100")
@@ -233,8 +255,17 @@ def main() -> None:
     horizons_tuple = tuple(int(x.strip()) for x in args.jepa_horizons.split(",") if x.strip())
     cfg = QwenTTSConfig(
         model_path=args.model_path,
+        patch_frames=args.patch_frames,
         head_type=args.head_type,
         prompt_order=args.prompt_order,
+        prenet_layers=3 if args.head_type == "melle" else 2,
+        prenet_dropout=args.prenet_dropout,
+        melle_dropout=args.melle_dropout,
+        melle_kl_weight=args.melle_kl_weight,
+        melle_kl_warmup_steps=args.melle_kl_warmup_steps,
+        melle_flux_weight=args.melle_flux_weight,
+        melle_icl_prob=args.melle_icl_prob,
+        lambda_asr=args.lambda_asr,
         ar_input_mode=args.ar_input_mode,
         history_noise_std=args.history_noise,
         history_span_mask_prob=args.span_mask_prob,
@@ -255,7 +286,7 @@ def main() -> None:
         jepa_warmup_steps=args.jepa_warmup_steps,
     )
     model = QwenCodecFreeTTSModel(cfg).to(device)
-    vocos = VocosMelHelper(args.vocos_dir, device=device)
+    vocos = VocosMelHelper(args.vocos_dir, device=device, patch_frames=args.patch_frames)
 
     whisper_snap = None
     if os.path.isdir(args.whisper_dir):
@@ -265,11 +296,41 @@ def main() -> None:
     whisper_eval = WhisperEvaluator(whisper_snap, device=device) if whisper_snap else None
 
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"[P0-2:{args.head_type}] trainable={n_train/1e6:.2f}M on {device} | whisper={whisper_snap}", flush=True)
+    print(
+        f"[P0-2:{args.head_type}] pf={args.patch_frames} trainable={n_train/1e6:.2f}M on {device} | whisper={whisper_snap}",
+        flush=True,
+    )
 
-    train_ds = P0TTSDataset(train_items, args.vocos_dir, mvn, deterministic_eval=False)
-    dev_ds = P0TTSDataset(dev_items, args.vocos_dir, mvn, deterministic_eval=True)
-    test_ds = P0TTSDataset(test_items, args.vocos_dir, mvn, deterministic_eval=True)
+    max_train_ticks = max(60, int(round(args.max_target_sec * 24_000 / (256 * args.patch_frames))))
+    max_eval_ticks = max(120, int(round(20.5 * 24_000 / (256 * args.patch_frames))))
+    use_full_ref = args.prompt_order == "melle_icl"
+    train_ds = P0TTSDataset(
+        train_items,
+        args.vocos_dir,
+        mvn,
+        max_target_ticks=max_train_ticks,
+        deterministic_eval=False,
+        patch_frames=args.patch_frames,
+        full_ref_utterance=use_full_ref,
+    )
+    dev_ds = P0TTSDataset(
+        dev_items,
+        args.vocos_dir,
+        mvn,
+        max_target_ticks=max_eval_ticks,
+        deterministic_eval=True,
+        patch_frames=args.patch_frames,
+        full_ref_utterance=use_full_ref,
+    )
+    test_ds = P0TTSDataset(
+        test_items,
+        args.vocos_dir,
+        mvn,
+        max_target_ticks=max_eval_ticks,
+        deterministic_eval=True,
+        patch_frames=args.patch_frames,
+        full_ref_utterance=use_full_ref,
+    )
 
     sampler = LengthBucketBatchSampler(
         lengths=[it.byte_size for it in train_items],
@@ -307,7 +368,7 @@ def main() -> None:
         )
         model.train()
         opt.zero_grad(set_to_none=True)
-        a_sp = a_spec = a_stop = a_kl = a_ctc = a_ctcb = a_mctc = a_mctcb = a_jepa = a_cos = a_std = 0.0
+        a_sp = a_spec = a_stop = a_kl = a_asr = a_ctc = a_ctcb = a_mctc = a_mctcb = a_jepa = a_cos = a_std = 0.0
         mc = 0
 
         for batch in loader:
@@ -319,17 +380,41 @@ def main() -> None:
             else:
                 jepa_scale = 0.0
 
+            kl_scale = min(1.0, float(opt_step) / float(max(1, args.melle_kl_warmup_steps)))
+            tgt_mel_d = batch["target_mel"].to(device, non_blocking=True)
+            tgt_lens_d = batch["target_lens"].to(device, non_blocking=True)
+            tgt_trunc_d = batch["target_truncated"].to(device, non_blocking=True)
+
             out = model.forward_train(
                 texts=batch["texts"],
                 ref_mel=batch["ref_mel"].to(device, non_blocking=True),
                 ref_lens=batch["ref_lens"].to(device, non_blocking=True),
-                target_mel=batch["target_mel"].to(device, non_blocking=True),
-                target_lens=batch["target_lens"].to(device, non_blocking=True),
+                target_mel=tgt_mel_d,
+                target_lens=tgt_lens_d,
                 target_valid_mask=batch["target_valid_mask"].to(device, non_blocking=True),
-                target_truncated=batch["target_truncated"].to(device, non_blocking=True),
+                target_truncated=tgt_trunc_d,
+                ref_texts=batch.get("ref_texts"),
+                ref_truncated=batch["ref_truncated"].to(device, non_blocking=True) if "ref_truncated" in batch else None,
                 jepa_weight_scale=jepa_scale,
+                kl_scale=kl_scale,
             )
             (out["loss_total"] / float(args.grad_accum)).backward()
+
+            # Separate backward for shared-backbone Mel->Text ASR alignment (0 extra peak VRAM!)
+            if args.lambda_asr > 0.0:
+                do_asr_micro = (args.grad_accum < 2) or (mc % 2 == 0)
+                if do_asr_micro:
+                    asr_loss = model.compute_asr_loss(
+                        target_mel=tgt_mel_d,
+                        target_lens=tgt_lens_d,
+                        texts=batch["texts"],
+                        target_truncated=tgt_trunc_d,
+                    )
+                    if asr_loss is not None and torch.isfinite(asr_loss):
+                        asr_mult = 2.0 if args.grad_accum >= 2 else 1.0
+                        (args.lambda_asr * asr_mult * asr_loss / float(args.grad_accum)).backward()
+                        a_asr += float(asr_loss.item()) * asr_mult
+
             a_sp += float(out["loss_speech"].item())
             a_spec += float(out["loss_spectral"].item())
             a_stop += float(out["loss_stop"].item())
@@ -356,6 +441,7 @@ def main() -> None:
                     rec = {
                         "type": "train",
                         "head_type": args.head_type,
+                        "patch_frames": args.patch_frames,
                         "ar_input_mode": args.ar_input_mode,
                         "enable_ctc": args.enable_ctc,
                         "enable_jepa": args.enable_jepa,
@@ -366,6 +452,7 @@ def main() -> None:
                         "loss_spectral": round(a_spec / mc, 4),
                         "loss_stop": round(a_stop / mc, 4),
                         "loss_kl": round(a_kl / mc, 4),
+                        "loss_asr": round(a_asr / mc, 4),
                         "loss_ctc": round(a_ctc / mc, 4),
                         "ctc_nonblank": round(a_ctcb / mc, 4),
                         "loss_mel_ctc": round(a_mctc / mc, 4),
@@ -380,7 +467,7 @@ def main() -> None:
                     print(json.dumps(rec), flush=True)
                     with metrics_file.open("a", encoding="utf-8") as mf:
                         mf.write(json.dumps(rec) + "\n")
-                a_sp = a_spec = a_stop = a_kl = a_ctc = a_ctcb = a_mctc = a_mctcb = a_jepa = a_cos = a_std = 0.0
+                a_sp = a_spec = a_stop = a_kl = a_asr = a_ctc = a_ctcb = a_mctc = a_mctcb = a_jepa = a_cos = a_std = 0.0
                 mc = 0
 
                 if args.max_steps > 0 and opt_step >= args.max_steps:
