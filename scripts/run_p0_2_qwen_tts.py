@@ -198,7 +198,13 @@ def main() -> None:
     parser.add_argument("--enable-ctc", action="store_true", help="Enable training-only Character-CTC alignment head")
     parser.add_argument("--lambda-ctc", type=float, default=0.5)
     parser.add_argument("--ctc-upsample", type=int, default=4)
+    parser.add_argument("--mel-ctc-ear-ckpt", type=str, default="", help="Path to frozen MelCTCEar checkpoint for serial 1-step Mel-CTC")
+    parser.add_argument("--lambda-mel-ctc", type=float, default=0.5)
+    parser.add_argument("--learnable-mask-embed", action="store_true")
+    parser.add_argument("--lookback-drop-prob", type=float, default=0.0)
     parser.add_argument("--enable-jepa", action="store_true", help="Enable training-only System-Side Clean-Target Causal JEPA")
+    parser.add_argument("--jepa-layer", type=int, default=-1, help="Tap layer (-1 = 2/3 depth automatically)")
+    parser.add_argument("--jepa-ema-decay", type=float, default=0.996)
     parser.add_argument("--jepa-horizons", type=str, default="0,1,2,3")
     parser.add_argument("--lambda-jepa", type=float, default=0.2)
     parser.add_argument("--jepa-warmup-steps", type=int, default=200)
@@ -237,7 +243,13 @@ def main() -> None:
         enable_ctc=args.enable_ctc,
         lambda_ctc=args.lambda_ctc,
         ctc_upsample=args.ctc_upsample,
+        mel_ctc_ear_ckpt=args.mel_ctc_ear_ckpt,
+        lambda_mel_ctc=args.lambda_mel_ctc,
+        use_learnable_mask_embed=args.learnable_mask_embed,
+        lookback_drop_prob=args.lookback_drop_prob,
         enable_jepa=args.enable_jepa,
+        jepa_layer=args.jepa_layer,
+        jepa_ema_decay=args.jepa_ema_decay,
         jepa_horizons=horizons_tuple,
         lambda_jepa=args.lambda_jepa,
         jepa_warmup_steps=args.jepa_warmup_steps,
@@ -295,7 +307,7 @@ def main() -> None:
         )
         model.train()
         opt.zero_grad(set_to_none=True)
-        a_sp = a_spec = a_stop = a_kl = a_ctc = a_ctcb = a_jepa = a_cos = a_std = 0.0
+        a_sp = a_spec = a_stop = a_kl = a_ctc = a_ctcb = a_mctc = a_mctcb = a_jepa = a_cos = a_std = 0.0
         mc = 0
 
         for batch in loader:
@@ -324,6 +336,8 @@ def main() -> None:
             a_kl += float(out["loss_kl"].item())
             a_ctc += float(out["loss_ctc"].item())
             a_ctcb += float(out["ctc_nonblank"].item())
+            a_mctc += float(out["loss_mel_ctc"].item())
+            a_mctcb += float(out["mel_ctc_nonblank"].item())
             a_jepa += float(out["loss_jepa"].item())
             a_cos += float(out["jepa_cos"].item())
             a_std += float(out["jepa_std"].item())
@@ -354,6 +368,8 @@ def main() -> None:
                         "loss_kl": round(a_kl / mc, 4),
                         "loss_ctc": round(a_ctc / mc, 4),
                         "ctc_nonblank": round(a_ctcb / mc, 4),
+                        "loss_mel_ctc": round(a_mctc / mc, 4),
+                        "mel_ctc_nonblank": round(a_mctcb / mc, 4),
                         "loss_jepa": round(a_jepa / mc, 4),
                         "jepa_cos": round(a_cos / mc, 4),
                         "jepa_std": round(a_std / mc, 4),
@@ -364,7 +380,7 @@ def main() -> None:
                     print(json.dumps(rec), flush=True)
                     with metrics_file.open("a", encoding="utf-8") as mf:
                         mf.write(json.dumps(rec) + "\n")
-                a_sp = a_spec = a_stop = a_kl = a_ctc = a_ctcb = a_jepa = a_cos = a_std = 0.0
+                a_sp = a_spec = a_stop = a_kl = a_ctc = a_ctcb = a_mctc = a_mctcb = a_jepa = a_cos = a_std = 0.0
                 mc = 0
 
                 if args.max_steps > 0 and opt_step >= args.max_steps:

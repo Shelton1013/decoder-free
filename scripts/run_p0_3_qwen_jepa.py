@@ -160,6 +160,7 @@ def main() -> None:
     parser.add_argument("--lora-alpha", type=int, default=128)
     parser.add_argument("--lambda-aux", type=float, default=0.5)
     parser.add_argument("--aux-warmup-steps", type=int, default=200)
+    parser.add_argument("--aux-cosine-decay", action="store_true", help="Cosine-anneal aux loss weight in second half")
     parser.add_argument("--noise-start-epoch", type=int, default=3, help="Clean-only epochs before enabling MUSAN")
     parser.add_argument("--p-noise", type=float, default=0.5)
     parser.add_argument("--snr-min", type=float, default=0.0)
@@ -295,11 +296,13 @@ def main() -> None:
             micro_count = 0
 
             for batch in train_loader:
-                aux_scale = (
-                    min(1.0, float(opt_step + 1) / float(max(1, args.aux_warmup_steps)))
-                    if args.aux_mode != "none"
-                    else 0.0
-                )
+                if args.aux_mode != "none":
+                    aux_scale = min(1.0, float(opt_step + 1) / float(max(1, args.aux_warmup_steps)))
+                    if args.aux_cosine_decay and opt_step > total_opt_steps // 2:
+                        prog = float(opt_step - total_opt_steps // 2) / float(max(1, total_opt_steps - total_opt_steps // 2))
+                        aux_scale *= 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+                else:
+                    aux_scale = 0.0
                 out = model.forward_train(
                     user_mel=batch["user_mel"].to(device, non_blocking=True),
                     clean_mel=batch["clean_mel"].to(device, non_blocking=True),
