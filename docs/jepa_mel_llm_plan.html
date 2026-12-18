@@ -1,0 +1,1441 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mel-LLM + Causal JEPA · 论文级全景架构与三方案对照方案</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    :root {
+      --background: #f8fafc;
+      --content: #f1f5f9;
+      --card: #ffffff;
+      --card-border: #cbd5e1;
+      --border: #e2e8f0;
+      --foreground: #0f172a;
+      --muted-foreground: #475569;
+      --code-foreground: #0369a1;
+      --primary: #2563eb;
+      --primary-foreground: #ffffff;
+      --secondary: #e2e8f0;
+      --secondary-foreground: #1e293b;
+      --success: #059669;
+      --warning: #d97706;
+      --error: #dc2626;
+      --chart-1: #2563eb;
+      --chart-2: #0891b2;
+      --chart-3: #059669;
+      --chart-4: #7c3aed;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --background: #0b1120;
+        --content: #111827;
+        --card: #161f32;
+        --card-border: #334155;
+        --border: #1e293b;
+        --foreground: #f1f5f9;
+        --muted-foreground: #94a3b8;
+        --code-foreground: #38bdf8;
+        --primary: #3b82f6;
+        --primary-foreground: #ffffff;
+        --secondary: #1e293b;
+        --secondary-foreground: #e2e8f0;
+        --success: #10b981;
+        --warning: #f59e0b;
+        --error: #f87171;
+        --chart-1: #60a5fa;
+        --chart-2: #22d3ee;
+        --chart-3: #34d399;
+        --chart-4: #a78bfa;
+      }
+    }
+  </style>
+  <style>
+    .paper-figure {
+      background: var(--card);
+      border: 1px solid var(--card-border);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .paper-svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", Helvetica, Arial, sans-serif;
+    }
+    .svg-sec-title {
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      fill: var(--foreground);
+    }
+    .svg-box-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      fill: var(--foreground);
+    }
+    .svg-box-sub {
+      font-size: 12px;
+      font-weight: 400;
+      fill: var(--muted-foreground);
+    }
+    .svg-math {
+      font-family: Georgia, "Times New Roman", "STIX Two Text", serif;
+      font-style: italic;
+      font-size: 12.5px;
+      fill: var(--foreground);
+    }
+    .svg-math-bold {
+      font-family: Georgia, "Times New Roman", "STIX Two Text", serif;
+      font-style: italic;
+      font-weight: 700;
+      font-size: 13px;
+      fill: var(--foreground);
+    }
+    .svg-mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      fill: var(--muted-foreground);
+    }
+    .svg-pill-txt {
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .svg-badge-txt {
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .train-only-group {
+      transition: opacity 0.25s ease;
+    }
+    .train-only-pruned {
+      opacity: 0.20;
+    }
+    .pruned-stamp {
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.25s ease;
+    }
+    .pruned-stamp.visible {
+      opacity: 1;
+    }
+    .track-dimmed {
+      opacity: 0.26;
+      transition: opacity 0.22s ease;
+    }
+    .track-active {
+      opacity: 1;
+      transition: opacity 0.22s ease;
+    }
+    .paper-caption {
+      font-family: Georgia, "Times New Roman", "PingFang SC", "Noto Sans SC", serif;
+      line-height: 1.65;
+    }
+    @media print {
+      .no-print { display: none !important; }
+      body { padding: 0 !important; }
+      .paper-figure { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-4 sm:p-6">
+  <div class="max-w-7xl mx-auto space-y-5 min-w-0">
+
+    <!-- ==================== HEADER ==================== -->
+    <header class="bg-[var(--card)] border border-[var(--card-border)] rounded-xl p-4 sm:p-6 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="px-2.5 py-1 rounded-full text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)]">
+            Academic Architecture Blueprint · 三方案严格单变量对照
+          </span>
+          <span class="px-2.5 py-1 rounded-full text-xs font-medium bg-[var(--content)] text-[var(--foreground)] border border-[var(--border)]">
+            0 外部 Encoder · 0 神经 Codec · 推理态 0 额外参数与延迟
+          </span>
+        </div>
+        <span class="text-xs font-mono text-[var(--muted-foreground)]">
+          Fleet: 10 × RTX A6000 (48GB) · Commit 920b857
+        </span>
+      </div>
+
+      <h1 class="text-lg sm:text-2xl font-bold tracking-tight">
+        Encoder-Free &amp; Codec-Free Speech-LLM with Training-Only Causal JEPA（全景管线与三方案学术架构图）
+      </h1>
+
+      <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+        <strong class="text-[var(--foreground)]">统一科学实验设计：</strong>
+        以原版 <code class="text-[var(--code-foreground)]">Mel-LLM (arXiv:2606.10231) / MELLE (arXiv:2407.08551)</code> 为固定基准框架（理解侧复用原生 <code class="text-[var(--code-foreground)]">lm_head</code>，生成侧复用原版 <code class="text-[var(--code-foreground)]">r=2 Latent Sampling + 5-Layer Conv1D Post-Net</code>），在推理期完全保持 100% 相同计算图的前提下，系统对比三种训练态隐式编码器监督范式：
+        <strong class="text-[var(--foreground)]">(a) Pure Mel-LLM 基线</strong>、
+        <strong class="text-[var(--primary)]">(b) 浅中层抽头外置 MLP JEPA</strong>、以及
+        <strong class="text-[var(--chart-4)]">(c) 高层 LLM 自预测 JEPA（Upper-LLM-as-JEPA-Predictor）</strong>。
+      </p>
+
+      <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
+        <div class="bg-[var(--content)] border border-[var(--border)] rounded-lg p-3">
+          <div class="text-xs text-[var(--muted-foreground)]">三方案推理期开销</div>
+          <div class="text-base sm:text-lg font-bold font-mono text-[var(--success)] mt-0.5">+0 Params / +0 ms</div>
+          <div class="text-xs text-[var(--muted-foreground)] mt-0.5">导出权重 100% 剥离 JEPA 与 EMA</div>
+        </div>
+        <div class="bg-[var(--content)] border border-[var(--border)] rounded-lg p-3">
+          <div class="text-xs text-[var(--muted-foreground)]">三路核心对照实验</div>
+          <div class="text-base sm:text-lg font-bold font-mono text-[var(--primary)] mt-0.5">None / MLP / Upper</div>
+          <div class="text-xs text-[var(--muted-foreground)] mt-0.5">覆盖 0.5B &amp; 1.7B × ASR &amp; TTS</div>
+        </div>
+        <div class="bg-[var(--content)] border border-[var(--border)] rounded-lg p-3">
+          <div class="text-xs text-[var(--muted-foreground)]">已实证文本依赖增益</div>
+          <div class="text-base sm:text-lg font-bold font-mono text-[var(--chart-4)] mt-0.5">6.2× (R_text +8.13%)</div>
+          <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Causal JEPA 抑制声学局部捷径</div>
+        </div>
+        <div class="bg-[var(--content)] border border-[var(--border)] rounded-lg p-3">
+          <div class="text-xs text-[var(--muted-foreground)]">10 卡算力执行状态</div>
+          <div class="text-base sm:text-lg font-bold font-mono text-[var(--warning)] mt-0.5">10 / 10 GPUs Live</div>
+          <div class="text-xs text-[var(--muted-foreground)] mt-0.5">三方案 10 卡全线齐跑中</div>
+        </div>
+      </div>
+    </header>
+
+    <!-- ==================== NAVIGATION TABS ==================== -->
+    <nav class="no-print flex items-center gap-1.5 overflow-x-auto whitespace-nowrap pb-1 border-b border-[var(--border)]" role="tablist">
+      <button onclick="switchTab('figures')" id="tab-btn-figures" class="tab-btn px-3.5 py-2 rounded-lg text-xs sm:text-sm font-semibold bg-[var(--primary)] text-[var(--primary-foreground)] transition">
+        1. 论文级管线与三方案图谱 (Figures 1–3)
+      </button>
+      <button onclick="switchTab('comparison')" id="tab-btn-comparison" class="tab-btn px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium bg-[var(--card)] text-[var(--muted-foreground)] border border-[var(--border)] hover:text-[var(--foreground)] transition">
+        2. 三方案机理对比与研究问题
+      </button>
+      <button onclick="switchTab('melle_math')" id="tab-btn-melle_math" class="tab-btn px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium bg-[var(--card)] text-[var(--muted-foreground)] border border-[var(--border)] hover:text-[var(--foreground)] transition">
+        3. Mel-LLM 严格对齐与精确目标函数
+      </button>
+      <button onclick="switchTab('plan')" id="tab-btn-plan" class="tab-btn px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium bg-[var(--card)] text-[var(--muted-foreground)] border border-[var(--border)] hover:text-[var(--foreground)] transition">
+        4. 10卡三方案实验矩阵与路线图
+      </button>
+      <button onclick="switchTab('findings')" id="tab-btn-findings" class="tab-btn px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium bg-[var(--card)] text-[var(--muted-foreground)] border border-[var(--border)] hover:text-[var(--foreground)] transition">
+        5. 已锁定实证结论与三维诊断
+      </button>
+    </nav>
+
+    <!-- ========================================================================= -->
+    <!-- TAB 1: PUBLICATION-GRADE ACADEMIC PAPER FIGURES (FIGURES 1, 2, 3)         -->
+    <!-- ========================================================================= -->
+    <section id="tab-figures" class="tab-panel space-y-6">
+
+      <!-- ==================== FIGURE 1: COMPLETE END-TO-END PIPELINE ==================== -->
+      <figure class="paper-figure">
+        <!-- Figure Toolbar -->
+        <div class="no-print flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-[var(--border)] bg-[var(--content)]">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="px-2 py-0.5 rounded text-xs font-bold bg-[var(--primary)] text-[var(--primary-foreground)]">Figure 1</span>
+            <span class="text-xs sm:text-sm font-bold">端到端统一架构全景管线（ASR / Spoken QA 理解流 + Zero-Shot Mel-LLM TTS 生成流）</span>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <!-- Track Filter -->
+            <div class="inline-flex rounded-lg border border-[var(--border)] bg-[var(--card)] p-0.5 text-xs">
+              <button id="f1-track-both" onclick="setFig1Track('both')" class="px-2.5 py-1 rounded-md font-semibold bg-[var(--primary)] text-[var(--primary-foreground)]">双向全景</button>
+              <button id="f1-track-asr" onclick="setFig1Track('asr')" class="px-2.5 py-1 rounded-md font-medium text-[var(--muted-foreground)]">仅突出 ASR/QA</button>
+              <button id="f1-track-tts" onclick="setFig1Track('tts')" class="px-2.5 py-1 rounded-md font-medium text-[var(--muted-foreground)]">仅突出 TTS</button>
+            </div>
+            <!-- Stage Toggle -->
+            <div class="inline-flex rounded-lg border border-[var(--border)] bg-[var(--card)] p-0.5 text-xs">
+              <button id="f1-stage-train" onclick="setFig1Stage('train')" class="px-2.5 py-1 rounded-md font-semibold bg-[var(--primary)] text-[var(--primary-foreground)]">训练态</button>
+              <button id="f1-stage-infer" onclick="setFig1Stage('infer')" class="px-2.5 py-1 rounded-md font-medium text-[var(--muted-foreground)]">推理态 (0 额外开销)</button>
+            </div>
+            <button onclick="downloadSVG('svg-fig1', 'fig1_unified_pipeline.svg')" class="px-2.5 py-1 rounded-lg text-xs font-medium bg-[var(--card)] border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] transition">
+              导出 SVG
+            </button>
+          </div>
+        </div>
+
+        <!-- Legend Bar -->
+        <div class="flex flex-wrap items-center gap-x-5 gap-y-1.5 px-4 py-2 border-b border-[var(--border)] text-xs text-[var(--muted-foreground)] bg-[var(--card)]">
+          <span class="inline-flex items-center gap-1.5"><svg width="24" height="10"><line x1="0" y1="5" x2="18" y2="5" stroke="var(--foreground)" stroke-width="1.8"/><polygon points="18,2 24,5 18,8" fill="var(--foreground)"/></svg> 前向数据流 (Forward)</span>
+          <span class="inline-flex items-center gap-1.5"><svg width="24" height="10"><line x1="0" y1="5" x2="18" y2="5" stroke="var(--primary)" stroke-width="1.8"/><polygon points="18,2 24,5 18,8" fill="var(--primary)"/></svg> 方案 B 浅中层抽头 (h_mid)</span>
+          <span class="inline-flex items-center gap-1.5"><svg width="24" height="10"><line x1="0" y1="5" x2="18" y2="5" stroke="var(--chart-4)" stroke-width="1.8"/><polygon points="18,2 24,5 18,8" fill="var(--chart-4)"/></svg> 方案 C 顶层自预测抽头 (h_top)</span>
+          <span class="inline-flex items-center gap-1.5"><svg width="24" height="10"><line x1="0" y1="5" x2="18" y2="5" stroke="var(--warning)" stroke-width="1.6" stroke-dasharray="4 2.5"/><polygon points="18,2 24,5 18,8" fill="var(--warning)"/></svg> 动量更新 EMA (τ=0.998)</span>
+          <span class="inline-flex items-center gap-1.5"><svg width="24" height="10"><line x1="0" y1="5" x2="18" y2="5" stroke="var(--error)" stroke-width="1.6" stroke-dasharray="5 2.5"/><polygon points="18,2 24,5 18,8" fill="var(--error)"/></svg> 梯度反传 (∇ Backprop)</span>
+          <span class="inline-flex items-center gap-1.5"><span class="inline-block w-4 h-3 border border-dashed border-[var(--muted-foreground)] rounded-sm"></span> 仅训练态存在（推理期 100% 删除）</span>
+        </div>
+
+        <!-- SVG Canvas -->
+        <div class="w-full overflow-x-auto p-3 sm:p-4 bg-[var(--card)]">
+          <svg id="svg-fig1" class="paper-svg" viewBox="0 0 1200 638" xmlns="http://www.w3.org/2000/svg" style="min-width: 960px;">
+            <defs>
+              <marker id="arr-fg" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--foreground)"/>
+              </marker>
+              <marker id="arr-pri" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--primary)"/>
+              </marker>
+              <marker id="arr-c4" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--chart-4)"/>
+              </marker>
+              <marker id="arr-warn" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--warning)"/>
+              </marker>
+              <marker id="arr-err" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--error)"/>
+              </marker>
+              <marker id="arr-ok" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--success)"/>
+              </marker>
+            </defs>
+
+            <!-- Top Stage Band Headers -->
+            <rect x="14" y="10" width="268" height="28" rx="6" fill="var(--content)" stroke="var(--border)" stroke-width="1"/>
+            <text x="148" y="29" text-anchor="middle" class="svg-sec-title">Stage I · Encoder-Free Front-End</text>
+
+            <rect x="298" y="10" width="406" height="28" rx="6" fill="var(--content)" stroke="var(--border)" stroke-width="1"/>
+            <text x="501" y="29" text-anchor="middle" class="svg-sec-title">Stage II · Pretrained Qwen Backbone (All-Layer LoRA r=64)</text>
+
+            <rect x="720" y="10" width="466" height="28" rx="6" fill="var(--content)" stroke="var(--border)" stroke-width="1"/>
+            <text x="953" y="29" text-anchor="middle" class="svg-sec-title">Stage III · Fixed Verbatim Mel-LLM Task Heads (Controlled)</text>
+
+            <!-- Stage Outer Zone Subtle Frames -->
+            <rect x="14" y="46" width="268" height="352" rx="8" fill="none" stroke="var(--border)" stroke-width="1" stroke-dasharray="3 3"/>
+            <rect x="298" y="46" width="406" height="352" rx="8" fill="none" stroke="var(--border)" stroke-width="1" stroke-dasharray="3 3"/>
+            <rect x="720" y="46" width="466" height="352" rx="8" fill="none" stroke="var(--border)" stroke-width="1" stroke-dasharray="3 3"/>
+
+            <!-- ==================== ASR / QA TOP TRACK ==================== -->
+            <g id="f1-asr-input" class="track-active">
+              <rect x="24" y="56" width="248" height="154" rx="7" fill="var(--content)" fill-opacity="0.45" stroke="var(--border)" stroke-width="1"/>
+              <text x="34" y="75" class="svg-badge-txt" fill="var(--primary)">Track A · 理解任务 (ASR / Noisy / QA)</text>
+
+              <rect x="34" y="84" width="228" height="50" rx="6" fill="var(--card)" stroke="var(--border)" stroke-width="1.3"/>
+              <text x="148" y="104" text-anchor="middle" class="svg-box-title">16 kHz Audio + 50% MUSAN (0–20 dB)</text>
+              <text x="148" y="123" text-anchor="middle" class="svg-mono">80-Mel, r=8 (80ms) → [B, K, 8, 80]</text>
+
+              <line x1="148" y1="134" x2="148" y2="152" stroke="var(--foreground)" stroke-width="1.6" marker-end="url(#arr-fg)"/>
+
+              <rect x="34" y="154" width="228" height="46" rx="6" fill="var(--primary)" fill-opacity="0.10" stroke="var(--primary)" stroke-width="1.4"/>
+              <text x="148" y="173" text-anchor="middle" class="svg-box-title">Frame-wise 2L MLP (audio_proj)</text>
+              <text x="148" y="191" text-anchor="middle" class="svg-box-sub">LN + Scale · 0 Conv · [Prefix, Aud, Suf, Txt]</text>
+
+              <!-- Arrow Stage I -> Stage II (ASR) -->
+              <line x1="262" y1="177" x2="314" y2="177" stroke="var(--foreground)" stroke-width="1.8" marker-end="url(#arr-fg)"/>
+            </g>
+
+            <!-- ==================== TTS BOTTOM TRACK ==================== -->
+            <g id="f1-tts-input" class="track-active">
+              <rect x="24" y="220" width="248" height="168" rx="7" fill="var(--content)" fill-opacity="0.45" stroke="var(--border)" stroke-width="1"/>
+              <text x="34" y="239" class="svg-badge-txt" fill="var(--success)">Track B · 生成任务 (Zero-Shot Mel TTS)</text>
+
+              <rect x="34" y="248" width="228" height="56" rx="6" fill="var(--card)" stroke="var(--border)" stroke-width="1.3"/>
+              <text x="148" y="268" text-anchor="middle" class="svg-box-title">Full Ref_Text + Target_Text + Ref_Mel</text>
+              <text x="148" y="286" text-anchor="middle" class="svg-mono">24kHz 100-Mel, r=2 (21.3ms) [B,K,2,100]</text>
+              <text x="148" y="300" text-anchor="middle" class="svg-box-sub">In-Context: [Text, &lt;BOS&gt;, Ref, M̃_{&lt;k}]</text>
+
+              <line x1="148" y1="304" x2="148" y2="322" stroke="var(--foreground)" stroke-width="1.6" marker-end="url(#arr-fg)"/>
+
+              <rect x="34" y="324" width="228" height="54" rx="6" fill="var(--success)" fill-opacity="0.10" stroke="var(--success)" stroke-width="1.4"/>
+              <text x="148" y="344" text-anchor="middle" class="svg-box-title">3-Layer MelPreNet (p=0.5 Dropout)</text>
+              <text x="148" y="362" text-anchor="middle" class="svg-box-sub">Train &amp; AR Infer 双态开启 · 防局部拷贝</text>
+
+              <!-- Arrow Stage I -> Stage II (TTS) -->
+              <line x1="262" y1="351" x2="314" y2="351" stroke="var(--foreground)" stroke-width="1.8" marker-end="url(#arr-fg)"/>
+            </g>
+
+            <!-- ==================== STAGE II: SHARED QWEN BACKBONE ==================== -->
+            <!-- Lower-Mid Block (2/3 Depth) -->
+            <rect x="316" y="64" width="174" height="316" rx="8" fill="var(--primary)" fill-opacity="0.10" stroke="var(--primary)" stroke-width="1.8"/>
+            <rect x="316" y="64" width="174" height="30" rx="8" fill="var(--primary)" fill-opacity="0.18"/>
+            <text x="403" y="84" text-anchor="middle" class="svg-box-title" fill="var(--primary)">Lower-Mid (前 2/3 层)</text>
+
+            <text x="403" y="116" text-anchor="middle" class="svg-math-bold">L₀ … L_{k−1}</text>
+            <text x="403" y="138" text-anchor="middle" class="svg-mono">0.5B: L0..L15 (16L)</text>
+            <text x="403" y="156" text-anchor="middle" class="svg-mono">1.7B: L0..L18 (19L)</text>
+
+            <line x1="334" y1="174" x2="472" y2="174" stroke="var(--primary)" stroke-opacity="0.35" stroke-width="1"/>
+
+            <text x="403" y="198" text-anchor="middle" class="svg-box-title">隐式声学编码器</text>
+            <text x="403" y="216" text-anchor="middle" class="svg-box-sub">Implicit Acoustic</text>
+            <text x="403" y="233" text-anchor="middle" class="svg-box-sub">Context Encoder</text>
+
+            <rect x="332" y="252" width="142" height="44" rx="5" fill="var(--card)" stroke="var(--primary)" stroke-opacity="0.55" stroke-width="1"/>
+            <text x="403" y="270" text-anchor="middle" class="svg-box-sub">冻结基座 + LoRA</text>
+            <text x="403" y="288" text-anchor="middle" class="svg-mono">q,k,v,o,gate,up,down</text>
+
+            <rect x="332" y="308" width="142" height="58" rx="5" fill="var(--card)" stroke="var(--border)" stroke-width="1"/>
+            <text x="403" y="326" text-anchor="middle" class="svg-box-sub">JEPA 显式塑造：</text>
+            <text x="403" y="343" text-anchor="middle" class="svg-box-sub">去噪 / 抗曝光偏差</text>
+            <text x="403" y="359" text-anchor="middle" class="svg-box-sub">提取未来音素线索</text>
+
+            <!-- Mid Hidden Rail h_k^mid -->
+            <line x1="490" y1="222" x2="520" y2="222" stroke="var(--foreground)" stroke-width="2" marker-end="url(#arr-fg)"/>
+            <rect x="492" y="188" width="26" height="22" rx="4" fill="var(--card)" stroke="var(--primary)" stroke-width="1"/>
+            <text x="505" y="203" text-anchor="middle" class="svg-math" style="font-size:12px;">hᵐ</text>
+
+            <!-- Upper LLM Block (Top 1/3 Depth) -->
+            <rect x="522" y="64" width="170" height="316" rx="8" fill="var(--chart-4)" fill-opacity="0.10" stroke="var(--chart-4)" stroke-width="1.8"/>
+            <rect x="522" y="64" width="170" height="30" rx="8" fill="var(--chart-4)" fill-opacity="0.18"/>
+            <text x="607" y="84" text-anchor="middle" class="svg-box-title" fill="var(--chart-4)">Upper LLM (顶 1/3 层)</text>
+
+            <text x="607" y="116" text-anchor="middle" class="svg-math-bold">L_k … L_{N−1} + Norm</text>
+            <text x="607" y="138" text-anchor="middle" class="svg-mono">0.5B: L16..L23 (8L)</text>
+            <text x="607" y="156" text-anchor="middle" class="svg-mono">1.7B: L19..L27 (9L)</text>
+
+            <line x1="540" y1="174" x2="674" y2="174" stroke="var(--chart-4)" stroke-opacity="0.35" stroke-width="1"/>
+
+            <text x="607" y="198" text-anchor="middle" class="svg-box-title">跨模态对齐与推理</text>
+            <text x="607" y="216" text-anchor="middle" class="svg-box-sub">Cross-Modal Text↔Audio</text>
+            <text x="607" y="233" text-anchor="middle" class="svg-box-sub">Causal Self-Attention</text>
+
+            <rect x="536" y="252" width="142" height="54" rx="5" fill="var(--card)" stroke="var(--chart-4)" stroke-width="1.3"/>
+            <text x="607" y="270" text-anchor="middle" class="svg-box-title" fill="var(--chart-4)">方案 C 双重角色 ★</text>
+            <text x="607" y="287" text-anchor="middle" class="svg-box-sub">直接充当 JEPA 预测器</text>
+            <text x="607" y="301" text-anchor="middle" class="svg-box-sub">100% 权重留存至推理期</text>
+
+            <rect x="536" y="316" width="142" height="50" rx="5" fill="var(--card)" stroke="var(--border)" stroke-width="1"/>
+            <text x="607" y="336" text-anchor="middle" class="svg-box-sub">顶层表征输出</text>
+            <text x="607" y="355" text-anchor="middle" class="svg-mono">h_top ∈ [B, L, d]</text>
+
+            <!-- ==================== STAGE III: FIXED MEL-LLM TASK HEADS ==================== -->
+            <!-- Top Output Track: ASR / QA -->
+            <g id="f1-asr-output" class="track-active">
+              <path d="M 692 126 L 734 126" stroke="var(--foreground)" stroke-width="1.8" marker-end="url(#arr-fg)"/>
+
+              <rect x="736" y="56" width="440" height="122" rx="7" fill="var(--content)" fill-opacity="0.45" stroke="var(--border)" stroke-width="1"/>
+              <text x="748" y="75" class="svg-badge-txt" fill="var(--primary)">理解侧固定任务头（与 Mel-LLM 100% 一致）</text>
+
+              <rect x="748" y="86" width="204" height="80" rx="6" fill="var(--success)" fill-opacity="0.10" stroke="var(--success)" stroke-width="1.5"/>
+              <text x="850" y="108" text-anchor="middle" class="svg-box-title">Frozen LLM lm_head</text>
+              <text x="850" y="128" text-anchor="middle" class="svg-box-sub">Native Vocabulary Projection</text>
+              <text x="850" y="148" text-anchor="middle" class="svg-mono">Logits: [B, L_txt, |V|]</text>
+
+              <line x1="952" y1="126" x2="978" y2="126" stroke="var(--foreground)" stroke-width="1.6" marker-end="url(#arr-fg)"/>
+
+              <rect x="980" y="86" width="186" height="80" rx="6" fill="var(--card)" stroke="var(--error)" stroke-width="1.5"/>
+              <text x="1073" y="108" text-anchor="middle" class="svg-math-bold" fill="var(--error)">ℒ_text (Cross-Entropy)</text>
+              <text x="1073" y="128" text-anchor="middle" class="svg-box-sub">Clean / Other / 5dB / 0dB</text>
+              <text x="1073" y="148" text-anchor="middle" class="svg-box-sub">VoiceBench OpenBookQA</text>
+            </g>
+
+            <!-- Bottom Output Track: Zero-Shot TTS -->
+            <g id="f1-tts-output" class="track-active">
+              <path d="M 692 262 L 734 262" stroke="var(--foreground)" stroke-width="1.8" marker-end="url(#arr-fg)"/>
+
+              <rect x="736" y="190" width="440" height="198" rx="7" fill="var(--content)" fill-opacity="0.45" stroke="var(--border)" stroke-width="1"/>
+              <text x="748" y="209" class="svg-badge-txt" fill="var(--success)">生成侧固定任务头（原版 MELLE / Mel-LLM Latent Sampling）</text>
+
+              <rect x="748" y="218" width="222" height="104" rx="6" fill="var(--success)" fill-opacity="0.10" stroke="var(--success)" stroke-width="1.5"/>
+              <text x="859" y="238" text-anchor="middle" class="svg-box-title">TrueMELLEHead (No q(z|M))</text>
+              <text x="859" y="257" text-anchor="middle" class="svg-mono">LN(h_top) → (μ, log σ²) ∈ ℝ²⁰⁰</text>
+              <text x="859" y="276" text-anchor="middle" class="svg-box-sub">z = μ + σ⊙ε → z + MLP_res(z)</text>
+              <text x="859" y="295" text-anchor="middle" class="svg-box-sub">5-Layer Conv1D Post-Net (k=5)</text>
+              <text x="859" y="313" text-anchor="middle" class="svg-mono">m̂_final: [B, K, 2, 100]</text>
+
+              <line x1="970" y1="270" x2="990" y2="270" stroke="var(--foreground)" stroke-width="1.6" marker-end="url(#arr-fg)"/>
+
+              <rect x="992" y="218" width="174" height="104" rx="6" fill="var(--card)" stroke="var(--success)" stroke-width="1.5"/>
+              <text x="1079" y="238" text-anchor="middle" class="svg-box-title">Frozen Vocos-24kHz</text>
+              <text x="1079" y="257" text-anchor="middle" class="svg-box-sub">24 kHz PCM Waveform</text>
+              <line x1="1004" y1="268" x2="1154" y2="268" stroke="var(--border)" stroke-width="1"/>
+              <text x="1079" y="287" text-anchor="middle" class="svg-math" fill="var(--error)">ℒ_reg + 0.05·ℒ_KL</text>
+              <text x="1079" y="307" text-anchor="middle" class="svg-math" fill="var(--error)">+ 0.5·ℒ_flux + ℒ_stop</text>
+
+              <!-- Stop + Joint ASR Bar -->
+              <rect x="748" y="332" width="418" height="46" rx="6" fill="var(--card)" stroke="var(--border)" stroke-width="1.2"/>
+              <text x="957" y="351" text-anchor="middle" class="svg-box-title">Stop Head (pos_w=50)  +  同主干零额外显存 0.5·ℒ_ASR 联合对齐</text>
+              <text x="957" y="369" text-anchor="middle" class="svg-box-sub">复现 Mel-LLM Sec.6 Joint ASR+TTS，彻底消除纯文本 LLM 冷启动无声陷阱</text>
+            </g>
+
+            <!-- ==================== TRAINING-ONLY AUXILIARY CAUSAL JEPA ZONE ==================== -->
+            <g id="f1-train-only" class="train-only-group">
+              <rect x="14" y="416" width="908" height="208" rx="10" fill="var(--content)" fill-opacity="0.55" stroke="var(--muted-foreground)" stroke-width="1.6" stroke-dasharray="7 4"/>
+              <rect x="28" y="405" width="496" height="22" rx="4" fill="var(--card)" stroke="var(--muted-foreground)" stroke-width="1"/>
+              <text x="276" y="420" text-anchor="middle" class="svg-badge-txt" fill="var(--foreground)">TRAINING-ONLY CAUSAL JEPA BRANCH（推理期 100% 删除 · 0 参数 / 0 ms）</text>
+
+              <!-- Clean Target Input -->
+              <rect x="28" y="446" width="240" height="104" rx="7" fill="var(--warning)" fill-opacity="0.10" stroke="var(--warning)" stroke-width="1.6"/>
+              <text x="148" y="468" text-anchor="middle" class="svg-box-title">100% Clean Target Audio</text>
+              <text x="148" y="488" text-anchor="middle" class="svg-box-sub">ASR: 干净无噪用户 Mel (0% Noise)</text>
+              <text x="148" y="507" text-anchor="middle" class="svg-box-sub">TTS: 干净目标 Mel (0.0 Dropout)</text>
+              <text x="148" y="527" text-anchor="middle" class="svg-mono">M_0 … M_{K−1} (Pure Acoustic)</text>
+
+              <!-- Arrow Clean Input -> EMA Teacher -->
+              <line x1="268" y1="498" x2="314" y2="498" stroke="var(--warning)" stroke-width="1.8" marker-end="url(#arr-warn)"/>
+
+              <!-- EMA Momentum Arrow from Online Lower-Mid -> EMA Teacher -->
+              <line x1="403" y1="380" x2="403" y2="444" stroke="var(--warning)" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arr-warn)"/>
+              <rect x="334" y="396" width="138" height="22" rx="4" fill="var(--card)" stroke="var(--warning)" stroke-width="1"/>
+              <text x="403" y="411" text-anchor="middle" class="svg-badge-txt" fill="var(--warning)">EMA τ=0.998 ⊘</text>
+
+              <!-- Stop-Grad EMA Teacher -->
+              <rect x="316" y="446" width="186" height="104" rx="7" fill="var(--warning)" fill-opacity="0.13" stroke="var(--warning)" stroke-width="1.8"/>
+              <text x="409" y="468" text-anchor="middle" class="svg-box-title">Stop-Grad EMA Teacher ⊘</text>
+              <text x="409" y="488" text-anchor="middle" class="svg-mono">EMA(proj + L₀..L_{k−1})</text>
+              <text x="409" y="508" text-anchor="middle" class="svg-math">y_{k+Δ} = sg(LN(h̄_{k+Δ}^{clean}))</text>
+              <text x="409" y="530" text-anchor="middle" class="svg-box-sub">不参与反传 · 稳定干净目标空间</text>
+
+              <!-- Tap B route from h_mid (x=505, y=222 -> down to Predictor) -->
+              <path d="M 505 222 L 505 436 L 580 436 L 580 444" fill="none" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr-pri)"/>
+              <text x="546" y="431" text-anchor="middle" class="svg-badge-txt" fill="var(--primary)">Tap B (h_mid)</text>
+
+              <!-- Tap C route from h_top (x=692 -> down to Predictor) -->
+              <path d="M 692 350 L 708 350 L 708 436 L 672 436 L 672 444" fill="none" stroke="var(--chart-4)" stroke-width="1.8" marker-end="url(#arr-c4)"/>
+              <text x="708" y="394" text-anchor="middle" class="svg-badge-txt" fill="var(--chart-4)">Tap C</text>
+              <text x="708" y="409" text-anchor="middle" class="svg-badge-txt" fill="var(--chart-4)">(h_top)</text>
+
+              <!-- JEPA Predictor Switch Box -->
+              <rect x="526" y="446" width="212" height="104" rx="7" fill="var(--card)" stroke="var(--primary)" stroke-width="1.8"/>
+              <text x="632" y="467" text-anchor="middle" class="svg-box-title">Causal JEPA Readout / Pred</text>
+              <line x1="538" y1="476" x2="726" y2="476" stroke="var(--border)" stroke-width="1"/>
+              <text x="538" y="495" class="svg-badge-txt" fill="var(--primary)">• 方案 B (mlp):</text>
+              <text x="630" y="495" class="svg-box-sub">2L MLP P_ψ(hᵐ+e_Δ)</text>
+              <text x="538" y="517" class="svg-badge-txt" fill="var(--chart-4)">• 方案 C (upper):</text>
+              <text x="642" y="517" class="svg-box-sub">Linear W_Δ(LN(hᵗ))</text>
+              <text x="632" y="539" text-anchor="middle" class="svg-mono">Pred: [B, K, H, d]</text>
+
+              <!-- Arrow Predictor -> L_JEPA -->
+              <line x1="738" y1="498" x2="762" y2="498" stroke="var(--foreground)" stroke-width="1.8" marker-end="url(#arr-fg)"/>
+
+              <!-- L_JEPA Loss Box -->
+              <rect x="764" y="454" width="144" height="88" rx="8" fill="var(--error)" fill-opacity="0.10" stroke="var(--error)" stroke-width="1.8"/>
+              <text x="836" y="476" text-anchor="middle" class="svg-math-bold" fill="var(--error)">ℒ_JEPA (MSE)</text>
+              <text x="836" y="496" text-anchor="middle" class="svg-box-sub">Masked Multi-Horizon</text>
+              <text x="836" y="514" text-anchor="middle" class="svg-mono">ASR: Δ∈{1,2,3,4}</text>
+              <text x="836" y="531" text-anchor="middle" class="svg-mono">TTS: Δ∈{0,2,4,8,12}</text>
+
+              <!-- Clean Target Route underneath Predictor (Zero Crossing!) -->
+              <path d="M 409 550 L 409 586 L 836 586 L 836 544" fill="none" stroke="var(--warning)" stroke-width="1.8" marker-end="url(#arr-warn)"/>
+              <rect x="526" y="574" width="212" height="22" rx="4" fill="var(--card)" stroke="var(--warning)" stroke-width="1"/>
+              <text x="632" y="589" text-anchor="middle" class="svg-math">sg(LN(h̄_{k+Δ}^{clean}))  (⊘ 无梯度)</text>
+
+              <!-- Gradient Flow Callout Inside Box -->
+              <path d="M 764 522 L 740 522" fill="none" stroke="var(--error)" stroke-width="1.6" stroke-dasharray="4 2.5" marker-end="url(#arr-err)"/>
+              <text x="150" y="586" text-anchor="middle" class="svg-badge-txt" fill="var(--error)">∇ℒ_JEPA: 方案B仅更 L₀..L_{k−1} · 方案C同更全层 LoRA</text>
+            </g>
+
+            <!-- Inference Pruned Overlay Stamp (Visible only in Inference Toggle Mode) -->
+            <g id="f1-pruned-stamp" class="pruned-stamp">
+              <rect x="234" y="484" width="468" height="62" rx="10" fill="var(--card)" stroke="var(--success)" stroke-width="2.2"/>
+              <text x="468" y="510" text-anchor="middle" class="svg-sec-title" fill="var(--success)">✓ INFERENCE MODE · JEPA &amp; EMA 100% PRUNED</text>
+              <text x="468" y="532" text-anchor="middle" class="svg-box-sub">推理期完全等价于原版 Mel-LLM · 0 额外参数 · 0 ms 额外延迟</text>
+            </g>
+
+            <!-- Right-Bottom Inference Export Box (Always Active) -->
+            <rect x="938" y="416" width="248" height="208" rx="10" fill="var(--success)" fill-opacity="0.07" stroke="var(--success)" stroke-width="1.6"/>
+            <text x="1062" y="442" text-anchor="middle" class="svg-box-title" fill="var(--success)">Zero-Overhead Export</text>
+            <line x1="954" y1="452" x2="1170" y2="452" stroke="var(--success)" stroke-opacity="0.35" stroke-width="1"/>
+            <text x="954" y="476" class="svg-mono">export_state_dict():</text>
+            <text x="954" y="500" class="svg-box-sub">✗ 剥离 jepa_predictor.*</text>
+            <text x="954" y="522" class="svg-box-sub">✗ 剥离 ema_proj / ema_L*</text>
+            <text x="954" y="544" class="svg-box-sub">✓ 仅保留 Proj + LoRA + Head</text>
+            <rect x="954" y="560" width="216" height="48" rx="6" fill="var(--card)" stroke="var(--success)" stroke-width="1.2"/>
+            <text x="1062" y="580" text-anchor="middle" class="svg-box-title" fill="var(--success)">A / B / C 三路推理图完全一致</text>
+            <text x="1062" y="598" text-anchor="middle" class="svg-box-sub">纯测试训练表征塑造净增益</text>
+          </svg>
+        </div>
+
+        <figcaption class="paper-caption px-4 py-3 border-t border-[var(--border)] bg-[var(--content)] text-xs text-[var(--muted-foreground)]">
+          <strong class="text-[var(--foreground)]">Figure 1. Overall Unified Architecture of Encoder-Free &amp; Codec-Free Speech-LLM with Training-Only Causal JEPA.</strong>
+          左列（Stage I）直接对裸 Log-Mel 进行时间拼接（理解任务 <code class="text-[var(--code-foreground)]">r=8, 12.5 Hz</code>；生成任务 <code class="text-[var(--code-foreground)]">r=2, 46.88 Hz</code> + 训练推理双态 0.5 Dropout MelPreNet），彻底消除外部音频编码器与离散声学 Codec；中列（Stage II）在全层 LoRA 预训练 Qwen 主干上于 2/3 深度划分“隐式声学编码器”与“跨模态高层”；右列（Stage III）100% 锁定原版 Mel-LLM 任务头作为受控固定变量。底部虚线框内的 Clean EMA Teacher 与 Causal JEPA 预测分支仅存在于训练期，导出推理权重时整块剥离（点击右上角“推理态”可直观验证 0 额外参数/延迟）。
+        </figcaption>
+      </figure>
+
+      <!-- ==================== FIGURE 2: SIDE-BY-SIDE 3-VARIANT TRIPTYCH ==================== -->
+      <figure class="paper-figure">
+        <div class="no-print flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-[var(--border)] bg-[var(--content)]">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="px-2 py-0.5 rounded text-xs font-bold bg-[var(--chart-4)] text-[var(--primary-foreground)]">Figure 2</span>
+            <span class="text-xs sm:text-sm font-bold">三大受控方案论文级并排精细对照（(a) Baseline vs (b) External-MLP JEPA vs (c) Upper-LLM-as-JEPA-Predictor ★）</span>
+          </div>
+          <div class="flex items-center gap-2">
+            <button onclick="downloadSVG('svg-fig2', 'fig2_three_variants_comparison.svg')" class="px-2.5 py-1 rounded-lg text-xs font-medium bg-[var(--card)] border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] transition">
+              导出 SVG
+            </button>
+          </div>
+        </div>
+
+        <div class="w-full overflow-x-auto p-3 sm:p-4 bg-[var(--card)]">
+          <svg id="svg-fig2" class="paper-svg" viewBox="0 0 1200 726" xmlns="http://www.w3.org/2000/svg" style="min-width: 980px;">
+            <defs>
+              <marker id="f2-fg" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--foreground)"/>
+              </marker>
+              <marker id="f2-pri" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--primary)"/>
+              </marker>
+              <marker id="f2-c4" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--chart-4)"/>
+              </marker>
+              <marker id="f2-warn" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--warning)"/>
+              </marker>
+              <marker id="f2-err" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--error)"/>
+              </marker>
+              <marker id="f2-muted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--muted-foreground)"/>
+              </marker>
+            </defs>
+
+            <!-- Subtle Horizontal Stratum Alignment Guides Across All 3 Panels -->
+            <line x1="16" y1="154" x2="1184" y2="154" stroke="var(--border)" stroke-width="0.8" stroke-dasharray="2 4"/>
+            <line x1="16" y1="306" x2="1184" y2="306" stroke="var(--border)" stroke-width="0.8" stroke-dasharray="2 4"/>
+            <line x1="16" y1="454" x2="1184" y2="454" stroke="var(--border)" stroke-width="0.8" stroke-dasharray="2 4"/>
+
+            <!-- ============================================================ -->
+            <!-- PANEL (a): BASELINE PURE MEL-LLM (NO JEPA)                   -->
+            <!-- ============================================================ -->
+            <rect x="16" y="14" width="376" height="698" rx="10" fill="var(--content)" fill-opacity="0.28" stroke="var(--border)" stroke-width="1.4"/>
+            <rect x="16" y="14" width="376" height="44" rx="10" fill="var(--content)" stroke="var(--border)" stroke-width="1.2"/>
+            <text x="204" y="34" text-anchor="middle" class="svg-sec-title">(a) Baseline: Pure Mel-LLM (No JEPA)</text>
+            <text x="204" y="51" text-anchor="middle" class="svg-mono">--aux-mode none / enable_jepa=False</text>
+
+            <!-- (a) Task Loss + Head -->
+            <rect x="64" y="72" width="280" height="70" rx="7" fill="var(--success)" fill-opacity="0.10" stroke="var(--success)" stroke-width="1.6"/>
+            <text x="204" y="94" text-anchor="middle" class="svg-box-title">Fixed Mel-LLM Task Head</text>
+            <text x="204" y="114" text-anchor="middle" class="svg-box-sub">ASR: lm_head → ℒ_text</text>
+            <text x="204" y="132" text-anchor="middle" class="svg-box-sub">TTS: TrueMELLEHead + Post-Net → ℒ_MELLE</text>
+
+            <!-- Forward arrow Upper -> Head -->
+            <line x1="196" y1="176" x2="196" y2="144" stroke="var(--foreground)" stroke-width="1.8" marker-end="url(#f2-fg)"/>
+            <text x="172" y="164" text-anchor="end" class="svg-math">h_top</text>
+            <!-- Backprop arrow Head -> Upper -->
+            <line x1="216" y1="144" x2="216" y2="176" stroke="var(--error)" stroke-width="1.8" stroke-dasharray="4 2.5" marker-end="url(#f2-err)"/>
+            <text x="226" y="164" class="svg-badge-txt" fill="var(--error)">∇ℒ_task</text>
+
+            <!-- (a) Upper LLM -->
+            <rect x="64" y="178" width="280" height="114" rx="7" fill="var(--chart-2)" fill-opacity="0.10" stroke="var(--chart-2)" stroke-width="1.6"/>
+            <text x="204" y="202" text-anchor="middle" class="svg-box-title">Upper LLM Layers  (顶 1/3 层)</text>
+            <text x="204" y="222" text-anchor="middle" class="svg-math">L_k … L_{N−1} + RMSNorm</text>
+            <text x="204" y="244" text-anchor="middle" class="svg-box-sub">仅承担顶层交叉熵 / Mel 回归解码</text>
+            <text x="204" y="264" text-anchor="middle" class="svg-box-sub">LoRA 仅受 ∇ℒ_task 驱动</text>
+
+            <!-- Forward arrow Lower -> Upper -->
+            <line x1="196" y1="326" x2="196" y2="294" stroke="var(--foreground)" stroke-width="1.8" marker-end="url(#f2-fg)"/>
+            <text x="172" y="314" text-anchor="end" class="svg-math">h_mid</text>
+            <!-- Attenuated backprop arrow Upper -> Lower -->
+            <line x1="216" y1="294" x2="216" y2="326" stroke="var(--error)" stroke-opacity="0.45" stroke-width="1.4" stroke-dasharray="3 3" marker-end="url(#f2-err)"/>
+            <text x="226" y="314" class="svg-box-sub" fill="var(--error)">长程衰减梯度</text>
+
+            <!-- (a) Lower-Mid LLM -->
+            <rect x="64" y="328" width="280" height="112" rx="7" fill="var(--primary)" fill-opacity="0.08" stroke="var(--primary)" stroke-width="1.5"/>
+            <text x="204" y="352" text-anchor="middle" class="svg-box-title">Lower-Mid LLM Layers  (前 2/3 层)</text>
+            <text x="204" y="372" text-anchor="middle" class="svg-math">L₀ … L_{k−1}  (16L / 19L)</text>
+            <rect x="82" y="384" width="244" height="44" rx="5" fill="var(--card)" stroke="var(--warning)" stroke-width="1.2"/>
+            <text x="204" y="403" text-anchor="middle" class="svg-badge-txt" fill="var(--warning)">⚠ 无中层声学监督信号</text>
+            <text x="204" y="421" text-anchor="middle" class="svg-box-sub">强噪易透传深层 · TTS 易依赖局部声学惯性</text>
+
+            <!-- Forward arrow Input -> Lower -->
+            <line x1="204" y1="472" x2="204" y2="442" stroke="var(--foreground)" stroke-width="1.8" marker-end="url(#f2-fg)"/>
+
+            <!-- (a) Input Front-End -->
+            <rect x="64" y="474" width="280" height="58" rx="7" fill="var(--card)" stroke="var(--border)" stroke-width="1.4"/>
+            <text x="204" y="497" text-anchor="middle" class="svg-box-title">Patch Mel → MLP / 0.5-Drop PreNet</text>
+            <text x="204" y="518" text-anchor="middle" class="svg-mono">Noisy User Mel (ASR) / M̃_{k−1} (TTS)</text>
+
+            <!-- (a) Structured Summary Card -->
+            <rect x="30" y="548" width="348" height="150" rx="7" fill="var(--card)" stroke="var(--border)" stroke-width="1.2"/>
+            <text x="44" y="571" class="svg-box-title">结构特性与算力分配 (Arm A)</text>
+            <line x1="44" y1="580" x2="364" y2="580" stroke="var(--border)" stroke-width="1"/>
+            <text x="44" y="601" class="svg-box-sub">• 辅助预测器：<tspan fill="var(--foreground)" font-weight="600">无（纯端到端 ℒ_task）</tspan></text>
+            <text x="44" y="623" class="svg-box-sub">• 梯度覆盖：<tspan fill="var(--foreground)" font-weight="600">仅顶层反传（浅中层弱约束）</tspan></text>
+            <text x="44" y="645" class="svg-box-sub">• 预测器权重留存：<tspan fill="var(--muted-foreground)">N/A</tspan></text>
+            <text x="44" y="667" class="svg-box-sub">• 推理期额外开销：<tspan fill="var(--success)" font-weight="700">0 Params / 0 ms</tspan></text>
+            <text x="44" y="688" class="svg-mono">GPUs: 2(0.5B TTS) · 6(1.7B TTS) · 7(1.7B ASR)</text>
+
+            <!-- ============================================================ -->
+            <!-- PANEL (b): SHALLOW-TAP EXTERNAL-MLP CAUSAL JEPA              -->
+            <!-- ============================================================ -->
+            <rect x="412" y="14" width="376" height="698" rx="10" fill="var(--primary)" fill-opacity="0.03" stroke="var(--primary)" stroke-width="1.6"/>
+            <rect x="412" y="14" width="376" height="44" rx="10" fill="var(--primary)" fill-opacity="0.14" stroke="var(--primary)" stroke-width="1.2"/>
+            <text x="600" y="34" text-anchor="middle" class="svg-sec-title" fill="var(--primary)">(b) Shallow-Tap External-MLP JEPA</text>
+            <text x="600" y="51" text-anchor="middle" class="svg-mono">--jepa-predictor-mode mlp</text>
+
+            <!-- (b) Task Head (Main Left Column x=426..608, w=182) -->
+            <rect x="426" y="72" width="182" height="70" rx="7" fill="var(--success)" fill-opacity="0.10" stroke="var(--success)" stroke-width="1.6"/>
+            <text x="517" y="94" text-anchor="middle" class="svg-box-title">Fixed Mel-LLM Head</text>
+            <text x="517" y="114" text-anchor="middle" class="svg-box-sub">lm_head / TrueMELLE</text>
+            <text x="517" y="132" text-anchor="middle" class="svg-math" fill="var(--error)">→ ℒ_task</text>
+
+            <!-- Forward & Backprop Upper <-> Head -->
+            <line x1="508" y1="176" x2="508" y2="144" stroke="var(--foreground)" stroke-width="1.8" marker-end="url(#f2-fg)"/>
+            <line x1="528" y1="144" x2="528" y2="176" stroke="var(--error)" stroke-width="1.6" stroke-dasharray="4 2.5" marker-end="url(#f2-err)"/>
+
+            <!-- (b) Upper LLM (NO JEPA GRAD!) -->
+            <rect x="426" y="178" width="182" height="114" rx="7" fill="var(--chart-2)" fill-opacity="0.10" stroke="var(--chart-2)" stroke-width="1.6"/>
+            <text x="517" y="201" text-anchor="middle" class="svg-box-title">Upper LLM (顶 1/3)</text>
+            <text x="517" y="220" text-anchor="middle" class="svg-math">L_k … L_{N−1} + Norm</text>
+            <rect x="436" y="232" width="162" height="48" rx="5" fill="var(--card)" stroke="var(--border)" stroke-width="1"/>
+            <text x="517" y="251" text-anchor="middle" class="svg-box-sub">无 ∇ℒ_JEPA 流入</text>
+            <text x="517" y="269" text-anchor="middle" class="svg-box-sub">仅承接 L_task 梯度</text>
+
+            <!-- Mid Boundary Tap Point (y=308) -->
+            <line x1="517" y1="326" x2="517" y2="294" stroke="var(--foreground)" stroke-width="1.8" marker-end="url(#f2-fg)"/>
+            <circle cx="517" cy="310" r="4.5" fill="var(--primary)"/>
+            <text x="498" y="314" text-anchor="end" class="svg-math-bold" fill="var(--primary)">h_mid</text>
+
+            <!-- (b) Lower-Mid LLM -->
+            <rect x="426" y="328" width="182" height="112" rx="7" fill="var(--primary)" fill-opacity="0.12" stroke="var(--primary)" stroke-width="1.8"/>
+            <text x="517" y="352" text-anchor="middle" class="svg-box-title" fill="var(--primary)">Lower-Mid (前 2/3)</text>
+            <text x="517" y="372" text-anchor="middle" class="svg-math">L₀ … L_{k−1}</text>
+            <text x="517" y="395" text-anchor="middle" class="svg-badge-txt" fill="var(--error)">← 接收 ∇ℒ_JEPA</text>
+            <text x="517" y="416" text-anchor="middle" class="svg-box-sub">+ ∇ℒ_task 联合塑造</text>
+
+            <!-- Forward Input -> Lower -->
+            <line x1="517" y1="472" x2="517" y2="442" stroke="var(--foreground)" stroke-width="1.8" marker-end="url(#f2-fg)"/>
+
+            <!-- (b) Input Front-End -->
+            <rect x="426" y="474" width="182" height="58" rx="7" fill="var(--card)" stroke="var(--border)" stroke-width="1.4"/>
+            <text x="517" y="497" text-anchor="middle" class="svg-box-title">MLP / 0.5-Drop PreNet</text>
+            <text x="517" y="518" text-anchor="middle" class="svg-mono">Online Mel Input</text>
+
+            <!-- (b) TRAINING-ONLY SIDE BRANCH (x=622..778) -->
+            <rect x="620" y="164" width="158" height="368" rx="8" fill="var(--card)" fill-opacity="0.85" stroke="var(--primary)" stroke-width="1.3" stroke-dasharray="6 3.5"/>
+            <text x="699" y="182" text-anchor="middle" class="svg-badge-txt" fill="var(--muted-foreground)">训练态专属 · 推理删除</text>
+
+            <!-- Tap B arrow h_mid -> External MLP -->
+            <path d="M 521 310 L 614 310 L 614 234 L 628 234" fill="none" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#f2-pri)"/>
+            <!-- Backprop gradient arrow External MLP -> h_mid -> Lower -->
+            <path d="M 628 248 L 602 248 L 602 320 L 538 320 L 538 328" fill="none" stroke="var(--error)" stroke-width="1.5" stroke-dasharray="4 2.5" marker-end="url(#f2-err)"/>
+
+            <!-- External MLP Predictor Box -->
+            <rect x="630" y="192" width="138" height="88" rx="6" fill="var(--primary)" fill-opacity="0.12" stroke="var(--primary)" stroke-width="1.6"/>
+            <text x="699" y="212" text-anchor="middle" class="svg-box-title" fill="var(--primary)">External MLP P_ψ</text>
+            <text x="699" y="231" text-anchor="middle" class="svg-mono">2L GELU (512-d)</text>
+            <text x="699" y="250" text-anchor="middle" class="svg-box-sub">无跨模态 Text 注意力</text>
+            <text x="699" y="269" text-anchor="middle" class="svg-badge-txt" fill="var(--warning)">✗ 推理期权重丢弃</text>
+
+            <line x1="699" y1="280" x2="699" y2="300" stroke="var(--foreground)" stroke-width="1.6" marker-end="url(#f2-fg)"/>
+
+            <!-- L_JEPA Box -->
+            <rect x="630" y="302" width="138" height="54" rx="7" fill="var(--error)" fill-opacity="0.10" stroke="var(--error)" stroke-width="1.6"/>
+            <text x="699" y="324" text-anchor="middle" class="svg-math-bold" fill="var(--error)">ℒ_JEPA (MSE)</text>
+            <text x="699" y="344" text-anchor="middle" class="svg-mono">P_ψ(hᵐ+e_Δ) vs y</text>
+
+            <!-- EMA Target Upward Arrow -->
+            <line x1="699" y1="382" x2="699" y2="358" stroke="var(--warning)" stroke-width="1.7" marker-end="url(#f2-warn)"/>
+
+            <!-- EMA Teacher Box -->
+            <rect x="630" y="384" width="138" height="82" rx="6" fill="var(--warning)" fill-opacity="0.12" stroke="var(--warning)" stroke-width="1.6"/>
+            <text x="699" y="405" text-anchor="middle" class="svg-box-title">EMA Teacher ⊘</text>
+            <text x="699" y="424" text-anchor="middle" class="svg-mono">EMA(L₀..L_{k−1})</text>
+            <text x="699" y="443" text-anchor="middle" class="svg-box-sub">100% 干净目标 M</text>
+            <text x="699" y="459" text-anchor="middle" class="svg-mono">sg(LN(h̄_{k+Δ}))</text>
+
+            <!-- EMA dashed sync from Lower-Mid -->
+            <line x1="608" y1="416" x2="628" y2="416" stroke="var(--warning)" stroke-width="1.6" stroke-dasharray="4 2.5" marker-end="url(#f2-warn)"/>
+
+            <!-- Clean input mini pill -->
+            <rect x="630" y="482" width="138" height="38" rx="5" fill="var(--content)" stroke="var(--warning)" stroke-width="1"/>
+            <text x="699" y="505" text-anchor="middle" class="svg-box-sub">Clean Mel M_{k+Δ}</text>
+            <line x1="699" y1="482" x2="699" y2="468" stroke="var(--warning)" stroke-width="1.5" marker-end="url(#f2-warn)"/>
+
+            <!-- (b) Structured Summary Card -->
+            <rect x="426" y="548" width="348" height="150" rx="7" fill="var(--card)" stroke="var(--primary)" stroke-opacity="0.55" stroke-width="1.2"/>
+            <text x="440" y="571" class="svg-box-title" fill="var(--primary)">结构特性与局限分析 (Arm B)</text>
+            <line x1="440" y1="580" x2="760" y2="580" stroke="var(--border)" stroke-width="1"/>
+            <text x="440" y="601" class="svg-box-sub">• 辅助预测器：<tspan fill="var(--foreground)" font-weight="600">外置 2 层非线性 MLP P_ψ</tspan></text>
+            <text x="440" y="623" class="svg-box-sub">• 梯度覆盖：<tspan fill="var(--foreground)" font-weight="600">仅更新 L₀..L_{k−1}（与深层存在拔河）</tspan></text>
+            <text x="440" y="645" class="svg-box-sub">• 预测器权重留存：<tspan fill="var(--warning)" font-weight="700">0%（推理期 P_ψ 整块丢弃）</tspan></text>
+            <text x="440" y="667" class="svg-box-sub">• 推理期额外开销：<tspan fill="var(--success)" font-weight="700">0 Params / 0 ms</tspan></text>
+            <text x="440" y="688" class="svg-mono">GPUs: 3(0.5B TTS) · 9(1.7B TTS) · 8(1.7B ASR)</text>
+
+            <!-- ============================================================ -->
+            <!-- PANEL (c): UPPER-LLM-AS-JEPA-PREDICTOR (CORE NEW IDEA ★)     -->
+            <!-- ============================================================ -->
+            <rect x="808" y="14" width="376" height="698" rx="10" fill="var(--chart-4)" fill-opacity="0.04" stroke="var(--chart-4)" stroke-width="2"/>
+            <rect x="808" y="14" width="376" height="44" rx="10" fill="var(--chart-4)" fill-opacity="0.16" stroke="var(--chart-4)" stroke-width="1.4"/>
+            <text x="996" y="34" text-anchor="middle" class="svg-sec-title" fill="var(--chart-4)">(c) Upper-LLM-as-JEPA-Predictor ★</text>
+            <text x="996" y="51" text-anchor="middle" class="svg-mono">--jepa-predictor-mode upper_llm (Ours New)</text>
+
+            <!-- (c) Task Head -->
+            <rect x="822" y="72" width="182" height="70" rx="7" fill="var(--success)" fill-opacity="0.10" stroke="var(--success)" stroke-width="1.6"/>
+            <text x="913" y="94" text-anchor="middle" class="svg-box-title">Fixed Mel-LLM Head</text>
+            <text x="913" y="114" text-anchor="middle" class="svg-box-sub">lm_head / TrueMELLE</text>
+            <text x="913" y="132" text-anchor="middle" class="svg-math" fill="var(--error)">→ ℒ_task</text>
+
+            <!-- Top Tap Point h_top (y=160) -->
+            <line x1="913" y1="176" x2="913" y2="144" stroke="var(--foreground)" stroke-width="1.8" marker-end="url(#f2-fg)"/>
+            <circle cx="913" cy="160" r="5" fill="var(--chart-4)"/>
+            <text x="898" y="164" text-anchor="end" class="svg-math-bold" fill="var(--chart-4)">h_top</text>
+
+            <!-- (c) Upper LLM AS JEPA PREDICTOR! -->
+            <rect x="822" y="178" width="182" height="114" rx="7" fill="var(--chart-4)" fill-opacity="0.16" stroke="var(--chart-4)" stroke-width="2"/>
+            <text x="913" y="200" text-anchor="middle" class="svg-box-title" fill="var(--chart-4)">Upper LLM = Predictor ★</text>
+            <text x="913" y="219" text-anchor="middle" class="svg-math">L_k … L_{N−1} + RMSNorm</text>
+            <rect x="832" y="229" width="162" height="53" rx="5" fill="var(--card)" stroke="var(--chart-4)" stroke-width="1.2"/>
+            <text x="913" y="247" text-anchor="middle" class="svg-badge-txt" fill="var(--chart-4)">全因果 + 跨模态 Text 注意力</text>
+            <text x="913" y="264" text-anchor="middle" class="svg-box-sub">替代外置 MLP · 预测器权重</text>
+            <text x="913" y="278" text-anchor="middle" class="svg-badge-txt" fill="var(--success)">100% 留存高层 LoRA ✓</text>
+
+            <!-- Forward & Full Backprop Lower <-> Upper -->
+            <line x1="904" y1="326" x2="904" y2="294" stroke="var(--foreground)" stroke-width="1.8" marker-end="url(#f2-fg)"/>
+            <line x1="924" y1="294" x2="924" y2="326" stroke="var(--error)" stroke-width="1.8" stroke-dasharray="4 2.5" marker-end="url(#f2-err)"/>
+            <text x="932" y="307" class="svg-badge-txt" fill="var(--error)">∇ℒ_task</text>
+            <text x="932" y="321" class="svg-badge-txt" fill="var(--error)">+∇ℒ_JEPA</text>
+
+            <!-- (c) Lower-Mid LLM -->
+            <rect x="822" y="328" width="182" height="112" rx="7" fill="var(--primary)" fill-opacity="0.12" stroke="var(--primary)" stroke-width="1.8"/>
+            <text x="913" y="352" text-anchor="middle" class="svg-box-title" fill="var(--primary)">Lower-Mid (前 2/3)</text>
+            <text x="913" y="372" text-anchor="middle" class="svg-math">L₀ … L_{k−1}</text>
+            <text x="913" y="395" text-anchor="middle" class="svg-box-sub">高层协同预测未来</text>
+            <text x="913" y="415" text-anchor="middle" class="svg-badge-txt" fill="var(--success)">消除浅深层目标冲突 ✓</text>
+
+            <!-- Forward Input -> Lower -->
+            <line x1="913" y1="472" x2="913" y2="442" stroke="var(--foreground)" stroke-width="1.8" marker-end="url(#f2-fg)"/>
+
+            <!-- (c) Input Front-End -->
+            <rect x="822" y="474" width="182" height="58" rx="7" fill="var(--card)" stroke="var(--border)" stroke-width="1.4"/>
+            <text x="913" y="497" text-anchor="middle" class="svg-box-title">MLP / 0.5-Drop PreNet</text>
+            <text x="913" y="518" text-anchor="middle" class="svg-mono">Online Mel Input</text>
+
+            <!-- (c) TRAINING-ONLY SIDE BRANCH (x=1016..1174) -->
+            <rect x="1016" y="138" width="158" height="394" rx="8" fill="var(--card)" fill-opacity="0.88" stroke="var(--chart-4)" stroke-width="1.4" stroke-dasharray="6 3.5"/>
+            <text x="1095" y="156" text-anchor="middle" class="svg-badge-txt" fill="var(--muted-foreground)">训练态专属 · 推理删除</text>
+
+            <!-- Tap C arrow h_top -> LinearJEPAReadout -->
+            <path d="M 918 160 L 1008 160 L 1008 198 L 1024 198" fill="none" stroke="var(--chart-4)" stroke-width="2" marker-end="url(#f2-c4)"/>
+            <!-- Full gradient backprop arrow LinearReadout -> Upper LLM! -->
+            <path d="M 1024 214 L 1006 214" fill="none" stroke="var(--error)" stroke-width="1.8" stroke-dasharray="4 2.5" marker-end="url(#f2-err)"/>
+
+            <!-- Activation-Free LinearJEPAReadout Box -->
+            <rect x="1026" y="168" width="138" height="84" rx="6" fill="var(--chart-4)" fill-opacity="0.14" stroke="var(--chart-4)" stroke-width="1.7"/>
+            <text x="1095" y="188" text-anchor="middle" class="svg-box-title" fill="var(--chart-4)">Linear Readout</text>
+            <text x="1095" y="207" text-anchor="middle" class="svg-mono">LN(hᵗ) → W_Δ</text>
+            <text x="1095" y="226" text-anchor="middle" class="svg-box-sub">0 激活函数 / 0 隐层</text>
+            <text x="1095" y="243" text-anchor="middle" class="svg-box-sub">仅做顶层→中层基对齐</text>
+
+            <line x1="1095" y1="252" x2="1095" y2="274" stroke="var(--foreground)" stroke-width="1.6" marker-end="url(#f2-fg)"/>
+
+            <!-- L_JEPA Box with Anti-Collapse Rule -->
+            <rect x="1024" y="276" width="142" height="82" rx="7" fill="var(--error)" fill-opacity="0.10" stroke="var(--error)" stroke-width="1.7"/>
+            <text x="1095" y="297" text-anchor="middle" class="svg-math-bold" fill="var(--error)">ℒ_JEPA (MSE)</text>
+            <text x="1095" y="316" text-anchor="middle" class="svg-box-sub">防残差捷径铁律：</text>
+            <text x="1095" y="334" text-anchor="middle" class="svg-mono">ASR: Δ≥1 (未来)</text>
+            <text x="1095" y="350" text-anchor="middle" class="svg-mono">TTS: M_{k−1}→M_{k+Δ}</text>
+
+            <!-- EMA Target Upward Arrow -->
+            <line x1="1095" y1="382" x2="1095" y2="360" stroke="var(--warning)" stroke-width="1.7" marker-end="url(#f2-warn)"/>
+
+            <!-- EMA Teacher Box (Still L0..L_{k-1}!) -->
+            <rect x="1026" y="384" width="138" height="82" rx="6" fill="var(--warning)" fill-opacity="0.12" stroke="var(--warning)" stroke-width="1.6"/>
+            <text x="1095" y="405" text-anchor="middle" class="svg-box-title">EMA Teacher ⊘</text>
+            <text x="1095" y="424" text-anchor="middle" class="svg-mono">EMA(L₀..L_{k−1})</text>
+            <text x="1095" y="443" text-anchor="middle" class="svg-box-sub">深层预判浅层干净目标</text>
+            <text x="1095" y="459" text-anchor="middle" class="svg-mono">sg(LN(h̄_{k+Δ}))</text>
+
+            <!-- EMA dashed sync from Lower-Mid -->
+            <line x1="1004" y1="416" x2="1024" y2="416" stroke="var(--warning)" stroke-width="1.6" stroke-dasharray="4 2.5" marker-end="url(#f2-warn)"/>
+
+            <!-- Clean input mini pill -->
+            <rect x="1026" y="482" width="138" height="38" rx="5" fill="var(--content)" stroke="var(--warning)" stroke-width="1"/>
+            <text x="1095" y="505" text-anchor="middle" class="svg-box-sub">Clean Mel M_{k+Δ}</text>
+            <line x1="1095" y1="482" x2="1095" y2="468" stroke="var(--warning)" stroke-width="1.5" marker-end="url(#f2-warn)"/>
+
+            <!-- (c) Structured Summary Card -->
+            <rect x="822" y="548" width="348" height="150" rx="7" fill="var(--card)" stroke="var(--chart-4)" stroke-width="1.5"/>
+            <text x="836" y="571" class="svg-box-title" fill="var(--chart-4)">结构突破与零浪费优势 (Arm C ★)</text>
+            <line x1="836" y1="580" x2="1156" y2="580" stroke="var(--border)" stroke-width="1"/>
+            <text x="836" y="601" class="svg-box-sub">• 辅助预测器：<tspan fill="var(--chart-4)" font-weight="700">高层 LLM 本身 + 无激活线性读出 W_Δ</tspan></text>
+            <text x="836" y="623" class="svg-box-sub">• 梯度覆盖：<tspan fill="var(--foreground)" font-weight="600">全层 LoRA (L₀..L_{N−1}) 协同统一</tspan></text>
+            <text x="836" y="645" class="svg-box-sub">• 预测器权重留存：<tspan fill="var(--success)" font-weight="700">100% 保留于高层 LoRA 中 ✓</tspan></text>
+            <text x="836" y="667" class="svg-box-sub">• 推理期额外开销：<tspan fill="var(--success)" font-weight="700">0 Params / 0 ms</tspan></text>
+            <text x="836" y="688" class="svg-mono">GPUs: 0(0.5B TTS) · 1(1.7B TTS) · 4&amp;5(ASR)</text>
+          </svg>
+        </div>
+
+        <figcaption class="paper-caption px-4 py-3 border-t border-[var(--border)] bg-[var(--content)] text-xs text-[var(--muted-foreground)]">
+          <strong class="text-[var(--foreground)]">Figure 2. Side-by-Side Architectural Comparison of Three Controlled Training Paradigms.</strong>
+          三列严格对齐水平层位（顶部任务头与底部输入前端 100% 相同）。
+          <strong>(a) Pure Mel-LLM Baseline</strong> 仅靠顶层 <code class="text-[var(--code-foreground)]">ℒ_task</code> 远距离反传，浅中层声学去噪与前瞻能力薄弱；
+          <strong>(b) Shallow-Tap External-MLP JEPA</strong> 在 2/3 深度引出 <code class="text-[var(--code-foreground)]">h_mid</code> 接入外置 2 层非线性预测器 <code class="text-[var(--code-foreground)]">P_ψ</code>，但外置 MLP 既无跨模态文本注意力，其训练所得权重也在推理期被整块丢弃；
+          <strong>(c) Upper-LLM-as-JEPA-Predictor (Self-Predictive Speech-LLM)</strong> 彻底取消外置非线性预测器，直接让高层 Transformer（<code class="text-[var(--code-foreground)]">L_k..L_{N−1}</code>）凭借多头因果与跨模态文本注意力预测未来干净浅中层 EMA 状态，通过无激活线性读出 <code class="text-[var(--code-foreground)]">W_Δ</code> 进行坐标系对齐，使得 100% 的预测器参数均沉淀在高层 LoRA 中并完整留存至推理期。
+        </figcaption>
+      </figure>
+
+      <!-- ==================== FIGURE 3: CAUSAL TEMPORAL ALIGNMENT & ANTI-SHORTCUT ==================== -->
+      <figure class="paper-figure">
+        <div class="no-print flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-[var(--border)] bg-[var(--content)]">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="px-2 py-0.5 rounded text-xs font-bold bg-[var(--warning)] text-[var(--primary-foreground)]">Figure 3</span>
+            <span class="text-xs sm:text-sm font-bold">严格因果时间对齐与防残差恒等捷径几何验证（ASR 12.5 Hz vs TTS 46.88 Hz）</span>
+          </div>
+          <button onclick="downloadSVG('svg-fig3', 'fig3_causal_time_alignment.svg')" class="px-2.5 py-1 rounded-lg text-xs font-medium bg-[var(--card)] border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)] transition">
+            导出 SVG
+          </button>
+        </div>
+
+        <div class="w-full overflow-x-auto p-3 sm:p-4 bg-[var(--card)]">
+          <svg id="svg-fig3" class="paper-svg" viewBox="0 0 1200 300" xmlns="http://www.w3.org/2000/svg" style="min-width: 960px;">
+            <defs>
+              <marker id="f3-c4" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--chart-4)"/>
+              </marker>
+              <marker id="f3-err" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--error)"/>
+              </marker>
+              <marker id="f3-pri" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--primary)"/>
+              </marker>
+            </defs>
+
+            <!-- LEFT PANEL: ASR 12.5Hz -->
+            <rect x="14" y="12" width="576" height="274" rx="10" fill="var(--content)" fill-opacity="0.35" stroke="var(--border)" stroke-width="1.3"/>
+            <text x="30" y="36" class="svg-sec-title" fill="var(--primary)">(a) ASR / Spoken QA 时间对齐 (r=8 · 80 ms/tick · 12.5 Hz)</text>
+            <text x="30" y="55" class="svg-box-sub">在线位置 k 已观测含噪 M̃_k → 必须严格禁止 Δ=0 恒等直通，强制 Δ ∈ {1, 2, 3, 4} (+80..+320 ms)</text>
+
+            <!-- Online Row -->
+            <text x="30" y="96" class="svg-badge-txt">Online Input:</text>
+            <rect x="122" y="76" width="68" height="32" rx="5" fill="var(--card)" stroke="var(--border)"/>
+            <text x="156" y="96" text-anchor="middle" class="svg-box-sub">Prefix</text>
+            <rect x="198" y="76" width="52" height="32" rx="5" fill="var(--primary)" fill-opacity="0.10" stroke="var(--primary)"/>
+            <text x="224" y="96" text-anchor="middle" class="svg-math">M̃₀</text>
+            <rect x="258" y="76" width="52" height="32" rx="5" fill="var(--chart-4)" fill-opacity="0.18" stroke="var(--chart-4)" stroke-width="2"/>
+            <text x="284" y="96" text-anchor="middle" class="svg-math-bold" fill="var(--chart-4)">M̃₁</text>
+            <rect x="262" y="112" width="44" height="20" rx="4" fill="var(--card)" stroke="var(--chart-4)" stroke-width="1.2"/>
+            <text x="284" y="126" text-anchor="middle" class="svg-math-bold" fill="var(--chart-4)">h₁ᵗ</text>
+            <rect x="318" y="76" width="52" height="32" rx="5" fill="var(--card)" stroke="var(--border)" stroke-dasharray="3 2"/>
+            <text x="344" y="96" text-anchor="middle" class="svg-box-sub">M̃₂</text>
+            <rect x="378" y="76" width="52" height="32" rx="5" fill="var(--card)" stroke="var(--border)" stroke-dasharray="3 2"/>
+            <text x="404" y="96" text-anchor="middle" class="svg-box-sub">M̃₃</text>
+            <rect x="438" y="76" width="52" height="32" rx="5" fill="var(--card)" stroke="var(--border)" stroke-dasharray="3 2"/>
+            <text x="464" y="96" text-anchor="middle" class="svg-box-sub">M̃₄</text>
+            <rect x="498" y="76" width="76" height="32" rx="5" fill="var(--card)" stroke="var(--border)" stroke-dasharray="3 2"/>
+            <text x="536" y="96" text-anchor="middle" class="svg-box-sub">M̃₅ | Txt</text>
+
+            <!-- Causal attention bracket -->
+            <path d="M 122 70 L 122 65 L 310 65 L 310 70" fill="none" stroke="var(--primary)" stroke-width="1.2"/>
+            <text x="216" y="61" text-anchor="middle" class="svg-mono" fill="var(--primary)">因果掩码可见区 (无未来/无文本泄漏)</text>
+
+            <!-- Forbidden Δ=0 vertical red dashed arrow -->
+            <line x1="284" y1="132" x2="284" y2="198" stroke="var(--error)" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#f3-err)"/>
+            <rect x="218" y="150" width="132" height="22" rx="4" fill="var(--card)" stroke="var(--error)" stroke-width="1.2"/>
+            <text x="284" y="165" text-anchor="middle" class="svg-badge-txt" fill="var(--error)">✗ 禁 Δ=0 (残差捷径)</text>
+
+            <!-- Valid strictly future arcs Δ=1,2,3,4 -->
+            <path d="M 306 122 Q 326 154 344 198" fill="none" stroke="var(--chart-4)" stroke-width="1.7" marker-end="url(#f3-c4)"/>
+            <path d="M 306 122 Q 362 148 404 198" fill="none" stroke="var(--chart-4)" stroke-width="1.7" marker-end="url(#f3-c4)"/>
+            <path d="M 306 122 Q 394 140 464 198" fill="none" stroke="var(--chart-4)" stroke-width="1.7" marker-end="url(#f3-c4)"/>
+            <path d="M 306 122 Q 426 132 524 198" fill="none" stroke="var(--chart-4)" stroke-width="1.7" marker-end="url(#f3-c4)"/>
+            <text x="454" y="142" text-anchor="middle" class="svg-badge-txt" fill="var(--chart-4)">✓ Δ ∈ {1, 2, 3, 4}</text>
+            <text x="454" y="158" text-anchor="middle" class="svg-mono">(+80 .. +320 ms)</text>
+
+            <!-- Clean EMA Target Row -->
+            <text x="30" y="220" class="svg-badge-txt" fill="var(--warning)">Clean EMA ⊘:</text>
+            <rect x="198" y="200" width="52" height="32" rx="5" fill="var(--warning)" fill-opacity="0.10" stroke="var(--warning)"/>
+            <text x="224" y="220" text-anchor="middle" class="svg-math">y₀</text>
+            <rect x="258" y="200" width="52" height="32" rx="5" fill="var(--error)" fill-opacity="0.08" stroke="var(--error)" stroke-dasharray="3 2"/>
+            <text x="284" y="220" text-anchor="middle" class="svg-math" fill="var(--error)">y₁</text>
+            <rect x="318" y="200" width="52" height="32" rx="5" fill="var(--warning)" fill-opacity="0.16" stroke="var(--warning)" stroke-width="1.6"/>
+            <text x="344" y="220" text-anchor="middle" class="svg-math-bold">y₂</text>
+            <rect x="378" y="200" width="52" height="32" rx="5" fill="var(--warning)" fill-opacity="0.16" stroke="var(--warning)" stroke-width="1.6"/>
+            <text x="404" y="220" text-anchor="middle" class="svg-math-bold">y₃</text>
+            <rect x="438" y="200" width="52" height="32" rx="5" fill="var(--warning)" fill-opacity="0.16" stroke="var(--warning)" stroke-width="1.6"/>
+            <text x="464" y="220" text-anchor="middle" class="svg-math-bold">y₄</text>
+            <rect x="498" y="200" width="52" height="32" rx="5" fill="var(--warning)" fill-opacity="0.16" stroke="var(--warning)" stroke-width="1.6"/>
+            <text x="524" y="220" text-anchor="middle" class="svg-math-bold">y₅</text>
+
+            <text x="30" y="266" class="svg-mono">代码断言: assert all(d &gt;= 1 for d in cfg.jepa_horizons)  # 已通过单测</text>
+
+            <!-- RIGHT PANEL: TTS 46.88Hz -->
+            <rect x="610" y="12" width="576" height="274" rx="10" fill="var(--content)" fill-opacity="0.35" stroke="var(--border)" stroke-width="1.3"/>
+            <text x="626" y="36" class="svg-sec-title" fill="var(--success)">(b) Zero-Shot Mel-LLM TTS 时间对齐 (r=2 · 21.33 ms/tick · 46.88 Hz)</text>
+            <text x="626" y="55" class="svg-box-sub">位置 k 仅输入右移一拍的 M̃_{k−1}（从未见过 M_k）→ Δ ∈ {0, 2, 4, 8, 12} 全员天然严格因果 (+21..+277 ms)</text>
+
+            <!-- Online Row (Right-Shifted AR) -->
+            <text x="626" y="96" class="svg-badge-txt">Online AR:</text>
+            <rect x="706" y="76" width="84" height="32" rx="5" fill="var(--card)" stroke="var(--border)"/>
+            <text x="748" y="96" text-anchor="middle" class="svg-box-sub">Text | Ref</text>
+            <rect x="796" y="76" width="56" height="32" rx="5" fill="var(--success)" fill-opacity="0.10" stroke="var(--success)"/>
+            <text x="824" y="96" text-anchor="middle" class="svg-box-sub">&lt;BOS&gt;</text>
+            <rect x="858" y="76" width="82" height="32" rx="5" fill="var(--chart-4)" fill-opacity="0.18" stroke="var(--chart-4)" stroke-width="2"/>
+            <text x="899" y="96" text-anchor="middle" class="svg-math-bold" fill="var(--chart-4)">M̃_{k−1}</text>
+            <rect x="875" y="112" width="48" height="20" rx="4" fill="var(--card)" stroke="var(--chart-4)" stroke-width="1.2"/>
+            <text x="899" y="126" text-anchor="middle" class="svg-math-bold" fill="var(--chart-4)">h_kᵗ</text>
+            <rect x="946" y="76" width="52" height="32" rx="5" fill="var(--card)" stroke="var(--border)" stroke-dasharray="3 2"/>
+            <text x="972" y="96" text-anchor="middle" class="svg-box-sub">M̃_k</text>
+            <rect x="1004" y="76" width="52" height="32" rx="5" fill="var(--card)" stroke="var(--border)" stroke-dasharray="3 2"/>
+            <text x="1030" y="96" text-anchor="middle" class="svg-box-sub">…</text>
+            <rect x="1062" y="76" width="108" height="32" rx="5" fill="var(--card)" stroke="var(--border)" stroke-dasharray="3 2"/>
+            <text x="1116" y="96" text-anchor="middle" class="svg-box-sub">未来帧被掩蔽</text>
+
+            <path d="M 706 70 L 706 65 L 940 65 L 940 70" fill="none" stroke="var(--success)" stroke-width="1.2"/>
+            <text x="823" y="61" text-anchor="middle" class="svg-mono" fill="var(--success)">高层预测器可全程回看 Text + Ref_Mel + M̃_{&lt;k}</text>
+
+            <!-- 5 Strictly Causal Arcs Δ=0,2,4,8,12 -->
+            <path d="M 885 132 L 885 198" fill="none" stroke="var(--chart-4)" stroke-width="1.8" marker-end="url(#f3-c4)"/>
+            <path d="M 906 132 Q 928 160 946 198" fill="none" stroke="var(--chart-4)" stroke-width="1.7" marker-end="url(#f3-c4)"/>
+            <path d="M 914 132 Q 962 154 1006 198" fill="none" stroke="var(--chart-4)" stroke-width="1.7" marker-end="url(#f3-c4)"/>
+            <path d="M 920 132 Q 996 146 1068 198" fill="none" stroke="var(--chart-4)" stroke-width="1.7" marker-end="url(#f3-c4)"/>
+            <path d="M 923 126 Q 1036 138 1134 198" fill="none" stroke="var(--chart-4)" stroke-width="1.7" marker-end="url(#f3-c4)"/>
+
+            <rect x="748" y="150" width="124" height="22" rx="4" fill="var(--card)" stroke="var(--success)" stroke-width="1.2"/>
+            <text x="810" y="165" text-anchor="middle" class="svg-badge-txt" fill="var(--success)">✓ Δ=0 即 +21.3ms</text>
+            <text x="1062" y="140" text-anchor="middle" class="svg-badge-txt" fill="var(--chart-4)">✓ 多尺度音素→音节窗</text>
+            <text x="1062" y="156" text-anchor="middle" class="svg-mono">Δ ∈ {0, 2, 4, 8, 12} (+21..+277ms)</text>
+
+            <!-- Clean EMA Target Row (Unshifted M_0..M_{K-1}) -->
+            <text x="626" y="220" class="svg-badge-txt" fill="var(--warning)">Clean EMA ⊘:</text>
+            <rect x="796" y="200" width="56" height="32" rx="5" fill="var(--warning)" fill-opacity="0.10" stroke="var(--warning)"/>
+            <text x="824" y="220" text-anchor="middle" class="svg-math">y_{k−1}</text>
+            <rect x="858" y="200" width="54" height="32" rx="5" fill="var(--warning)" fill-opacity="0.18" stroke="var(--warning)" stroke-width="1.6"/>
+            <text x="885" y="220" text-anchor="middle" class="svg-math-bold">y_k</text>
+            <rect x="918" y="200" width="54" height="32" rx="5" fill="var(--warning)" fill-opacity="0.18" stroke="var(--warning)" stroke-width="1.6"/>
+            <text x="945" y="220" text-anchor="middle" class="svg-math-bold">y_{k+2}</text>
+            <rect x="978" y="200" width="56" height="32" rx="5" fill="var(--warning)" fill-opacity="0.18" stroke="var(--warning)" stroke-width="1.6"/>
+            <text x="1006" y="220" text-anchor="middle" class="svg-math-bold">y_{k+4}</text>
+            <rect x="1040" y="200" width="56" height="32" rx="5" fill="var(--warning)" fill-opacity="0.18" stroke="var(--warning)" stroke-width="1.6"/>
+            <text x="1068" y="220" text-anchor="middle" class="svg-math-bold">y_{k+8}</text>
+            <rect x="1102" y="200" width="66" height="32" rx="5" fill="var(--warning)" fill-opacity="0.18" stroke="var(--warning)" stroke-width="1.6"/>
+            <text x="1135" y="220" text-anchor="middle" class="svg-math-bold">y_{k+12}</text>
+
+            <text x="626" y="266" class="svg-mono">有效句尾掩码: m_{b,k,Δ} = 𝟙[k + Δ &lt; K_b]  ·  杜绝 Padding 泄漏</text>
+          </svg>
+        </div>
+
+        <figcaption class="paper-caption px-4 py-3 border-t border-[var(--border)] bg-[var(--content)] text-xs text-[var(--muted-foreground)]">
+          <strong class="text-[var(--foreground)]">Figure 3. Causal Temporal Alignment and Anti-Identity-Shortcut Horizons for Upper-LLM Self-Prediction.</strong>
+          (a) 在理解任务中，位置 <code class="text-[var(--code-foreground)]">k</code> 的高层输出 <code class="text-[var(--code-foreground)]">h_k^top</code> 经残差流直接可见当前帧 <code class="text-[var(--code-foreground)]">M̃_k</code>，因此通过强制 <code class="text-[var(--code-foreground)]">Δ ≥ 1</code> 彻底杜绝恒等拷贝捷径；
+          (b) 在自回归 TTS 中，位置 <code class="text-[var(--code-foreground)]">k</code> 的输入是右移一拍的 <code class="text-[var(--code-foreground)]">M̃_{k−1}</code>（经 0.5 Dropout Pre-Net），而无噪 EMA Teacher 编码原始 <code class="text-[var(--code-foreground)]">M_0..M_{K−1}</code>，故全部 5 个多尺度步距 <code class="text-[var(--code-foreground)]">Δ ∈ {0,2,4,8,12}</code> 均为严格未来预测，迫使高层 <code class="text-[var(--code-foreground)]">h_k^top</code> 提前结合前缀文本规划完整音节轨迹。
+        </figcaption>
+      </figure>
+
+    </section>
+
+    <!-- ========================================================================= -->
+    <!-- TAB 2: THREE-VARIANT MECHANISTIC COMPARISON & RESEARCH QUESTIONS          -->
+    <!-- ========================================================================= -->
+    <section id="tab-comparison" class="tab-panel hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--card-border)] rounded-xl p-4 space-y-3">
+        <h2 class="text-sm sm:text-base font-bold">三方案学术机理精准对照表（Table 1 · 论文方法对比矩阵）</h2>
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                <th class="py-2.5 pr-3 font-semibold">对比维度</th>
+                <th class="py-2.5 px-3 font-semibold">(a) Pure Mel-LLM Baseline</th>
+                <th class="py-2.5 px-3 font-semibold text-[var(--primary)]">(b) Shallow-Tap External-MLP JEPA</th>
+                <th class="py-2.5 pl-3 font-semibold text-[var(--chart-4)]">(c) Upper-LLM-as-JEPA-Predictor ★</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-[var(--border)]">
+              <tr>
+                <td class="py-2.5 pr-3 font-semibold">CLI 开关标识</td>
+                <td class="py-2.5 px-3 font-mono">--aux-mode none</td>
+                <td class="py-2.5 px-3 font-mono text-[var(--primary)]">--jepa-predictor-mode mlp</td>
+                <td class="py-2.5 pl-3 font-mono font-semibold text-[var(--chart-4)]">--jepa-predictor-mode upper_llm</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 pr-3 font-semibold">隐式声学编码器监督</td>
+                <td class="py-2.5 px-3 text-[var(--muted-foreground)]">无（仅靠顶层 L_task 长程反传）</td>
+                <td class="py-2.5 px-3">EMA(L0..L_{k-1}) 干净未来表征 MSE</td>
+                <td class="py-2.5 pl-3 font-semibold">EMA(L0..L_{k-1}) 干净未来表征 MSE</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 pr-3 font-semibold">JEPA Predictor 载体</td>
+                <td class="py-2.5 px-3 text-[var(--muted-foreground)]">—</td>
+                <td class="py-2.5 px-3">外置 2 层 512-d GELU MLP <code class="text-[var(--code-foreground)]">P_ψ</code></td>
+                <td class="py-2.5 pl-3 font-semibold text-[var(--chart-4)]">高层 LLM L_k..L_{N-1} 本身 + 无激活线性读出 W_Δ</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 pr-3 font-semibold">抽头特征位置</td>
+                <td class="py-2.5 px-3 text-[var(--muted-foreground)]">—</td>
+                <td class="py-2.5 px-3 font-mono">h_k^mid (L15 / L18, 2/3 深度)</td>
+                <td class="py-2.5 pl-3 font-mono font-semibold text-[var(--chart-4)]">h_k^top (L23 / L27 + RMSNorm)</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 pr-3 font-semibold">预测器跨模态文本注意力</td>
+                <td class="py-2.5 px-3 text-[var(--muted-foreground)]">—</td>
+                <td class="py-2.5 px-3 text-[var(--warning)]">无（逐拍无记忆前馈 MLP）</td>
+                <td class="py-2.5 pl-3 font-semibold text-[var(--success)]">全多头因果 + 跨模态 Text/Ref 注意力 ✓</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 pr-3 font-semibold">∇L_JEPA 更新范围</td>
+                <td class="py-2.5 px-3 text-[var(--muted-foreground)]">—</td>
+                <td class="py-2.5 px-3">仅 L0..L_{k-1} + 外置 P_ψ（可能与深层 L_text 早期拔河）</td>
+                <td class="py-2.5 pl-3 font-semibold text-[var(--success)]">L0..L_{N-1} 全层 LoRA 协同对齐（无浅深层割裂）</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 pr-3 font-semibold">推理期预测器权重留存率</td>
+                <td class="py-2.5 px-3 text-[var(--muted-foreground)]">—</td>
+                <td class="py-2.5 px-3 text-[var(--warning)]">0%（P_ψ 权重在推理期全部丢弃）</td>
+                <td class="py-2.5 pl-3 font-semibold text-[var(--success)]">100%（非线性预测能力全部沉淀在高层 LoRA 内）</td>
+              </tr>
+              <tr class="bg-[var(--content)]">
+                <td class="py-2.5 pr-3 font-semibold">推理期额外参数与延迟</td>
+                <td class="py-2.5 px-3 font-mono text-[var(--success)] font-bold">+0 / +0 ms</td>
+                <td class="py-2.5 px-3 font-mono text-[var(--success)] font-bold">+0 / +0 ms</td>
+                <td class="py-2.5 pl-3 font-mono text-[var(--success)] font-bold">+0 / +0 ms</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 4 Research Questions -->
+      <div class="bg-[var(--card)] border border-[var(--card-border)] rounded-xl p-4 space-y-2.5">
+        <h2 class="text-sm sm:text-base font-bold">论文四大核心研究问题（Research Questions）</h2>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          <div class="p-3.5 rounded-lg bg-[var(--content)] border border-[var(--border)] space-y-1">
+            <div class="font-bold text-[var(--primary)]">RQ1（理解抗噪与 Spoken QA）：</div>
+            <p class="text-[var(--muted-foreground)]">在 0 外部编码器、推理图 100% 相同的约束下，Clean-Target Causal JEPA 能否在 <strong>test-other / SNR=5dB / SNR=0dB 强噪 ASR</strong> 与 <strong>VoiceBench Spoken QA</strong> 上全面超越原版 Mel-LLM？</p>
+          </div>
+          <div class="p-3.5 rounded-lg bg-[var(--content)] border border-[var(--border)] space-y-1">
+            <div class="font-bold text-[var(--primary)]">RQ2（生成防捷径与长句稳定性）：</div>
+            <p class="text-[var(--muted-foreground)]">复用原版 Mel-LLM <code class="text-[var(--code-foreground)]">TrueMELLEHead</code> 时，训练态 Causal JEPA 究竟强化文本条件依赖（提高 <code class="text-[var(--code-foreground)]">R_text</code>、压低长句漂移 WER），还是加剧局部声学惯性？</p>
+          </div>
+          <div class="p-3.5 rounded-lg bg-[var(--content)] border border-[var(--chart-4)] space-y-1">
+            <div class="font-bold text-[var(--chart-4)]">RQ3（核心新发现 · 外置 MLP vs 高层 LLM 自预测）：</div>
+            <p class="text-[var(--muted-foreground)]">用<strong>高层 LLM 本身（方案 C）</strong>替代外置非线性 MLP（方案 B）充当 JEPA Predictor，是否能同时消除浅深层目标拔河、赋予预测器跨模态文本注意力，并把 100% 的预测器容量沉淀至推理期？</p>
+          </div>
+          <div class="p-3.5 rounded-lg bg-[var(--content)] border border-[var(--border)] space-y-1">
+            <div class="font-bold text-[var(--primary)]">RQ4（参数尺度扩展律）：</div>
+            <p class="text-[var(--muted-foreground)]">从 <code class="text-[var(--code-foreground)]">Qwen2.5-0.5B (24L)</code> 扩展到 <code class="text-[var(--code-foreground)]">Qwen3-1.7B (28L)</code> 时，更深更大的高层与浅中层是否进一步放大 Self-Predictive JEPA 的净收益？</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========================================================================= -->
+    <!-- TAB 3: MEL-LLM 6-GAP ALIGNMENT & EXACT EQUATIONS                          -->
+    <!-- ========================================================================= -->
+    <section id="tab-melle_math" class="tab-panel hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--card-border)] rounded-xl p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h2 class="text-sm sm:text-base font-bold">严格对齐原版 Mel-LLM (2606.10231) &amp; MELLE (2407.08551) 的 6 项基线补齐</h2>
+          <span class="text-xs font-mono text-[var(--success)]">Commit bd5bd6b + 920b857 · 全项单测通过</span>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+          <div class="p-3.5 rounded-lg bg-[var(--content)] border border-[var(--border)] space-y-1.5">
+            <div class="font-bold text-[var(--foreground)]">① 取消后验泄漏网 q(z|M_k)，还原 Mel 同维直采样</div>
+            <p class="text-[var(--muted-foreground)]">100% 从 <code class="text-[var(--code-foreground)]">LN(h_k^top)</code> 直接预测 <code class="text-[var(--code-foreground)]">200</code> 维 <code class="text-[var(--code-foreground)]">(μ_k, log σ_k²)</code>，采样 <code class="text-[var(--code-foreground)]">z_k = μ_k + σ_k ⊙ ε</code> 经 3 层 256 维 <code class="text-[var(--code-foreground)]">tanh + 0.5 Dropout</code> 残差 MLP 输出粗谱 <code class="text-[var(--code-foreground)]">m̂_k = z_k + MLP_res(z_k)</code>。</p>
+          </div>
+          <div class="p-3.5 rounded-lg bg-[var(--content)] border border-[var(--border)] space-y-1.5">
+            <div class="font-bold text-[var(--foreground)]">② r=2 (21.33 ms / 46.88 Hz) + 整句 5 层 Conv1D Post-Net</div>
+            <p class="text-[var(--muted-foreground)]">严格对齐原版 <code class="text-[var(--code-foreground)]">r = 2</code> 亚音素稳态尺度；整句级 5 层 <code class="text-[var(--code-foreground)]">Conv1D(k=5, ch=256)</code> 精修网采用逐帧 LayerNorm，实测批填充不变性误差精确 <code class="text-[var(--code-foreground)]">0.00e+00</code>。</p>
+          </div>
+          <div class="p-3.5 rounded-lg bg-[var(--content)] border border-[var(--border)] space-y-1.5">
+            <div class="font-bold text-[var(--foreground)]">③ 3 层 0.5 Dropout MelPreNet（训练与推理双态开启）</div>
+            <p class="text-[var(--muted-foreground)]">复现 Mel-LLM Table 5 核心发现（Dropout 0.5→0.1 会令 WER 从 14.75% 恶化至 85.51%）；但在 <strong>Clean EMA Teacher</strong> 与 <strong>ASR 联合对齐分支</strong> 中严格关闭 Dropout。</p>
+          </div>
+          <div class="p-3.5 rounded-lg bg-[var(--content)] border border-[var(--border)] space-y-1.5">
+            <div class="font-bold text-[var(--foreground)]">④ 负频谱通量 ℒ_flux + 目标锚定先验 ℒ_KL 解析均衡</div>
+            <p class="text-[var(--muted-foreground)]">采用原版防停滞/防复读通量项 <code class="text-[var(--code-foreground)]">ℒ_flux = -||μ_t - y_{t-1}||₁</code>（权重 0.5，在 1.25× 自然帧变率处平滑封顶）与 <code class="text-[var(--code-foreground)]">λ_KL = 0.05</code>（400 步线性预热）。</p>
+          </div>
+          <div class="p-3.5 rounded-lg bg-[var(--content)] border border-[var(--border)] space-y-1.5">
+            <div class="font-bold text-[var(--foreground)]">⑤ 完整短句 Ref_Text ↔ Ref_Mel 100% 词级对齐提示</div>
+            <p class="text-[var(--muted-foreground)]">筛选同说话人 1.2–4.5s 完整不截断参考句，构造 <code class="text-[var(--code-foreground)]">[Text(Ref_Text + Target_Text), &lt;BOS&gt;, Ref_Mel, M̃_{&lt;k}]</code>，令注意力指针在参考音频末帧无缝切换至目标文本首词。</p>
+          </div>
+          <div class="p-3.5 rounded-lg bg-[var(--content)] border border-[var(--border)] space-y-1.5">
+            <div class="font-bold text-[var(--foreground)]">⑥ 同主干零额外显存 0.5·ℒ_ASR 联合对齐</div>
+            <p class="text-[var(--muted-foreground)]">复用同一 <code class="text-[var(--code-foreground)]">sys_proj + LoRA + lm_head</code> 分步反传 <code class="text-[var(--code-foreground)]">0.5·ℒ_ASR</code>（0 额外峰值显存），解决纯文本底座随机 LoRA 初始化无声收敛难题，且对 A/B/C 三路完全公平。</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Exact Loss Equations -->
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div class="bg-[var(--card)] border border-[var(--card-border)] rounded-xl p-4 space-y-2">
+          <div class="text-xs font-semibold text-[var(--primary)]">TTS 联合训练目标（Arm A / B / C 统一公式）</div>
+          <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--border)] font-mono text-xs leading-relaxed overflow-x-auto">
+            ℒ_TTS = ℒ_reg + 0.05·α(t)·ℒ_KL + 0.5·ℒ_flux + ℒ_stop + 0.5·ℒ_ASR + λ_JEPA(t)·ℒ_JEPA<br/><br/>
+            • 方案 A (none)     : λ_JEPA = 0<br/>
+            • 方案 B (mlp)      : ŷ_{k,Δ} = P_ψ(h_k^mid + e_Δ)   [2L 512-d GELU MLP]<br/>
+            • 方案 C (upper_llm): ŷ_{k,Δ} = W_Δ · LN(h_k^top)    [无激活单层线性读出]<br/>
+            • ℒ_JEPA = (1/5) Σ_{Δ∈{0,2,4,8,12}} MSE_mask(ŷ_{k,Δ}, sg(LN(h̄_{k+Δ}^clean)))
+          </div>
+        </div>
+        <div class="bg-[var(--card)] border border-[var(--card-border)] rounded-xl p-4 space-y-2">
+          <div class="text-xs font-semibold text-[var(--chart-4)]">ASR / Spoken QA 联合训练目标（Arm A / B / C 统一公式）</div>
+          <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--border)] font-mono text-xs leading-relaxed overflow-x-auto">
+            ℒ_ASR = ℒ_text_CE + λ_JEPA(t)·ℒ_JEPA<br/><br/>
+            • 在线输入 : user_mel (Ep ≥ 3 混入 50% MUSAN 0~20 dB 噪声)<br/>
+            • 干净目标 : clean_mel → ema_proj + ema_L0..L_{k-1} (stop-grad ⊘)<br/>
+            • 方案 B (mlp)      : h_k^mid → P_ψ,  λ=0.35, warmup=200<br/>
+            • 方案 C (upper_llm): h_k^top → W_Δ,  λ=0.20, warmup=600, 余弦退火<br/>
+            • 严格未来步距 : Δ ∈ {1, 2, 3, 4} (+80..+320 ms, 强断言 Δ ≥ 1)
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========================================================================= -->
+    <!-- TAB 4: UPDATED 10-GPU 3-VARIANT MATRIX & EXECUTION ROADMAP                -->
+    <!-- ========================================================================= -->
+    <section id="tab-plan" class="tab-panel hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--card-border)] rounded-xl p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h2 class="text-sm sm:text-base font-bold">10 × RTX A6000 三方案全卡实时排布（GPUs 0,1,4,5 已切入方案 C）</h2>
+          <span class="px-2.5 py-0.5 rounded-full text-xs font-medium bg-[var(--content)] border border-[var(--border)] text-[var(--success)]">
+            已跳过旧 Phase 2 步距/层位消融 · 聚焦三方案主表
+          </span>
+        </div>
+
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                <th class="py-2 pr-2 font-semibold">GPU</th>
+                <th class="py-2 px-2 font-semibold">任务 / 尺度</th>
+                <th class="py-2 px-2 font-semibold">归属方案</th>
+                <th class="py-2 px-2 font-semibold">实验目录名</th>
+                <th class="py-2 px-2 font-semibold">核心受控变量</th>
+                <th class="py-2 pl-2 font-semibold">实时状态（15:53 切卡快照）</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-[var(--border)]">
+              <tr>
+                <td class="py-2.5 pr-2 font-mono font-bold">GPU 2</td>
+                <td class="py-2.5 px-2">TTS · 0.5B</td>
+                <td class="py-2.5 px-2 font-semibold">方案 A (None)</td>
+                <td class="py-2.5 px-2 font-mono">melle_05b_none</td>
+                <td class="py-2.5 px-2">原版 Mel-LLM (r=2, 无 JEPA)</td>
+                <td class="py-2.5 pl-2 text-[var(--success)]">运行中 · Ep1 step 1000/1038 · loss_speech 1.067 (即将出 Ep1 WER)</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 pr-2 font-mono font-bold text-[var(--primary)]">GPU 3</td>
+                <td class="py-2.5 px-2">TTS · 0.5B</td>
+                <td class="py-2.5 px-2 font-semibold text-[var(--primary)]">方案 B (MLP)</td>
+                <td class="py-2.5 px-2 font-mono">melle_05b_jepa</td>
+                <td class="py-2.5 px-2">L16 外置 MLP JEPA (Δ=0,2,4,8,12)</td>
+                <td class="py-2.5 pl-2 text-[var(--success)]">运行中 · Ep1 step 900/1038 · loss_speech 1.112 · jepa_cos=0.844</td>
+              </tr>
+              <tr class="bg-[var(--content)]">
+                <td class="py-2.5 pr-2 font-mono font-bold text-[var(--chart-4)]">GPU 0</td>
+                <td class="py-2.5 px-2">TTS · 0.5B</td>
+                <td class="py-2.5 px-2 font-bold text-[var(--chart-4)]">方案 C (Upper ★)</td>
+                <td class="py-2.5 px-2 font-mono">melle_05b_upper_jepa</td>
+                <td class="py-2.5 px-2">L16..L23 高层自预测 + 线性读出 W_Δ</td>
+                <td class="py-2.5 pl-2 text-[var(--chart-4)] font-semibold">已切换启跑 · 方案 C 0.5B TTS (Upper-LLM Predictor)</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 pr-2 font-mono font-bold">GPU 6</td>
+                <td class="py-2.5 px-2">TTS · 1.7B</td>
+                <td class="py-2.5 px-2 font-semibold">方案 A (None)</td>
+                <td class="py-2.5 px-2 font-mono">melle_17b_none</td>
+                <td class="py-2.5 px-2">原版 Mel-LLM (r=2, 无 JEPA)</td>
+                <td class="py-2.5 pl-2 text-[var(--success)]">运行中 · Ep1 step 700/1038 · loss_speech 1.149 · loss_asr 3.412</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 pr-2 font-mono font-bold text-[var(--primary)]">GPU 9</td>
+                <td class="py-2.5 px-2">TTS · 1.7B</td>
+                <td class="py-2.5 px-2 font-semibold text-[var(--primary)]">方案 B (MLP)</td>
+                <td class="py-2.5 px-2 font-mono">melle_17b_jepa</td>
+                <td class="py-2.5 px-2">L19 外置 MLP JEPA (Δ=0,2,4,8,12)</td>
+                <td class="py-2.5 pl-2 text-[var(--success)]">运行中 · Ep1 step 650/1038 · loss_speech 1.166 · jepa_cos=0.880</td>
+              </tr>
+              <tr class="bg-[var(--content)]">
+                <td class="py-2.5 pr-2 font-mono font-bold text-[var(--chart-4)]">GPU 1</td>
+                <td class="py-2.5 px-2">TTS · 1.7B</td>
+                <td class="py-2.5 px-2 font-bold text-[var(--chart-4)]">方案 C (Upper ★)</td>
+                <td class="py-2.5 px-2 font-mono">melle_17b_upper_jepa</td>
+                <td class="py-2.5 px-2">L19..L27 高层自预测 + 线性读出 W_Δ</td>
+                <td class="py-2.5 pl-2 text-[var(--chart-4)] font-semibold">已切换启跑 · 方案 C 1.7B TTS (Upper-LLM Predictor)</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 pr-2 font-mono font-bold">GPU 7</td>
+                <td class="py-2.5 px-2">ASR/QA · 1.7B</td>
+                <td class="py-2.5 px-2 font-semibold">方案 A (None)</td>
+                <td class="py-2.5 px-2 font-mono">arm_none</td>
+                <td class="py-2.5 px-2">纯 Encoder-Free Mel-LLM 基线</td>
+                <td class="py-2.5 pl-2 text-[var(--success)]">运行中 · Ep4 step 3250/8910 · Ep3 WER 72.91% · loss_text 0.664</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 pr-2 font-mono font-bold text-[var(--primary)]">GPU 8</td>
+                <td class="py-2.5 px-2">ASR/QA · 1.7B</td>
+                <td class="py-2.5 px-2 font-semibold text-[var(--primary)]">方案 B (MLP)</td>
+                <td class="py-2.5 px-2 font-mono">arm_jepa_anneal</td>
+                <td class="py-2.5 px-2">L19 外置 MLP JEPA (余弦退火)</td>
+                <td class="py-2.5 pl-2 text-[var(--warning)]">运行中 · Ep3 step 2600/8910 · loss_text 3.147（浅深层拔河）</td>
+              </tr>
+              <tr class="bg-[var(--content)]">
+                <td class="py-2.5 pr-2 font-mono font-bold text-[var(--chart-4)]">GPU 4</td>
+                <td class="py-2.5 px-2">ASR/QA · 0.5B</td>
+                <td class="py-2.5 px-2 font-bold text-[var(--chart-4)]">方案 C (Upper ★)</td>
+                <td class="py-2.5 px-2 font-mono">qwen05b_upper_jepa</td>
+                <td class="py-2.5 px-2">L16..L23 高层自预测 (Δ=1..4, λ=0.20)</td>
+                <td class="py-2.5 pl-2 text-[var(--chart-4)] font-semibold">已切换启跑 · 今晚 ~23:30 直出 0.5B 三方案终表对决</td>
+              </tr>
+              <tr class="bg-[var(--content)]">
+                <td class="py-2.5 pr-2 font-mono font-bold text-[var(--chart-4)]">GPU 5</td>
+                <td class="py-2.5 px-2">ASR/QA · 1.7B</td>
+                <td class="py-2.5 px-2 font-bold text-[var(--chart-4)]">方案 C (Upper ★)</td>
+                <td class="py-2.5 px-2 font-mono">qwen17b_upper_jepa</td>
+                <td class="py-2.5 px-2">L19..L27 高层自预测 (Δ=1..4, λ=0.20)</td>
+                <td class="py-2.5 pl-2 text-[var(--chart-4)] font-semibold">已切换启跑 · 今晚 ~20:00 验证能否消除 GPU 8 拔河</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Updated 2-Stage Focused Roadmap -->
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div class="bg-[var(--card)] border-2 border-[var(--primary)] rounded-xl p-4 space-y-2">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-bold text-[var(--primary)]">Phase 1 · 10 卡三方案全对称主表（执行中）</span>
+            <span class="px-2 py-0.5 rounded text-xs bg-[var(--primary)] text-[var(--primary-foreground)]">ACTIVE</span>
+          </div>
+          <ul class="space-y-1.5 text-xs text-[var(--muted-foreground)] list-disc pl-4">
+            <li><strong class="text-[var(--foreground)]">立即节点 (~15:30)</strong>：待 GPU 2 (<code class="text-[var(--code-foreground)]">melle_05b_none</code>) 产出 Epoch 1 首轮 Whisper WER 确认发声链路正常后，立刻回收 GPUs 0, 1, 4, 5，一次性齐发 4 卡 <strong>方案 C (Upper-LLM-as-JEPA-Predictor)</strong>；</li>
+            <li><strong class="text-[var(--foreground)]">十卡齐跑完整 2×2×3 矩阵</strong>：<code class="text-[var(--code-foreground)]">{0.5B, 1.7B} × {ASR/QA, TTS} × {None, External-MLP, Upper-LLM}</code>，零混杂变量、全卡自动跑完三维诊断与自动锁卡。</li>
+          </ul>
+        </div>
+        <div class="bg-[var(--card)] border border-[var(--card-border)] rounded-xl p-4 space-y-2">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-bold text-[var(--foreground)]">Phase 2 · 胜出方案数据扩规模与单权重统一评测</span>
+            <span class="px-2 py-0.5 rounded text-xs bg-[var(--content)] border border-[var(--border)] text-[var(--muted-foreground)]">SCALING</span>
+          </div>
+          <ul class="space-y-1.5 text-xs text-[var(--muted-foreground)] list-disc pl-4">
+            <li><strong class="text-[var(--foreground)]">扩数据冲顶会指标</strong>：锁定三方案中的胜出架构，扩至 <code class="text-[var(--code-foreground)]">LibriSpeech 460h/960h + LibriTTS-R 360h/585h</code>；</li>
+            <li><strong class="text-[var(--foreground)]">单检查点听说一体</strong>：依托内置的 <code class="text-[var(--code-foreground)]">Mel↔Text</code> 共享主干对齐，在同一导出权重上同时汇报 ASR、Noisy ASR、VoiceBench QA 与 Zero-Shot TTS 指标。</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========================================================================= -->
+    <!-- TAB 5: VERIFIED FINDINGS & DIAGNOSTICS                                    -->
+    <!-- ========================================================================= -->
+    <section id="tab-findings" class="tab-panel hidden space-y-4">
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div class="bg-[var(--card)] border border-[var(--card-border)] rounded-xl p-4 space-y-3">
+          <h3 class="text-sm font-bold">前期已锁定的 5 项实证依据（直接支撑方案演进）</h3>
+          <div class="space-y-2.5 text-xs">
+            <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--border)]">
+              <div class="font-semibold text-[var(--success)]">1. Causal JEPA 全面击败 VAP 能量预测</div>
+              <p class="text-[var(--muted-foreground)] mt-1">P0-3 0.5B 受控评测中，JEPA 在 <code class="text-[var(--code-foreground)]">test-clean / test-other / SNR=5dB / SNR=0dB</code> 四个集合全部胜出（clean 领先 2.35%）。</p>
+            </div>
+            <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--border)]">
+              <div class="font-semibold text-[var(--success)]">2. 文本依赖度 R_text 提升 6.2 倍 (+1.32% → +8.13%)</div>
+              <p class="text-[var(--muted-foreground)] mt-1">Round-1 Exp A 实测证实：干净目标 Causal JEPA 并未加剧声学惯性捷径，反而迫使模型提前读取前缀文本（10–20s 长句 3-gram 复读率 0.0%）。</p>
+            </div>
+            <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--border)]">
+              <div class="font-semibold text-[var(--chart-4)]">3. 1.7B ASR 浅深层拔河直接催生“方案 C (Upper-LLM 自预测)”</div>
+              <p class="text-[var(--muted-foreground)] mt-1">GPU 8 外置 MLP 方案在 Epoch 2–3 出现浅中层与深层 <code class="text-[var(--code-foreground)]">L_text</code> 早期拔河（loss_text 3.08 vs GPU 7 1.02），直接验证了消除外置 MLP、让高层 LLM 协同充当预测器的理论动机。</p>
+            </div>
+            <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--border)]">
+              <div class="font-semibold text-[var(--success)]">4. [29+8+29] 滑窗 Vocos 流式声码无损验证</div>
+              <p class="text-[var(--muted-foreground)] mt-1">Exp D 实测流式滑窗重建信噪比 <code class="text-[var(--code-foreground)]">25.71 dB</code>，时长比 <code class="text-[var(--code-foreground)]">1.0024</code>，Whisper WER 与整句解码完全一致（2.72% vs 2.72%）。</p>
+            </div>
+            <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--border)]">
+              <div class="font-semibold text-[var(--warning)]">5. 单点串联 CTC 对抗膨胀与原版 MELLE 切换依据</div>
+              <p class="text-[var(--muted-foreground)] mt-1">证实串联 MelCTCEar 虽可打破正交子空间旁路，但在无流形锚定的 <code class="text-[var(--code-foreground)]">(r=0, τ=1)</code> 点会将 Mel 标准差吹大至 2.91——支撑全面回归原版 Mel-LLM 固定任务头做严格单变量验证。</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="bg-[var(--card)] border border-[var(--card-border)] rounded-xl p-4 space-y-3">
+          <h3 class="text-sm font-bold">自动化三维机理诊断套件（eval_p0_2_diagnostics.py）</h3>
+          <p class="text-xs text-[var(--muted-foreground)]">每张 TTS 卡训练结束后自动运行，输出结构化 <code class="text-[var(--code-foreground)]">diagnostics.json</code>：</p>
+          <div class="space-y-2.5 text-xs">
+            <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--border)] space-y-1">
+              <div class="font-bold text-[var(--primary)]">Exp A · Text Reliance Test (R_text)</div>
+              <p class="text-[var(--muted-foreground)]">锁定完全相同的历史音频、参考音色与随机种子，切换“正确文本 / 错误文本 / 空文本”，计算损失与 Mel L1 跳变率 <code class="text-[var(--code-foreground)]">(L_wrong − L_corr) / L_corr</code>，直接量化文本条件依赖。</p>
+            </div>
+            <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--border)] space-y-1">
+              <div class="font-bold text-[var(--primary)]">Exp B · 自回归误差滚雪球曲线 (Scheduled Rollout)</div>
+              <p class="text-[var(--muted-foreground)]">对比 <code class="text-[var(--code-foreground)]">Teacher Forcing (W=1)</code> → <code class="text-[var(--code-foreground)]">Short (0.34s)</code> → <code class="text-[var(--code-foreground)]">Medium (1.37s)</code> → <code class="text-[var(--code-foreground)]">Full Rollout</code> 的 Mel L1 与 Whisper WER 退化斜率，定量检验曝光偏差抑制效果。</p>
+            </div>
+            <div class="p-3 rounded-lg bg-[var(--content)] border border-[var(--border)] space-y-1">
+              <div class="font-bold text-[var(--primary)]">Exp C · 0–30s 长句四段分桶压力评测</div>
+              <p class="text-[var(--muted-foreground)]">按 <code class="text-[var(--code-foreground)]">0–5s / 5–10s / 10–20s / 20–30s</code> 分层统计 Whisper WER、零样本音色相似度（Speaker SIM）、3-gram 复读率与早停率，避免短句均值掩盖长句收益。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    const TABS = ['figures', 'comparison', 'melle_math', 'plan', 'findings'];
+
+    function switchTab(target) {
+      TABS.forEach(id => {
+        const panel = document.getElementById('tab-' + id);
+        const btn = document.getElementById('tab-btn-' + id);
+        if (id === target) {
+          panel.classList.remove('hidden');
+          btn.className = 'tab-btn px-3.5 py-2 rounded-lg text-xs sm:text-sm font-semibold bg-[var(--primary)] text-[var(--primary-foreground)] transition';
+        } else {
+          panel.classList.add('hidden');
+          btn.className = 'tab-btn px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium bg-[var(--card)] text-[var(--muted-foreground)] border border-[var(--border)] hover:text-[var(--foreground)] transition';
+        }
+      });
+    }
+
+    function setFig1Stage(stage) {
+      const btnTrain = document.getElementById('f1-stage-train');
+      const btnInfer = document.getElementById('f1-stage-infer');
+      const auxGroup = document.getElementById('f1-train-only');
+      const stamp = document.getElementById('f1-pruned-stamp');
+      const activeCls = 'px-2.5 py-1 rounded-md font-semibold bg-[var(--primary)] text-[var(--primary-foreground)]';
+      const idleCls = 'px-2.5 py-1 rounded-md font-medium text-[var(--muted-foreground)]';
+
+      if (stage === 'infer') {
+        btnTrain.className = idleCls;
+        btnInfer.className = activeCls;
+        auxGroup.classList.add('train-only-pruned');
+        stamp.classList.add('visible');
+      } else {
+        btnTrain.className = activeCls;
+        btnInfer.className = idleCls;
+        auxGroup.classList.remove('train-only-pruned');
+        stamp.classList.remove('visible');
+      }
+    }
+
+    function setFig1Track(mode) {
+      const ids = ['both', 'asr', 'tts'];
+      const activeCls = 'px-2.5 py-1 rounded-md font-semibold bg-[var(--primary)] text-[var(--primary-foreground)]';
+      const idleCls = 'px-2.5 py-1 rounded-md font-medium text-[var(--muted-foreground)]';
+      ids.forEach(m => {
+        document.getElementById('f1-track-' + m).className = (m === mode) ? activeCls : idleCls;
+      });
+
+      const asrIn = document.getElementById('f1-asr-input');
+      const asrOut = document.getElementById('f1-asr-output');
+      const ttsIn = document.getElementById('f1-tts-input');
+      const ttsOut = document.getElementById('f1-tts-output');
+
+      const setGroup = (el, active) => {
+        el.classList.toggle('track-active', active);
+        el.classList.toggle('track-dimmed', !active);
+      };
+      setGroup(asrIn, mode === 'both' || mode === 'asr');
+      setGroup(asrOut, mode === 'both' || mode === 'asr');
+      setGroup(ttsIn, mode === 'both' || mode === 'tts');
+      setGroup(ttsOut, mode === 'both' || mode === 'tts');
+    }
+
+    // Export publication-ready standalone SVG with resolved CSS variables
+    function downloadSVG(svgId, filename) {
+      const orig = document.getElementById(svgId);
+      const clone = orig.cloneNode(true);
+      const rootStyle = getComputedStyle(document.documentElement);
+      const varMap = {};
+      [
+        '--background', '--content', '--card', '--card-border', '--border',
+        '--foreground', '--muted-foreground', '--primary', '--primary-foreground',
+        '--success', '--warning', '--error', '--chart-1', '--chart-2', '--chart-3', '--chart-4'
+      ].forEach(v => {
+        const val = rootStyle.getPropertyValue(v).trim();
+        if (val) varMap[v] = val;
+      });
+
+      // Inject inline style block & resolve var(...) so exported SVG renders in Illustrator / LaTeX / Chrome
+      const styleEl = document.createElementNS('http://www.w3.org/2000/svg', 'style');
+      styleEl.textContent = Array.from(document.styleSheets)
+        .map(s => { try { return Array.from(s.cssRules).map(r => r.cssText).join('\n'); } catch { return ''; } })
+        .join('\n');
+      clone.insertBefore(styleEl, clone.firstChild);
+
+      let xml = new XMLSerializer().serializeToString(clone);
+      Object.entries(varMap).forEach(([k, v]) => {
+        xml = xml.split('var(' + k + ')').join(v);
+      });
+      const blob = new Blob([xml], { type: 'image/svg+xml;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    }
+  </script>
+</body>
+</html>

@@ -1,11 +1,24 @@
-# Encoder-free & Decoder-free 全双工语音大模型深度研读与专家汇报
+# Encoder-Free & Codec-Free Speech-LLM with Training-Only Causal JEPA
 
-本仓库包含**两份面向不同受众的交互式 HTML 报告**，共享 13 张官方论文架构原图与 5 张原创高清原理矢量 SVG，支持暗/亮主题切换、KaTeX 公式渲染、目录高亮与点击图片全屏放大：
+本仓库包含完整的 **Encoder-Free & Codec-Free Speech-LLM（Mel-LLM + Training-Only Causal JEPA）** 研究代码、论文级架构图谱、三方案受控验证套件，以及前期全双工语音大模型文献深度研读报告。
 
-| 版本 | 入口文件 | 适用场景与特点 |
+## 最新核心方案与论文级架构文档（2026-12 更新）
+
+我们以原版 **Mel-LLM (`arXiv:2606.10231`) / MELLE (`arXiv:2407.08551`)** 为严格受控基线（固定顶层任务头与零开销推理图完全一致），在 `Qwen2.5-0.5B` 与 `Qwen3-1.7B` 双尺度上，同时在 **ASR / 强噪 ASR / VoiceBench Spoken QA** 与 **Zero-Shot Codec-Free Mel TTS (`r=2` Latent Sampling + 5-Layer Conv1D Post-Net)** 上开展三路严格单变量对比：
+
+1. **方案 A · Pure Mel-LLM Baseline** (`--aux-mode none`)
+2. **方案 B · Shallow-Tap External-MLP Causal JEPA** (`--jepa-predictor-mode mlp`)
+3. **方案 C · Upper-LLM-as-JEPA-Predictor / Self-Predictive Speech-LLM ★** (`--jepa-predictor-mode upper_llm`) — 取消外置非线性预测器，直接让高层 LLM (`L_k..L_{N-1}`) 结合全因果与跨模态文本注意力充当 JEPA 预测器，配无激活单层线性读出 `LinearJEPAReadout`，实现 **100% 预测器权重留存高层 LoRA、推理期 +0 参数 / +0 ms 延迟**。
+
+| 文档 / 入口 | 文件路径 | 说明 |
 | :--- | :--- | :--- |
-| **个人研读版（从零精读）** | [`index.html`](./index.html) | 适合系统学习与备查：含零基础音频课（80 维 Log-Mel、RVQ 三层手算、AR/NAR、CE vs 扩散 MSE）、PyTorch 核心伪代码、新手排错视角与篇间承上启下 |
-| **专家汇报版（组会/评审 + PPT 演讲模式）** | [`expert.html`](./expert.html) | 适合面向领域专家做技术汇报与立项评审：去除基础科普与图文 Transfusion 支线，100% 聚焦 6 大纯语音范式（12 页紧凑结构，按 `MELLE → KALL-E → Mel-LLM → VibeVoice → Haru-4B → JEPA` 演进），内置 **一键切换 PPT 演讲翻页模式（按 `P` 键进入，`← / →` 翻页）**，并以 **JEPA-Duplex 最终定稿架构（Encoder-free · VQ-free · Codec-free 全双工）+ 三大核心研究创新 + Stage 0–4 训练路线 + P0→P2 风险优先验证计划** 收官 |
+| **论文级矢量架构图与实验全景（HTML）** | [`docs/jepa_mel_llm_plan.html`](./docs/jepa_mel_llm_plan.html) | 含 **Figures 1–3** 高清矢量论文图（端到端双流管线、三方案并排精细对照、严格因果时间对齐几何），支持训练/推理切换与一键导出 `.svg` |
+| **三方案技术规范与复现命令（Markdown）** | [`docs/jepa_mel_llm_design.md`](./docs/jepa_mel_llm_design.md) | 完整数学公式、防残差捷径铁律、Mel-LLM 6 项原版机制补齐、实证结论与 10 卡复现命令 |
+| **P0-2 TTS 设计与三维诊断文档** | [`docs/p0_2_tts_design.md`](./docs/p0_2_tts_design.md) | Codec-Free 流式 TTS 机制与 Exp A/B/C/D 诊断协议 |
+| **前期文献深度研读版（从零精读）** | [`index.html`](./index.html) | 零基础音频课 + 6 篇经典连续语音大模型源码级拆解 |
+| **专家汇报版（含 PPT 演讲模式）** | [`expert.html`](./expert.html) | 12 页组会立项汇报（按 `P` 键切换 PPT 翻页模式） |
+
+---
 
 ## 覆盖核心文献与架构（2023 – 2026）
 
@@ -21,6 +34,7 @@
 
 - **本地打开**：克隆后在浏览器直接打开 [`index.html`](./index.html) 或 [`expert.html`](./expert.html)。
 - **GitHub Pages**：在仓库 `Settings → Pages` 将 Source 设为 `main` 分支根目录 `/`，即可通过：
+  - 最新三方案论文级架构图谱：`https://shelton1013.github.io/decoder-free/docs/jepa_mel_llm_plan.html`
   - 个人研读版：`https://shelton1013.github.io/decoder-free/`
   - 专家汇报版：`https://shelton1013.github.io/decoder-free/expert.html`
 
@@ -61,21 +75,22 @@ python3 scripts/train_full_duplex.py --synthetic --stage3-steps 20 --stage4-step
 ├── expert.html                          # 专家汇报版（设计原理深挖 + 内置 PPT 翻页模式）
 ├── requirements.txt                     # Python / PyTorch 依赖清单
 ├── README.md
-├── src/jepa_duplex/                     # JEPA-Duplex Track-A 核心包（Modules 1–5）
-│   ├── config.py                        # 统一 24 kHz / 12.5 Hz (80 ms) 音频与架构超参
-│   ├── causal_mel.py                    # Step 0 严格零前瞻 Causal Mel（NumPy + PyTorch）与 Per-Bin MVN
-│   ├── causal_vocoder.py                # Stage 0 轻量流式因果 Vocoder (2–5M) + MR-STFT / 多尺度判别器
-│   ├── frontend.py                      # M1 三流单位置相加前端（Linear_user / Linear_sys / Text Embedding）
-│   ├── backbone_jepa.py                 # M2 Unified Causal LLM (L1–20 LoRA, L21–32 冻结) + 训练态干净用户 JEPA
-│   ├── heads.py                         # M3 三路解耦输出头（Text / Speech Activity / Turn-taking）
-│   ├── meanflow.py                      # M4 8×80 Mel 空间 One-Step MeanFlow（支持 mlp 与 temporal+lookback 消融）
-│   ├── playback.py                      # M5B PlaybackController（防截断持续音、8 ms 淡出与实际播放回灌）
-│   └── model.py                         # 完整 JEPADuplexModel（Stage 1–4 冻结调度、JEPA 剪枝与 80 ms 流式推理）
-├── scripts/                             # P0–P2 分阶段实验与训练入口
-│   ├── train_p0_vocoder.py              # P0-1 / Stage 0 轻量因果 Vocoder 独立预训练与流式验收
-│   ├── train_p0_meanflow_tts.py         # P0-2 / Stage 2 Mel 空间 MeanFlow 4L MLP vs Temporal 消融
-│   ├── train_p0_jepa_asr.py             # P0-3 / Stage 1 Encoder-free LLM ± Causal JEPA 对照实验
-│   └── train_full_duplex.py             # P1/P2 / Stage 3–4 全双工抗回声联调、策略微调与 80 ms 实时推理测速
+├── docs/
+│   ├── jepa_mel_llm_plan.html           # 论文级三方案交互式矢量图谱（Figures 1–3 + 一键导出 SVG）
+│   ├── jepa_mel_llm_design.md           # 三方案完整技术方案、数学目标与 10 卡复现命令
+│   └── p0_2_tts_design.md               # Codec-Free TTS 架构与 Exp A/B/C/D 诊断说明
+├── src/jepa_duplex/                     # 核心 PyTorch 模型与数据模块
+│   ├── qwen_p0_asr.py                   # Qwen2.5/Qwen3 纯无编码器 ASR/QA（None / External-MLP / Upper-LLM LinearJEPAReadout）
+│   ├── qwen_p0_tts.py                   # 原版 Mel-LLM/MELLE r=2 Latent Sampling + Post-Net + 0.5 PreNet + Joint ASR + JEPA (MLP/Upper-LLM)
+│   ├── data_p0.py / data_p0_tts.py      # LibriSpeech / MUSAN / VoiceBench / LibriTTS-R 完整短句对齐数据管线
+│   ├── config.py / causal_mel.py        # 因果 Mel 与全局 Per-Bin MVN
+│   ├── causal_vocoder.py / meanflow.py  # 因果声码器与 MeanFlow 探索模块
+│   └── frontend.py / backbone_jepa.py / heads.py / playback.py / model.py
+├── scripts/                             # 真实 Qwen2.5/Qwen3 训练与自动化评测入口
+│   ├── run_p0_3_qwen_jepa.py            # ASR + 5dB/0dB 抗噪 + VoiceBench QA 三方案受控训练与评测
+│   ├── run_p0_2_qwen_tts.py             # Zero-Shot Mel-LLM TTS 三方案受控训练与 Whisper WER 评测
+│   ├── eval_p0_2_diagnostics.py         # 零训练成本 Exp A (R_text) / Exp B (Rollout) / Exp C (0-30s分桶) / Exp D (流式Vocos)
+│   └── train_p0_*.py / train_full_duplex.py
 ├── tests/                               # 自动化验证套件
 │   ├── test_causal_mel_and_playback.py  # 纯 NumPy 严格因果零前瞻、流式等价、MVN 与 PlaybackController 测试
 │   └── test_torch_pipeline.py           # PyTorch 全链路单元测试（Vocoder/JEPA/MeanFlow JVP/Stage 冻结/流式推理）
