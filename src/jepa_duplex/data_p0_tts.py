@@ -103,13 +103,14 @@ class VocosMelHelper:
         self.patch_frames = 8  # 8 * 256 = 2048 samples = 85.33 ms (11.72 Hz)
 
     @torch.no_grad()
-    def wav_to_patches(self, wav_1d: np.ndarray, max_ticks: int = 180) -> np.ndarray:
-        """1D 24 kHz float32 waveform -> [K, 8, 100] float32 raw Vocos Log-Mel patches."""
+    def wav_to_patches_with_flag(self, wav_1d: np.ndarray, max_ticks: int = 240) -> Tuple[np.ndarray, bool]:
+        """1D 24 kHz float32 waveform -> ([K, 8, 100] patches, was_truncated)."""
         t = torch.from_numpy(wav_1d.astype(np.float32, copy=False)).unsqueeze(0).to(self.device)
         mel = self.vocos.feature_extractor(t)[0].cpu().numpy()  # [100, T_frames]
         mel = mel.T  # [T_frames, 100]
         max_frames = max_ticks * self.patch_frames
-        if mel.shape[0] > max_frames:
+        was_truncated = bool(mel.shape[0] > max_frames)
+        if was_truncated:
             mel = mel[:max_frames]
         rem = mel.shape[0] % self.patch_frames
         if rem != 0:
@@ -119,7 +120,13 @@ class VocosMelHelper:
         if mel.shape[0] == 0:
             mel = np.full((self.patch_frames, self.n_mels), -11.5, dtype=np.float32)
         n_ticks = mel.shape[0] // self.patch_frames
-        return mel.reshape(n_ticks, self.patch_frames, self.n_mels).astype(np.float32)
+        return mel.reshape(n_ticks, self.patch_frames, self.n_mels).astype(np.float32), was_truncated
+
+    @torch.no_grad()
+    def wav_to_patches(self, wav_1d: np.ndarray, max_ticks: int = 180) -> np.ndarray:
+        """1D 24 kHz float32 waveform -> [K, 8, 100] float32 raw Vocos Log-Mel patches."""
+        patches, _ = self.wav_to_patches_with_flag(wav_1d, max_ticks=max_ticks)
+        return patches
 
     @torch.no_grad()
     def patches_to_wav(self, patches_raw: torch.Tensor) -> torch.Tensor:
@@ -174,7 +181,7 @@ class P0TTSDataset(Dataset):
         items: List[LibriTTSRItem],
         vocos_dir: str,
         mvn: PerBinMVN,
-        max_target_ticks: int = 160,  # ~13.6 s max target utterance
+        max_target_ticks: int = 240,  # ~20.5 s max target utterance (>99% untruncated)
         ref_ticks_range: Tuple[int, int] = (24, 36),  # 2.0 - 3.1 s reference speaker prompt
         deterministic_eval: bool = False,
         mel_clip: float = 5.0,
@@ -197,22 +204,26 @@ class P0TTSDataset(Dataset):
             self._helper = VocosMelHelper(self.vocos_dir, device=torch.device("cpu"))
         return self._helper
 
-    def _load_norm_patches(self, wav_path: str, max_ticks: int) -> np.ndarray:
+    def _load_norm_patches_with_flag(self, wav_path: str, max_ticks: int) -> Tuple[np.ndarray, bool]:
         helper = self._get_helper()
         wav, sr = sf.read(wav_path, dtype="float32")
         wav = resample_to_24k(wav, sr, helper.sample_rate)
-        raw = helper.wav_to_patches(wav, max_ticks=max_ticks)
+        raw, was_truncated = helper.wav_to_patches_with_flag(wav, max_ticks=max_ticks)
         norm = self.mvn.normalize(raw)
         if self.mel_clip > 0:
             norm = np.clip(norm, -self.mel_clip, self.mel_clip)
-        return norm.astype(np.float32)
+        return norm.astype(np.float32), was_truncated
+
+    def _load_norm_patches(self, wav_path: str, max_ticks: int) -> np.ndarray:
+        patches, _ = self._load_norm_patches_with_flag(wav_path, max_ticks=max_ticks)
+        return patches
 
     def __len__(self) -> int:
         return len(self.items)
 
     def __getitem__(self, idx: int) -> Dict[str, object]:
         it = self.items[idx]
-        target_mel = self._load_norm_patches(it.wav_path, max_ticks=self.max_target_ticks)
+        target_mel, was_truncated = self._load_norm_patches_with_flag(it.wav_path, max_ticks=self.max_target_ticks)
 
         # Pick a different utterance from the same speaker for 2-3 s zero-shot timbre anchoring
         same_spk = self.spk_to_indices[it.speaker_id]
@@ -234,6 +245,7 @@ class P0TTSDataset(Dataset):
         return {
             "ref_mel": torch.from_numpy(ref_mel),
             "target_mel": torch.from_numpy(target_mel),
+            "is_truncated": was_truncated,
             "text": it.text,
             "norm_text": normalize_english_text(it.text),
             "speaker_id": it.speaker_id,
@@ -246,6 +258,7 @@ def collate_p0_tts(batch: List[Dict[str, object]]) -> Dict[str, object]:
     bsz = len(batch)
     ref_lens = [int(b["ref_mel"].shape[0]) for b in batch]     # type: ignore[union-attr]
     tgt_lens = [int(b["target_mel"].shape[0]) for b in batch]  # type: ignore[union-attr]
+    trunc_flags = [bool(b.get("is_truncated", False)) for b in batch]
     max_r = max(ref_lens)
     max_k = max(tgt_lens)
     pf = int(batch[0]["target_mel"].shape[1])                  # type: ignore[union-attr]
@@ -267,6 +280,7 @@ def collate_p0_tts(batch: List[Dict[str, object]]) -> Dict[str, object]:
         "target_mel": target_mel,
         "target_lens": torch.tensor(tgt_lens, dtype=torch.long),
         "target_valid_mask": valid_mask,
+        "target_truncated": torch.tensor(trunc_flags, dtype=torch.bool),
         "texts": [str(b["text"]) for b in batch],
         "norm_texts": [str(b["norm_text"]) for b in batch],
         "speaker_ids": [str(b["speaker_id"]) for b in batch],

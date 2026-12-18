@@ -112,7 +112,8 @@ def evaluate_tts(
     device: torch.device,
     out_wav_dir: str,
     n_samples: int = 24,
-    step_list: Tuple[int, ...] = (1, 2, 8),
+    step_list: Tuple[int, ...] = (1, 2),
+    cfg_scale: float = 1.0,
     whisper_eval: Optional[WhisperEvaluator] = None,
 ) -> Dict[str, object]:
     model.eval()
@@ -121,10 +122,18 @@ def evaluate_tts(
     mvn_std = torch.from_numpy(mvn.std).to(device)
 
     indices = list(range(min(n_samples, len(eval_ds))))
-    eval_steps = (1,) if model.cfg.head_type == "vae" else step_list
+    if model.cfg.head_type == "vae":
+        eval_modes: List[Tuple[str, int, float]] = [("steps_1", 1, 1.0)]
+    else:
+        eval_modes = [(f"steps_{ns}", ns, 1.0) for ns in step_list]
+        if cfg_scale > 1.01:
+            eval_modes.append((f"steps_1_cfg{cfg_scale:g}", 1, cfg_scale))
+            if 2 in step_list:
+                eval_modes.append((f"steps_2_cfg{cfg_scale:g}", 2, cfg_scale))
+
     results: Dict[str, object] = {}
 
-    for ns in eval_steps:
+    for mode_key, ns, cs in eval_modes:
         refs, wavs_np, jump_ratios, tick_ms, gen_ticks = [], [], [], [], []
         for rank_i, idx in enumerate(indices):
             sample = eval_ds[idx]
@@ -133,7 +142,8 @@ def evaluate_tts(
                 text=str(sample["text"]),
                 ref_mel=ref_mel,
                 n_steps=ns,
-                max_ticks=160,
+                max_ticks=220,
+                cfg_scale=cs,
             )
             mel_raw = mel_norm * mvn_std + mvn_mean
             wav_t = vocos.patches_to_wav(mel_raw).cpu().numpy()
@@ -146,11 +156,11 @@ def evaluate_tts(
             gen_ticks.append(st["gen_ticks"])
 
             if rank_i < 6:
-                sf.write(os.path.join(out_wav_dir, f"sample{rank_i:02d}_s{ns}_{sample['utt_id']}.wav"), wav_t, 24_000)
+                sf.write(os.path.join(out_wav_dir, f"sample{rank_i:02d}_{mode_key}_{sample['utt_id']}.wav"), wav_t, 24_000)
 
         hyps = whisper_eval.transcribe_batch(wavs_np) if whisper_eval is not None else []
         wer = round(compute_wer_list(refs, hyps) * 100.0, 2) if hyps and any(hyps) else -1.0
-        results[f"steps_{ns}"] = {
+        results[mode_key] = {
             "whisper_wer": wer,
             "mean_seam_jump_ratio": round(float(np.mean(jump_ratios)), 3),
             "median_tick_ms": round(float(np.median(tick_ms)), 2),
@@ -178,10 +188,21 @@ def main() -> None:
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--lr-head", type=float, default=5e-4)
     parser.add_argument("--lr-lora", type=float, default=2e-4)
+    parser.add_argument("--prompt-order", choices=["text_first", "ref_first"], default="ref_first")
+    parser.add_argument("--ar-input-mode", choices=["full", "haar_coarse"], default="full")
     parser.add_argument("--history-noise", type=float, default=0.08)
+    parser.add_argument("--span-mask-prob", type=float, default=0.0)
+    parser.add_argument("--full-mask-prob", type=float, default=0.0)
+    parser.add_argument("--text-drop-prob", type=float, default=0.0)
+    parser.add_argument("--eval-cfg-scale", type=float, default=1.0)
+    parser.add_argument("--enable-ctc", action="store_true", help="Enable training-only Character-CTC alignment head")
+    parser.add_argument("--lambda-ctc", type=float, default=0.5)
+    parser.add_argument("--ctc-upsample", type=int, default=4)
     parser.add_argument("--enable-jepa", action="store_true", help="Enable training-only System-Side Clean-Target Causal JEPA")
+    parser.add_argument("--jepa-horizons", type=str, default="0,1,2,3")
     parser.add_argument("--lambda-jepa", type=float, default=0.2)
     parser.add_argument("--jepa-warmup-steps", type=int, default=200)
+    parser.add_argument("--jepa-cosine-decay", action="store_true")
     parser.add_argument("--eval-samples", type=int, default=24)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
@@ -203,11 +224,21 @@ def main() -> None:
         flush=True,
     )
 
+    horizons_tuple = tuple(int(x.strip()) for x in args.jepa_horizons.split(",") if x.strip())
     cfg = QwenTTSConfig(
         model_path=args.model_path,
         head_type=args.head_type,
+        prompt_order=args.prompt_order,
+        ar_input_mode=args.ar_input_mode,
         history_noise_std=args.history_noise,
+        history_span_mask_prob=args.span_mask_prob,
+        history_full_mask_prob=args.full_mask_prob,
+        text_drop_prob=args.text_drop_prob,
+        enable_ctc=args.enable_ctc,
+        lambda_ctc=args.lambda_ctc,
+        ctc_upsample=args.ctc_upsample,
         enable_jepa=args.enable_jepa,
+        jepa_horizons=horizons_tuple,
         lambda_jepa=args.lambda_jepa,
         jepa_warmup_steps=args.jepa_warmup_steps,
     )
@@ -264,15 +295,18 @@ def main() -> None:
         )
         model.train()
         opt.zero_grad(set_to_none=True)
-        a_sp = a_spec = a_stop = a_kl = a_jepa = a_cos = a_std = 0.0
+        a_sp = a_spec = a_stop = a_kl = a_ctc = a_ctcb = a_jepa = a_cos = a_std = 0.0
         mc = 0
 
         for batch in loader:
-            jepa_scale = (
-                min(1.0, float(opt_step + 1) / float(max(1, args.jepa_warmup_steps)))
-                if args.enable_jepa
-                else 0.0
-            )
+            if args.enable_jepa:
+                jepa_scale = min(1.0, float(opt_step + 1) / float(max(1, args.jepa_warmup_steps)))
+                if args.jepa_cosine_decay and opt_step > total_opt_steps // 2:
+                    prog = float(opt_step - total_opt_steps // 2) / float(max(1, total_opt_steps - total_opt_steps // 2))
+                    jepa_scale *= 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+            else:
+                jepa_scale = 0.0
+
             out = model.forward_train(
                 texts=batch["texts"],
                 ref_mel=batch["ref_mel"].to(device, non_blocking=True),
@@ -280,6 +314,7 @@ def main() -> None:
                 target_mel=batch["target_mel"].to(device, non_blocking=True),
                 target_lens=batch["target_lens"].to(device, non_blocking=True),
                 target_valid_mask=batch["target_valid_mask"].to(device, non_blocking=True),
+                target_truncated=batch["target_truncated"].to(device, non_blocking=True),
                 jepa_weight_scale=jepa_scale,
             )
             (out["loss_total"] / float(args.grad_accum)).backward()
@@ -287,6 +322,8 @@ def main() -> None:
             a_spec += float(out["loss_spectral"].item())
             a_stop += float(out["loss_stop"].item())
             a_kl += float(out["loss_kl"].item())
+            a_ctc += float(out["loss_ctc"].item())
+            a_ctcb += float(out["ctc_nonblank"].item())
             a_jepa += float(out["loss_jepa"].item())
             a_cos += float(out["jepa_cos"].item())
             a_std += float(out["jepa_std"].item())
@@ -305,6 +342,8 @@ def main() -> None:
                     rec = {
                         "type": "train",
                         "head_type": args.head_type,
+                        "ar_input_mode": args.ar_input_mode,
+                        "enable_ctc": args.enable_ctc,
                         "enable_jepa": args.enable_jepa,
                         "epoch": epoch,
                         "step": opt_step,
@@ -313,6 +352,8 @@ def main() -> None:
                         "loss_spectral": round(a_spec / mc, 4),
                         "loss_stop": round(a_stop / mc, 4),
                         "loss_kl": round(a_kl / mc, 4),
+                        "loss_ctc": round(a_ctc / mc, 4),
+                        "ctc_nonblank": round(a_ctcb / mc, 4),
                         "loss_jepa": round(a_jepa / mc, 4),
                         "jepa_cos": round(a_cos / mc, 4),
                         "jepa_std": round(a_std / mc, 4),
@@ -323,7 +364,7 @@ def main() -> None:
                     print(json.dumps(rec), flush=True)
                     with metrics_file.open("a", encoding="utf-8") as mf:
                         mf.write(json.dumps(rec) + "\n")
-                a_sp = a_spec = a_stop = a_kl = a_jepa = a_cos = a_std = 0.0
+                a_sp = a_spec = a_stop = a_kl = a_ctc = a_ctcb = a_jepa = a_cos = a_std = 0.0
                 mc = 0
 
                 if args.max_steps > 0 and opt_step >= args.max_steps:
@@ -340,6 +381,7 @@ def main() -> None:
                 device,
                 out_wav_dir=wav_dir,
                 n_samples=min(8, args.eval_samples) if args.max_steps > 0 else args.eval_samples,
+                cfg_scale=args.eval_cfg_scale,
                 whisper_eval=whisper_eval,
             )
             rec = {"type": "dev_eval", "head_type": args.head_type, "epoch": epoch, "step": opt_step, **eval_res}
@@ -347,7 +389,12 @@ def main() -> None:
             with metrics_file.open("a", encoding="utf-8") as mf:
                 mf.write(json.dumps(rec) + "\n")
 
-            s1_wer = float(eval_res["steps_1"]["whisper_wer"])  # type: ignore[index]
+            cand_wers = [
+                float(v["whisper_wer"])  # type: ignore[index]
+                for k_mode, v in eval_res.items()
+                if k_mode.startswith("steps_1") and float(v["whisper_wer"]) >= 0  # type: ignore[index]
+            ]
+            s1_wer = min(cand_wers) if cand_wers else -1.0
             if s1_wer >= 0 and s1_wer < best_wer:
                 best_wer = s1_wer
                 torch.save(model.export_state_dict(), os.path.join(args.out_dir, "best_tts.pt"))
@@ -368,6 +415,8 @@ def main() -> None:
         device,
         out_wav_dir=os.path.join(args.out_dir, "samples", "test_final"),
         n_samples=min(12, args.eval_samples) if args.max_steps > 0 else 50,
+        step_list=(1, 2, 8),
+        cfg_scale=args.eval_cfg_scale,
         whisper_eval=whisper_eval,
     )
     summary_path = os.path.join(args.out_dir, "eval_summary.json")

@@ -222,20 +222,21 @@ def teacher_forced_onestep_mel_l1(
     llm_dtype = inner.embed_tokens.weight.dtype
     k_len = target_mel.size(0)
 
-    t_emb = model._encode_text_prompt(text, device)
     r_emb = model.project_mel(ref_mel.unsqueeze(0))[0]
     bos_emb = model.bos_audio_embed.to(llm_dtype)
-    ar_emb = model.project_mel(target_mel.unsqueeze(0))[0]
-    seq = torch.cat([t_emb, r_emb, bos_emb, ar_emb[: max(k_len - 1, 0)]], dim=0).unsqueeze(0)
+    prefix = model._build_prefix_with_bos(text, r_emb, bos_emb, device)
+    ar_in = model._prepare_ar_feedback_mel(target_mel)
+    ar_emb = model.project_mel(ar_in.unsqueeze(0))[0]
+    seq = torch.cat([prefix, ar_emb[: max(k_len - 1, 0)]], dim=0).unsqueeze(0)
 
     out = inner(inputs_embeds=seq, use_cache=False)
-    st = t_emb.size(0) + r_emb.size(0)
+    st = prefix.size(0) - 1
     h_flat = out.last_hidden_state[0, st : st + k_len].float()
 
     lb_n = model.cfg.lookback_frames
     lb = torch.zeros((k_len, lb_n, model.cfg.n_mels), device=device, dtype=torch.float32)
     if k_len > 1:
-        lb[1:] = target_mel[: k_len - 1, -lb_n :, :].float()
+        lb[1:] = ar_in[: k_len - 1, -lb_n :, :].float()
 
     set_all_seeds(seed)
     if model.cfg.head_type == "temporal_mf":
@@ -330,38 +331,38 @@ def scheduled_window_rollout(
     lb_n = model.cfg.lookback_frames
     temp = 0.8 if model.cfg.head_type == "vae" else 1.0
 
+    r_emb_1d = model.project_mel(ref_mel.unsqueeze(0))[0]
+    bos_emb = model.bos_audio_embed.to(llm_dtype)
+    prefix_1d = model._build_prefix_with_bos(text, r_emb_1d, bos_emb, device)
+    ar_in = model._prepare_ar_feedback_mel(target_mel)
+
     if window_size == 1:
-        t_emb = model._encode_text_prompt(text, device)
-        r_emb = model.project_mel(ref_mel.unsqueeze(0))[0]
-        bos_emb = model.bos_audio_embed.to(llm_dtype)
-        ar_emb = model.project_mel(target_mel.unsqueeze(0))[0]
-        seq = torch.cat([t_emb, r_emb, bos_emb, ar_emb[: max(k_len - 1, 0)]], dim=0).unsqueeze(0)
+        ar_emb = model.project_mel(ar_in.unsqueeze(0))[0]
+        seq = torch.cat([prefix_1d, ar_emb[: max(k_len - 1, 0)]], dim=0).unsqueeze(0)
         out = inner(inputs_embeds=seq, use_cache=False)
-        st = t_emb.size(0) + r_emb.size(0)
+        st = prefix_1d.size(0) - 1
         h_flat = out.last_hidden_state[0, st : st + k_len].float()
         lb = torch.zeros((k_len, lb_n, model.cfg.n_mels), device=device, dtype=torch.float32)
         if k_len > 1:
-            lb[1:] = target_mel[: k_len - 1, -lb_n :, :].float()
+            lb[1:] = ar_in[: k_len - 1, -lb_n :, :].float()
         if model.cfg.head_type == "temporal_mf":
             preds = model.speech_head.sample(h_flat, lookback_mel=lb, n_steps=n_steps, temp=temp)
         else:
             preds = model.speech_head.sample(h_flat, n_steps=n_steps, temp=temp)
         return preds.clamp(-5.0, 5.0)
 
-    t_emb = model._encode_text_prompt(text, device).unsqueeze(0)
-    r_emb = model.project_mel(ref_mel.unsqueeze(0))
-    bos_emb = model.bos_audio_embed.to(llm_dtype).unsqueeze(0)
-    gt_ar_emb = model.project_mel(target_mel.unsqueeze(0))  # [1, K, d]
+    prefix = prefix_1d.unsqueeze(0)
+    gt_ar_emb = model.project_mel(ar_in.unsqueeze(0))  # [1, K, d]
 
     preds_list: List[torch.Tensor] = []
     for b0 in range(0, k_len, window_size):
         b_end = min(b0 + window_size, k_len)
         if b0 == 0:
-            prefill = torch.cat([t_emb, r_emb, bos_emb], dim=1)
+            prefill = prefix
             prev_lb = torch.zeros((1, lb_n, model.cfg.n_mels), device=device, dtype=torch.float32)
         else:
-            prefill = torch.cat([t_emb, r_emb, bos_emb, gt_ar_emb[:, :b0]], dim=1)
-            prev_lb = target_mel[b0 - 1 : b0, -lb_n :, :].float()
+            prefill = torch.cat([prefix, gt_ar_emb[:, :b0]], dim=1)
+            prev_lb = ar_in[b0 - 1 : b0, -lb_n :, :].float()
 
         out = inner(inputs_embeds=prefill, use_cache=True)
         past_kv = out.past_key_values
@@ -375,8 +376,9 @@ def scheduled_window_rollout(
             m_k = m_k.clamp(-5.0, 5.0)
             preds_list.append(m_k[0])
             if k + 1 < b_end:
-                prev_lb = m_k[:, -lb_n :, :]
-                nxt = model.project_mel(m_k.unsqueeze(1))
+                m_k_ar = model._prepare_ar_feedback_mel(m_k)
+                prev_lb = m_k_ar[:, -lb_n :, :]
+                nxt = model.project_mel(m_k_ar.unsqueeze(1))
                 out = inner(inputs_embeds=nxt, past_key_values=past_kv, use_cache=True)
                 past_kv = out.past_key_values
                 h_k = out.last_hidden_state[:, -1, :].float()
@@ -604,6 +606,8 @@ def main() -> None:
     parser.add_argument("--hf-cache", type=str, default="/home/pxieaf/home2/hf_cache/hub")
     parser.add_argument("--whisper-dir", type=str, default="/home/pxieaf/home2/hf_cache/hub/models--openai--whisper-large-v3/snapshots")
     parser.add_argument("--head-type", choices=["vae", "mlp_mf", "temporal_mf"], required=True)
+    parser.add_argument("--prompt-order", choices=["text_first", "ref_first"], default="ref_first")
+    parser.add_argument("--ar-input-mode", choices=["full", "haar_coarse"], default="full")
     parser.add_argument("--ckpt", type=str, required=True, help="Path to best_tts.pt or last_tts.pt")
     parser.add_argument("--out-json", type=str, required=True)
     parser.add_argument("--n-text-reliance", type=int, default=48)
@@ -618,7 +622,13 @@ def main() -> None:
     mvn = fit_or_load_vocos_mvn(mvn_path, test_items, args.vocos_dir)
     test_ds = P0TTSDataset(test_items, vocos_dir=args.vocos_dir, mvn=mvn, deterministic_eval=True)
 
-    cfg = QwenTTSConfig(model_path=args.model_path, head_type=args.head_type, enable_jepa=False)
+    cfg = QwenTTSConfig(
+        model_path=args.model_path,
+        head_type=args.head_type,
+        prompt_order=args.prompt_order,
+        ar_input_mode=args.ar_input_mode,
+        enable_jepa=False,
+    )
     model = QwenCodecFreeTTSModel(cfg).to(device)
     sd = torch.load(args.ckpt, map_location=device)
     missing, unexpected = model.load_state_dict(sd, strict=False)

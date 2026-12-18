@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import math
+import random
 from dataclasses import dataclass
 from typing import Dict, List, Literal, Optional, Tuple
 
@@ -20,8 +21,32 @@ import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from .data_p0 import normalize_english_text
 from .meanflow import AdaLNResBlock, SinusoidalTimeEmbed, TemporalAdaLNBlock
 from .qwen_p0_asr import HorizonJEPAPredictor
+
+_CTC_ALPHABET = " abcdefghijklmnopqrstuvwxyz'"
+_CTC_CHAR2IDX = {c: idx + 1 for idx, c in enumerate(_CTC_ALPHABET)}
+CTC_NUM_CLASSES = len(_CTC_ALPHABET) + 1  # 0 = <blank>, 1..28 = chars
+
+
+def encode_ctc_chars(text: str) -> List[int]:
+    norm = normalize_english_text(text)
+    return [_CTC_CHAR2IDX[c] for c in norm if c in _CTC_CHAR2IDX]
+
+
+def haar_coarse_mel(mel: torch.Tensor, kt: int = 2, kf: int = 4) -> torch.Tensor:
+    """Zero-parameter 2D Haar wavelet LL-subband projection on [..., 8, 100] Mel patches.
+
+    Strips 700/800 high-frequency & fine-temporal detail coefficients from autoregressive
+    history feedback (VoxMel principle) while preserving coarse prosody/formant envelope.
+    """
+    orig_shape = mel.shape
+    pf, nm = orig_shape[-2], orig_shape[-1]
+    x = mel.reshape(-1, 1, pf, nm)
+    coarse = F.avg_pool2d(x, kernel_size=(kt, kf), stride=(kt, kf))
+    recon = coarse.repeat_interleave(kt, dim=-2).repeat_interleave(kf, dim=-1)
+    return recon.reshape(orig_shape)
 
 
 @dataclass
@@ -44,11 +69,22 @@ class QwenTTSConfig:
     # VAE baseline hyperparameters (MELLE-style)
     vae_latent_dim: int = 128
     vae_kl_beta: float = 0.05
-    # Autoregressive exposure-bias regularization
+    # Autoregressive exposure-bias & anti-shortcut regularization
+    prompt_order: Literal["text_first", "ref_first"] = "text_first"
+    ar_input_mode: Literal["full", "haar_coarse"] = "full"
     history_noise_std: float = 0.08
+    history_span_mask_prob: float = 0.0
+    history_span_min: int = 4
+    history_span_max: int = 12
+    history_full_mask_prob: float = 0.0
+    text_drop_prob: float = 0.0
     spectral_tau_max: float = 0.25
     lambda_stop: float = 1.0
     lambda_spectral: float = 0.2
+    # Optional training-only 46.88 Hz Character-CTC monotonic alignment head (deleted at inference)
+    enable_ctc: bool = False
+    ctc_upsample: int = 4
+    lambda_ctc: float = 0.5
     # Optional training-only System-Side Clean-Target Causal JEPA (deleted at inference)
     enable_jepa: bool = False
     jepa_layer: int = 16
@@ -316,14 +352,22 @@ class TTSMeanFlowHead(nn.Module):
         lookback_mel: Optional[torch.Tensor] = None,
         n_steps: int = 1,
         temp: float = 1.0,
+        h_uncond: Optional[torch.Tensor] = None,
+        cfg_scale: float = 1.0,
     ) -> torch.Tensor:
         bsz = h_k.size(0)
         x = torch.randn(bsz, self.patch_frames, self.n_mels, device=h_k.device, dtype=h_k.dtype) * temp
         t_grid = torch.linspace(1.0, 0.0, n_steps + 1, device=h_k.device, dtype=h_k.dtype)
+        use_cfg = h_uncond is not None and abs(cfg_scale - 1.0) > 1e-4
         for i in range(n_steps):
             tau_v = t_grid[i].expand(bsz)
             r_v = t_grid[i + 1].expand(bsz)
-            u = self.predict_velocity(x, r_v, tau_v, h_k, lookback_mel=lookback_mel)
+            u_c = self.predict_velocity(x, r_v, tau_v, h_k, lookback_mel=lookback_mel)
+            if use_cfg and h_uncond is not None:
+                u_u = self.predict_velocity(x, r_v, tau_v, h_uncond, lookback_mel=lookback_mel)
+                u = u_u + cfg_scale * (u_c - u_u)
+            else:
+                u = u_c
             x = x - (tau_v - r_v)[:, None, None] * u
         return x
 
@@ -390,6 +434,16 @@ class QwenCodecFreeTTSModel(nn.Module):
             self.speech_head = TTSMeanFlowHead(self.hidden_dim, cfg)
         else:
             raise ValueError(f"Unsupported head_type: {cfg.head_type}")
+
+        # Optional Training-Only Character-CTC Monotonic Alignment Head (0 overhead at inference)
+        self.ctc_head: Optional[nn.Module] = None
+        if cfg.enable_ctc:
+            self.ctc_head = nn.Sequential(
+                nn.LayerNorm(self.hidden_dim),
+                nn.Linear(self.hidden_dim, 512),
+                nn.GELU(),
+                nn.Linear(512, cfg.ctc_upsample * CTC_NUM_CLASSES),
+            )
 
         # Optional Training-Only System-Side Clean-Target Causal JEPA (0 overhead at inference)
         self.num_layers = int(base_llm.config.num_hidden_layers)
@@ -481,10 +535,68 @@ class QwenCodecFreeTTSModel(nn.Module):
         x = self.sys_norm(self.sys_proj(flat)) * scale
         return x.to(self._inner_transformer().embed_tokens.weight.dtype)
 
-    def _encode_text_prompt(self, text: str, device: torch.device) -> torch.Tensor:
-        s = f"<|im_start|>user\nSpeak the following text clearly:\n{text}<|im_end|>\n<|im_start|>assistant\n"
+    def _embed_str(self, s: str, device: torch.device) -> torch.Tensor:
         ids = torch.tensor(self.tokenizer.encode(s, add_special_tokens=False), device=device, dtype=torch.long)
         return self._inner_transformer().embed_tokens(ids)
+
+    def _encode_text_prompt(self, text: str, device: torch.device) -> torch.Tensor:
+        s = f"<|im_start|>user\nSpeak the following text clearly:\n{text}<|im_end|>\n<|im_start|>assistant\n"
+        return self._embed_str(s, device)
+
+    def _build_prefix_with_bos(
+        self,
+        text: str,
+        ref_emb_1d: torch.Tensor,  # [R, d]
+        bos_emb: torch.Tensor,     # [1, d]
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Unified prefix builder shared identically by training and KV-cache inference."""
+        if self.cfg.prompt_order == "ref_first":
+            p1 = self._embed_str("<|im_start|>user\nVoice reference: ", device)
+            p2 = self._embed_str(
+                f"\nSpeak the following text clearly:\n{text}<|im_end|>\n<|im_start|>assistant\n",
+                device,
+            )
+            return torch.cat([p1, ref_emb_1d, p2, bos_emb], dim=0)
+        t_emb = self._encode_text_prompt(text, device)
+        return torch.cat([t_emb, ref_emb_1d, bos_emb], dim=0)
+
+    def _prepare_ar_feedback_mel(self, mel: torch.Tensor) -> torch.Tensor:
+        if self.cfg.ar_input_mode == "haar_coarse":
+            return haar_coarse_mel(mel)
+        return mel
+
+    def _sample_span_history_mask(self, bsz: int, target_lens: torch.Tensor, max_k: int, device: torch.device) -> torch.Tensor:
+        """Sample contiguous span masks [B, max_K] to prevent local acoustic shortcutting."""
+        mask = torch.zeros((bsz, max_k), device=device, dtype=torch.bool)
+        if not self.training:
+            return mask
+        p_full = self.cfg.history_full_mask_prob
+        p_span = self.cfg.history_span_mask_prob
+        if p_full <= 0.0 and p_span <= 0.0:
+            return mask
+        s_min = max(1, self.cfg.history_span_min)
+        s_max = max(s_min, self.cfg.history_span_max)
+        for i in range(bsz):
+            k_len = int(target_lens[i].item())
+            if k_len <= 1:
+                continue
+            if p_full > 0.0 and random.random() < p_full:
+                mask[i, :k_len] = True
+                continue
+            if p_span <= 0.0:
+                continue
+            goal = int(round(p_span * k_len))
+            masked = 0
+            tries = 0
+            while masked < goal and tries < 32:
+                tries += 1
+                span = random.randint(s_min, min(s_max, k_len))
+                st = random.randint(0, max(0, k_len - span))
+                new_cnt = int((~mask[i, st : st + span]).sum().item())
+                mask[i, st : st + span] = True
+                masked += new_cnt
+        return mask
 
     def forward_train(
         self,
@@ -494,18 +606,32 @@ class QwenCodecFreeTTSModel(nn.Module):
         target_mel: torch.Tensor,         # [B, max_K, 8, 100]
         target_lens: torch.Tensor,        # [B]
         target_valid_mask: torch.Tensor,  # [B, max_K] bool
+        target_truncated: Optional[torch.Tensor] = None,  # [B] bool
         jepa_weight_scale: float = 1.0,
     ) -> Dict[str, torch.Tensor]:
         device = target_mel.device
         inner = self._inner_transformer()
         llm_dtype = inner.embed_tokens.weight.dtype
-        bsz = target_mel.size(0)
+        bsz, max_k = target_mel.size(0), target_mel.size(1)
 
-        # Diffusion Forcing: lightly noise AR input target_mel so exposure bias does not accumulate
+        # 1. Prepare autoregressive history input (Coarse-Mel filter + Gaussian noise + Span Masking)
+        ar_mel_in = self._prepare_ar_feedback_mel(target_mel)
         if self.training and self.cfg.history_noise_std > 0.0:
-            ar_mel_in = target_mel + torch.randn_like(target_mel) * self.cfg.history_noise_std
-        else:
-            ar_mel_in = target_mel
+            ar_mel_in = ar_mel_in + torch.randn_like(ar_mel_in) * self.cfg.history_noise_std
+        hist_mask = self._sample_span_history_mask(bsz, target_lens, max_k, device)
+        if hist_mask.any():
+            ar_mel_in = ar_mel_in.masked_fill(hist_mask[:, :, None, None], 0.0)
+
+        # 2. Optional Classifier-Free Guidance text dropout during training
+        active_texts: List[str] = []
+        is_text_dropped: List[bool] = []
+        for t in texts:
+            if self.training and self.cfg.text_drop_prob > 0.0 and random.random() < self.cfg.text_drop_prob:
+                active_texts.append("")
+                is_text_dropped.append(True)
+            else:
+                active_texts.append(t)
+                is_text_dropped.append(False)
 
         ref_emb = self.project_mel(ref_mel)        # [B, max_R, d]
         ar_emb = self.project_mel(ar_mel_in)       # [B, max_K, d]
@@ -518,13 +644,13 @@ class QwenCodecFreeTTSModel(nn.Module):
         audio_starts: List[int] = []
         seq_lens: List[int] = []
         for i in range(bsz):
-            t_emb = self._encode_text_prompt(texts[i], device)
             r_len = int(ref_lens[i].item())
             k_len = int(target_lens[i].item())
+            prefix_i = self._build_prefix_with_bos(active_texts[i], ref_emb[i, :r_len], bos_emb, device)
             # Position `start + k` holds <BOS> (k=0) or M_{k-1} (k>=1), predicting target M_k & stop_k!
             prev_embs = ar_emb[i, : max(k_len - 1, 0)]
-            seq_i = torch.cat([t_emb, ref_emb[i, :r_len], bos_emb, prev_embs], dim=0)
-            audio_starts.append(t_emb.size(0) + r_len)
+            seq_i = torch.cat([prefix_i, prev_embs], dim=0)
+            audio_starts.append(prefix_i.size(0) - 1)
             seqs.append(seq_i)
             seq_lens.append(seq_i.size(0))
 
@@ -569,7 +695,9 @@ class QwenCodecFreeTTSModel(nn.Module):
             has_prev_list.append(hp_i)
 
             stop_i = torch.zeros((k_len,), device=device, dtype=torch.float32)
-            stop_i[-1] = 1.0
+            is_trunc_i = bool(target_truncated[i].item()) if target_truncated is not None else False
+            if not is_trunc_i:
+                stop_i[-1] = 1.0
             stop_targets.append(stop_i)
 
         h_flat = torch.cat(h_list, dim=0)            # [N_act, d]
@@ -590,8 +718,59 @@ class QwenCodecFreeTTSModel(nn.Module):
         else:
             sp_out = self.speech_head.compute_loss(h_flat, m_flat)
 
-        # Optional System-Side Clean-Target Causal JEPA Loss on L0..L_{jepa_layer-1}
+        # Optional Training-Only Character-CTC Monotonic Text Alignment Loss (deleted at inference)
         zero = loss_stop.new_tensor(0.0)
+        loss_ctc = zero
+        ctc_nonblank = zero
+        if self.cfg.enable_ctc and self.ctc_head is not None:
+            ctc_h_valid: List[torch.Tensor] = []
+            ctc_klens: List[int] = []
+            ctc_clens: List[int] = []
+            ctc_flat_targets: List[int] = []
+            up = self.cfg.ctc_upsample
+            for i in range(bsz):
+                is_trunc_i = bool(target_truncated[i].item()) if target_truncated is not None else False
+                if is_trunc_i or is_text_dropped[i]:
+                    continue
+                c_ids = encode_ctc_chars(texts[i])
+                k_len = int(target_lens[i].item())
+                if len(c_ids) == 0 or (k_len * up) < (len(c_ids) + 4):
+                    continue
+                ctc_h_valid.append(h_list[i])
+                ctc_klens.append(k_len)
+                ctc_clens.append(len(c_ids))
+                ctc_flat_targets.extend(c_ids)
+
+            if ctc_h_valid:
+                bv = len(ctc_h_valid)
+                max_kv = max(ctc_klens)
+                h_pad = h_flat.new_zeros((bv, max_kv, self.hidden_dim))
+                sub_mask = torch.zeros((bv, max_kv * up), device=device, dtype=torch.bool)
+                for j, h_item in enumerate(ctc_h_valid):
+                    kv = ctc_klens[j]
+                    h_pad[j, :kv] = h_item
+                    sub_mask[j, : kv * up] = True
+                raw_logits = self.ctc_head(h_pad).view(bv, max_kv * up, CTC_NUM_CLASSES)
+                log_probs = F.log_softmax(raw_logits.float(), dim=-1).transpose(0, 1).contiguous()
+                in_lens = torch.tensor([kv * up for kv in ctc_klens], device=device, dtype=torch.long)
+                tgt_lens_t = torch.tensor(ctc_clens, device=device, dtype=torch.long)
+                targets_1d = torch.tensor(ctc_flat_targets, device=device, dtype=torch.long)
+                cand_ctc = F.ctc_loss(
+                    log_probs,
+                    targets_1d,
+                    in_lens,
+                    tgt_lens_t,
+                    blank=0,
+                    reduction="mean",
+                    zero_infinity=True,
+                )
+                if torch.isfinite(cand_ctc):
+                    loss_ctc = cand_ctc
+                with torch.no_grad():
+                    preds_cls = raw_logits.argmax(dim=-1)
+                    ctc_nonblank = (preds_cls[sub_mask] != 0).float().mean()
+
+        # Optional System-Side Clean-Target Causal JEPA Loss on L0..L_{jepa_layer-1}
         loss_jepa = zero
         jepa_cos = zero
         jepa_std = zero
@@ -640,10 +819,12 @@ class QwenCodecFreeTTSModel(nn.Module):
                     jepa_std = valid_t.std(dim=0).mean()
 
         eff_jepa = self.cfg.lambda_jepa * jepa_weight_scale if self.cfg.enable_jepa else 0.0
+        eff_ctc = self.cfg.lambda_ctc if self.cfg.enable_ctc else 0.0
         loss_total = (
             sp_out["loss_speech"]
             + self.cfg.lambda_spectral * sp_out["loss_spectral"]
             + self.cfg.lambda_stop * loss_stop
+            + eff_ctc * loss_ctc
             + eff_jepa * loss_jepa
         )
         return {
@@ -652,6 +833,8 @@ class QwenCodecFreeTTSModel(nn.Module):
             "loss_spectral": sp_out["loss_spectral"].detach(),
             "loss_stop": loss_stop.detach(),
             "loss_kl": sp_out["loss_kl"].detach(),
+            "loss_ctc": loss_ctc.detach(),
+            "ctc_nonblank": ctc_nonblank.detach(),
             "loss_jepa": loss_jepa.detach(),
             "jepa_cos": jepa_cos.detach(),
             "jepa_std": jepa_std.detach(),
@@ -663,26 +846,35 @@ class QwenCodecFreeTTSModel(nn.Module):
         text: str,
         ref_mel: torch.Tensor,          # [R, 8, 100] normalized
         n_steps: int = 1,
-        max_ticks: int = 160,
+        max_ticks: int = 240,
         min_ticks: int = 5,
         stop_threshold: float = 0.5,
         temp: float = 1.0,
+        cfg_scale: float = 1.0,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
-        """Streaming tick-by-tick autoregressive Mel synthesis with KV Cache."""
+        """Streaming tick-by-tick autoregressive Mel synthesis with KV Cache (and optional Text CFG)."""
         import time
 
         device = ref_mel.device
         inner = self._inner_transformer()
         llm_dtype = inner.embed_tokens.weight.dtype
 
-        t_emb = self._encode_text_prompt(text, device).unsqueeze(0)        # [1, P, d]
-        r_emb = self.project_mel(ref_mel.unsqueeze(0))                     # [1, R, d]
-        bos_emb = self.bos_audio_embed.to(llm_dtype).unsqueeze(0)          # [1, 1, d]
-        prefill = torch.cat([t_emb, r_emb, bos_emb], dim=1)
+        r_emb_1d = self.project_mel(ref_mel.unsqueeze(0))[0]               # [R, d]
+        bos_emb = self.bos_audio_embed.to(llm_dtype)                       # [1, d]
+        prefill_cond = self._build_prefix_with_bos(text, r_emb_1d, bos_emb, device).unsqueeze(0)
 
-        out = inner(inputs_embeds=prefill, use_cache=True)
-        past_kv = out.past_key_values
-        h_k = out.last_hidden_state[:, -1, :].float()                      # [1, d]
+        out_c = inner(inputs_embeds=prefill_cond, use_cache=True)
+        past_kv_c = out_c.past_key_values
+        h_k = out_c.last_hidden_state[:, -1, :].float()                    # [1, d]
+
+        use_cfg = abs(cfg_scale - 1.0) > 1e-4 and self.cfg.head_type in ("mlp_mf", "temporal_mf")
+        past_kv_u = None
+        h_u: Optional[torch.Tensor] = None
+        if use_cfg:
+            prefill_uncond = self._build_prefix_with_bos("", r_emb_1d, bos_emb, device).unsqueeze(0)
+            out_u = inner(inputs_embeds=prefill_uncond, use_cache=True)
+            past_kv_u = out_u.past_key_values
+            h_u = out_u.last_hidden_state[:, -1, :].float()
 
         generated: List[torch.Tensor] = []
         tick_times_ms: List[float] = []
@@ -692,7 +884,13 @@ class QwenCodecFreeTTSModel(nn.Module):
         for k in range(max_ticks):
             t0 = time.perf_counter()
             if self.cfg.head_type == "temporal_mf":
-                m_k = self.speech_head.sample(h_k, lookback_mel=prev_lb, n_steps=n_steps, temp=temp)
+                m_k = self.speech_head.sample(
+                    h_k, lookback_mel=prev_lb, n_steps=n_steps, temp=temp, h_uncond=h_u, cfg_scale=cfg_scale
+                )
+            elif self.cfg.head_type == "mlp_mf":
+                m_k = self.speech_head.sample(
+                    h_k, n_steps=n_steps, temp=temp, h_uncond=h_u, cfg_scale=cfg_scale
+                )
             else:
                 m_k = self.speech_head.sample(h_k, n_steps=n_steps, temp=temp)
             m_k = m_k.clamp(-5.0, 5.0)
@@ -703,11 +901,16 @@ class QwenCodecFreeTTSModel(nn.Module):
                 tick_times_ms.append((time.perf_counter() - t0) * 1000.0)
                 break
 
-            prev_lb = m_k[:, -lb_n :, :]
-            next_in = self.project_mel(m_k.unsqueeze(1))                   # [1, 1, d]
-            out = inner(inputs_embeds=next_in, past_key_values=past_kv, use_cache=True)
-            past_kv = out.past_key_values
-            h_k = out.last_hidden_state[:, -1, :].float()
+            m_k_ar = self._prepare_ar_feedback_mel(m_k)
+            prev_lb = m_k_ar[:, -lb_n :, :]
+            next_in = self.project_mel(m_k_ar.unsqueeze(1))                # [1, 1, d]
+            out_c = inner(inputs_embeds=next_in, past_key_values=past_kv_c, use_cache=True)
+            past_kv_c = out_c.past_key_values
+            h_k = out_c.last_hidden_state[:, -1, :].float()
+            if use_cfg and past_kv_u is not None:
+                out_u = inner(inputs_embeds=next_in, past_key_values=past_kv_u, use_cache=True)
+                past_kv_u = out_u.past_key_values
+                h_u = out_u.last_hidden_state[:, -1, :].float()
             tick_times_ms.append((time.perf_counter() - t0) * 1000.0)
 
         mel_seq = torch.stack(generated, dim=0)  # [K_gen, 8, 100]
@@ -740,6 +943,7 @@ class QwenCodecFreeTTSModel(nn.Module):
                 + [self.sys_scale, self.bos_audio_embed]
                 + list(self.stop_head.parameters())
                 + list(self.speech_head.parameters())
+                + (list(self.ctc_head.parameters()) if self.ctc_head is not None else [])
                 + (list(self.jepa_predictor.parameters()) if self.jepa_predictor is not None else [])
             )
         }
@@ -754,10 +958,10 @@ class QwenCodecFreeTTSModel(nn.Module):
         ]
 
     def export_state_dict(self) -> Dict[str, torch.Tensor]:
-        """Export strictly inference-needed weights (drops JEPA Predictor & EMA Teacher -> 0 overhead)."""
+        """Export strictly inference-needed weights (drops CTC, JEPA Predictor & EMA Teacher -> 0 overhead)."""
         return {
             k: v.detach().cpu()
             for k, v in self.state_dict().items()
-            if (not k.startswith(("jepa_predictor.", "ema_")))
+            if (not k.startswith(("jepa_predictor.", "ema_", "ctc_head.")))
             and ((not k.startswith("llm.")) or ("lora_" in k))
         }
