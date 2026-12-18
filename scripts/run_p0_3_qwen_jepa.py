@@ -169,6 +169,12 @@ def main() -> None:
     parser.add_argument("--lambda-aux", type=float, default=0.5)
     parser.add_argument("--aux-warmup-steps", type=int, default=200)
     parser.add_argument("--aux-cosine-decay", action="store_true", help="Cosine-anneal aux loss weight in second half")
+    parser.add_argument(
+        "--jepa-start-epoch",
+        type=int,
+        default=1,
+        help="Delay JEPA/VAP activation until this 1-indexed epoch (hard-syncs EMA onto clean-aligned weights right before activation)",
+    )
     parser.add_argument("--noise-start-epoch", type=int, default=3, help="Clean-only epochs before enabling MUSAN")
     parser.add_argument("--p-noise", type=float, default=0.5)
     parser.add_argument("--snr-min", type=float, default=0.0)
@@ -287,6 +293,8 @@ def main() -> None:
         sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
         best_dev_wer = 999.0
         opt_step = 0
+        jepa_active_steps = 0
+        jepa_ema_snapped = args.jepa_start_epoch <= 1
         t_start = time.perf_counter()
 
         for epoch in range(1, args.epochs + 1):
@@ -294,6 +302,16 @@ def main() -> None:
             cur_p_noise = 0.0 if epoch < args.noise_start_epoch else args.p_noise
             train_ds.p_noise = cur_p_noise
             sampler.set_epoch(epoch)
+
+            if args.aux_mode == "jepa" and epoch >= args.jepa_start_epoch and not jepa_ema_snapped:
+                # Snap EMA teacher cleanly onto the phonetically-aligned Epoch-(start-1) shallow layers
+                model.update_jepa_ema(decay=0.0)
+                jepa_ema_snapped = True
+                print(
+                    f"[P0-3-V2:{args.aux_mode}:{args.jepa_predictor_mode}] Epoch {epoch} step {opt_step}: "
+                    f"Hard-synced clean EMA teacher onto aligned L0..L{model.jepa_layer-1} and activated JEPA!",
+                    flush=True,
+                )
 
             train_loader = DataLoader(
                 train_ds,
@@ -312,8 +330,9 @@ def main() -> None:
             micro_count = 0
 
             for batch in train_loader:
-                if args.aux_mode != "none":
-                    aux_scale = min(1.0, float(opt_step + 1) / float(max(1, args.aux_warmup_steps)))
+                aux_active = args.aux_mode != "none" and epoch >= args.jepa_start_epoch
+                if aux_active:
+                    aux_scale = min(1.0, float(jepa_active_steps + 1) / float(max(1, args.aux_warmup_steps)))
                     if args.aux_cosine_decay and opt_step > total_opt_steps // 2:
                         prog = float(opt_step - total_opt_steps // 2) / float(max(1, total_opt_steps - total_opt_steps // 2))
                         aux_scale *= 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
@@ -343,7 +362,9 @@ def main() -> None:
                     opt.step()
                     sched.step()
                     opt.zero_grad(set_to_none=True)
-                    model.update_jepa_ema()
+                    if epoch >= args.jepa_start_epoch:
+                        model.update_jepa_ema()
+                        jepa_active_steps += 1
                     opt_step += 1
 
                     if opt_step == 1 or opt_step % 50 == 0 or opt_step == total_opt_steps:

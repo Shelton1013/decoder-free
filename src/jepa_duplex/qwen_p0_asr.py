@@ -353,8 +353,9 @@ class QwenEncoderFreeModel(nn.Module):
             attention_mask[i, :L] = 1
             labels[i, :L] = label_seqs[i]
 
+        run_aux = self.cfg.aux_mode in ("jepa", "vap") and aux_weight_scale > 0.0
         self._captured_h_mid = None
-        self._capture_jepa = self.cfg.aux_mode in ("jepa", "vap")
+        self._capture_jepa = run_aux
         try:
             out = self.llm(
                 inputs_embeds=inputs_embeds,
@@ -367,7 +368,7 @@ class QwenEncoderFreeModel(nn.Module):
         loss_text = out.loss
 
         h_mid_audio: Optional[torch.Tensor] = None
-        if self.cfg.aux_mode in ("jepa", "vap"):
+        if run_aux:
             assert self._captured_h_mid is not None
             h_src = self._captured_h_mid
             self._captured_h_mid = None
@@ -381,7 +382,7 @@ class QwenEncoderFreeModel(nn.Module):
         jepa_cos_sim = zero
         jepa_target_std = zero
 
-        if self.cfg.aux_mode == "jepa" and self.jepa_predictor is not None:
+        if run_aux and self.cfg.aux_mode == "jepa" and self.jepa_predictor is not None:
             assert h_mid_audio is not None
             preds = self.jepa_predictor(h_mid_audio.float())
             targets = self.encode_clean_ema_target(clean_mel).float()
@@ -414,7 +415,7 @@ class QwenEncoderFreeModel(nn.Module):
                 if valid_t.size(0) > 1:
                     jepa_target_std = valid_t.std(dim=0).mean()
 
-        elif self.cfg.aux_mode == "vap" and self.vap_head is not None and vad_ticks is not None:
+        elif run_aux and self.cfg.aux_mode == "vap" and self.vap_head is not None and vad_ticks is not None:
             assert h_mid_audio is not None
             vap_logits = self.vap_head(h_mid_audio.float())
             h_loss_sum = zero
