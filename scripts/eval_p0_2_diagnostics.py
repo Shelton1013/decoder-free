@@ -244,11 +244,20 @@ def teacher_forced_onestep_mel_l1(
     set_all_seeds(seed)
     if model.cfg.head_type == "temporal_mf":
         m_pred = model.speech_head.sample(h_flat, lookback_mel=lb, n_steps=1, temp=1.0)
+        m_pre = m_pred
+    elif model.cfg.head_type == "melle":
+        assert isinstance(model.speech_head, TrueMELLEHead)
+        m_pre = model.speech_head.sample_step(h_flat, temp=0.8)
+        m_pred = model.speech_head.apply_postnet_single(m_pre)
     else:
         m_pred = model.speech_head.sample(
-            h_flat, n_steps=1, temp=0.8 if model.cfg.head_type in ("vae", "melle") else 1.0
+            h_flat, n_steps=1, temp=0.8 if model.cfg.head_type == "vae" else 1.0
         )
-    return float(F.l1_loss(m_pred, target_mel.float()).item())
+        m_pre = m_pred
+    return (
+        float(F.l1_loss(m_pred, target_mel.float()).item()),
+        float(F.l1_loss(m_pre, target_mel.float()).item()),
+    )
 
 
 @torch.no_grad()
@@ -264,6 +273,7 @@ def run_exp_a_text_reliance(
     n = min(n_utts, len(ds))
     loss_c, loss_w, loss_e = [], [], []
     mel_c, mel_w, mel_e = [], [], []
+    mel_pre_c, mel_pre_w, mel_pre_e = [], [], []
 
     for idx in range(n):
         sample = ds[idx]
@@ -278,7 +288,7 @@ def run_exp_a_text_reliance(
         s_seed = base_seed + idx * 17
         ref_txt = str(sample.get("ref_text", ""))
         variants = [str(sample["text"]), str(wrong_sample["text"]), ""]
-        losses, mels = [], []
+        losses, mels, mels_pre = [], [], []
         for txt in variants:
             set_all_seeds(s_seed)
             out = model.forward_train(
@@ -293,11 +303,11 @@ def run_exp_a_text_reliance(
                 jepa_weight_scale=0.0,
             )
             losses.append(float(out["loss_speech"].item()))
-            mels.append(
-                teacher_forced_onestep_mel_l1(
-                    model, txt, ref_mel[0], tgt_mel[0], seed=s_seed + 999, ref_text=ref_txt
-                )
+            l1_final, l1_causal_pre = teacher_forced_onestep_mel_l1(
+                model, txt, ref_mel[0], tgt_mel[0], seed=s_seed + 999, ref_text=ref_txt
             )
+            mels.append(l1_final)
+            mels_pre.append(l1_causal_pre)
 
         loss_c.append(losses[0])
         loss_w.append(losses[1])
@@ -305,9 +315,13 @@ def run_exp_a_text_reliance(
         mel_c.append(mels[0])
         mel_w.append(mels[1])
         mel_e.append(mels[2])
+        mel_pre_c.append(mels_pre[0])
+        mel_pre_w.append(mels_pre[1])
+        mel_pre_e.append(mels_pre[2])
 
     lc, lw, le = float(np.mean(loss_c)), float(np.mean(loss_w)), float(np.mean(loss_e))
     mc, mw, me = float(np.mean(mel_c)), float(np.mean(mel_w)), float(np.mean(mel_e))
+    pc, pw, pe = float(np.mean(mel_pre_c)), float(np.mean(mel_pre_w)), float(np.mean(mel_pre_e))
     return {
         "n_utterances": n,
         "loss_correct": round(lc, 5),
@@ -320,6 +334,11 @@ def run_exp_a_text_reliance(
         "mel_l1_empty": round(me, 5),
         "R_text_mel_wrong": round((mw - mc) / max(mc, 1e-6), 5),
         "R_text_mel_empty": round((me - mc) / max(mc, 1e-6), 5),
+        "mel_l1_causal_pre_postnet_correct": round(pc, 5),
+        "mel_l1_causal_pre_postnet_wrong": round(pw, 5),
+        "mel_l1_causal_pre_postnet_empty": round(pe, 5),
+        "R_text_mel_causal_pre_postnet_wrong": round((pw - pc) / max(pc, 1e-6), 5),
+        "R_text_mel_causal_pre_postnet_empty": round((pe - pc) / max(pc, 1e-6), 5),
     }
 
 
@@ -333,8 +352,8 @@ def scheduled_window_rollout(
     n_steps: int = 1,
     seed: int = 42,
     ref_text: str = "",
-) -> torch.Tensor:
-    """Generate [K, pf, 100] Mel where every `window_size` ticks re-anchors to ground-truth history."""
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Generate (final_mel, causal_pre_postnet_mel) of shape [K, pf, 100]."""
     model.eval()
     set_all_seeds(seed)
     device = target_mel.device
@@ -359,10 +378,15 @@ def scheduled_window_rollout(
         if k_len > 1:
             lb[1:] = ar_in[: k_len - 1, -lb_n :, :].float()
         if model.cfg.head_type == "temporal_mf":
-            preds = model.speech_head.sample(h_flat, lookback_mel=lb, n_steps=n_steps, temp=temp)
-        else:
-            preds = model.speech_head.sample(h_flat, n_steps=n_steps, temp=temp)
-        return preds.clamp(-5.0, 5.0)
+            preds = model.speech_head.sample(h_flat, lookback_mel=lb, n_steps=n_steps, temp=temp).clamp(-5.0, 5.0)
+            return preds, preds
+        if model.cfg.head_type == "melle":
+            assert isinstance(model.speech_head, TrueMELLEHead)
+            pre = model.speech_head.sample_step(h_flat, temp=temp).clamp(-5.0, 5.0)
+            fin = model.speech_head.apply_postnet_single(pre).clamp(-5.0, 5.0)
+            return fin, pre
+        preds = model.speech_head.sample(h_flat, n_steps=n_steps, temp=temp).clamp(-5.0, 5.0)
+        return preds, preds
 
     prefix = prefix_1d.unsqueeze(0)
     gt_ar_emb = model.project_mel(ar_in.unsqueeze(0))  # [1, K, d]
@@ -399,11 +423,12 @@ def scheduled_window_rollout(
                 past_kv = out.past_key_values
                 h_k = out.last_hidden_state[:, -1, :].float()
 
-    mel_out = torch.stack(preds_list, dim=0)
+    mel_pre = torch.stack(preds_list, dim=0)
     if model.cfg.head_type == "melle":
         assert isinstance(model.speech_head, TrueMELLEHead)
-        mel_out = model.speech_head.apply_postnet_single(mel_out).clamp(-5.0, 5.0)
-    return mel_out
+        mel_fin = model.speech_head.apply_postnet_single(mel_pre).clamp(-5.0, 5.0)
+        return mel_fin, mel_pre
+    return mel_pre, mel_pre
 
 
 @torch.no_grad()
@@ -431,12 +456,12 @@ def run_exp_b_rollout_accumulation(
     results: Dict[str, object] = {}
 
     for name, w in modes:
-        l1s, seams, refs, wavs = [], [], [], []
+        l1s, l1s_pre, seams, refs, wavs = [], [], [], [], []
         for idx in range(n):
             s = ds[idx]
             ref_mel = s["ref_mel"].to(device)
             tgt_mel = s["target_mel"].to(device)
-            pred_norm = scheduled_window_rollout(
+            pred_norm, pred_pre = scheduled_window_rollout(
                 model,
                 str(s["text"]),
                 ref_mel,
@@ -446,6 +471,7 @@ def run_exp_b_rollout_accumulation(
                 ref_text=str(s.get("ref_text", "")),
             )
             l1s.append(float(F.l1_loss(pred_norm.float(), tgt_mel.float()).item()))
+            l1s_pre.append(float(F.l1_loss(pred_pre.float(), tgt_mel.float()).item()))
             seams.append(compute_seam_jump_ratio(pred_norm, patch_frames=pf))
             wav_t = vocos.patches_to_wav(pred_norm * mvn_std + mvn_mean).cpu().numpy()
             wavs.append(np.clip(wav_t, -0.99, 0.99).astype(np.float32))
@@ -455,6 +481,7 @@ def run_exp_b_rollout_accumulation(
         wer = round(compute_wer_list(refs, hyps) * 100.0, 2) if any(hyps) else -1.0
         results[name] = {
             "mel_l1": round(float(np.mean(l1s)), 4),
+            "mel_l1_causal_pre_postnet": round(float(np.mean(l1s_pre)), 4),
             "mean_seam_jump_ratio": round(float(np.mean(seams)), 3),
             "whisper_wer": wer,
         }

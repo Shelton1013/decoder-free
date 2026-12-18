@@ -225,9 +225,9 @@ def main() -> None:
     parser.add_argument("--enable-jepa", action="store_true", help="Enable training-only System-Side Clean-Target Causal JEPA")
     parser.add_argument(
         "--jepa-predictor-mode",
-        choices=["mlp", "upper_llm"],
+        choices=["mlp", "upper_llm", "mid_linear", "upper_mlp"],
         default="mlp",
-        help="mlp = external HorizonJEPAPredictor on h_mid; upper_llm = upper LLM layers L_{jepa}..L_{N-1} as predictor + linear readout",
+        help="Tap x readout: mlp = mid/MLP, upper_llm = top/linear, mid_linear = mid/linear, upper_mlp = top/MLP",
     )
     parser.add_argument("--jepa-layer", type=int, default=-1, help="Tap/EMA shallow depth (-1 = 2/3 depth automatically)")
     parser.add_argument("--jepa-ema-decay", type=float, default=0.996)

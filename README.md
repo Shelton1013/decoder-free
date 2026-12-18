@@ -8,7 +8,7 @@
 
 1. **方案 A · Pure Mel-LLM Baseline** (`--aux-mode none`)
 2. **方案 B · Shallow-Tap External-MLP Causal JEPA** (`--jepa-predictor-mode mlp`)
-3. **方案 C · Upper-LLM-as-JEPA-Predictor / Self-Predictive Speech-LLM ★** (`--jepa-predictor-mode upper_llm`) — 取消外置非线性预测器，直接让高层 LLM (`L_k..L_{N-1}`) 结合全因果与跨模态文本注意力充当 JEPA 预测器，配无激活单层线性读出 `LinearJEPAReadout`，实现 **100% 预测器权重留存高层 LoRA、推理期 +0 参数 / +0 ms 延迟**。
+3. **方案 C · Upper-LLM-as-JEPA-Predictor / Clean-Target Self-Predictive Speech-LLM ★** (`--jepa-predictor-mode upper_llm`) — 复用高层 LLM (`L_k..L_{N-1}`) 作为非线性时序与跨模态预测主干，配无激活单层线性读出 `LinearJEPAReadout`，使 JEPA 梯度覆盖全层可训练 LoRA（并为 ASR 顶层音频位提供直接监督），推理期移除辅助线性读出与 EMA 教师保持 **+0 参数 / +0 ms 延迟**；同时支持 **2×2 正交消融**（`D: mid_linear`、`E: upper_mlp`）与 **每层梯度余弦相似度 $\cos\theta_l$ 探针**。
 
 | 文档 / 入口 | 文件路径 | 说明 |
 | :--- | :--- | :--- |
@@ -89,9 +89,11 @@ python3 scripts/train_full_duplex.py --synthetic --stage3-steps 20 --stage4-step
 ├── scripts/                             # 真实 Qwen2.5/Qwen3 训练与自动化评测入口
 │   ├── run_p0_3_qwen_jepa.py            # ASR + 5dB/0dB 抗噪 + VoiceBench QA 三方案受控训练与评测
 │   ├── run_p0_2_qwen_tts.py             # Zero-Shot Mel-LLM TTS 三方案受控训练与 Whisper WER 评测
-│   ├── eval_p0_2_diagnostics.py         # 零训练成本 Exp A (R_text) / Exp B (Rollout) / Exp C (0-30s分桶) / Exp D (流式Vocos)
+│   ├── eval_p0_2_diagnostics.py         # 零训练成本 Exp A/B/C/D（拆开 Pre-PostNet 因果误差与自由生成 WER）
+│   ├── eval_jepa_grad_cosine.py         # 每层梯度余弦相似度 cos(theta_l) 探针（定量检验协同 vs 冲突）
 │   └── train_p0_*.py / train_full_duplex.py
 ├── tests/                               # 自动化验证套件
+│   ├── check_upper_jepa.py              # 2x2 矩阵（mlp/upper_llm/mid_linear/upper_mlp）梯度流向、EMA 确定性与零导出校验
 │   ├── test_causal_mel_and_playback.py  # 纯 NumPy 严格因果零前瞻、流式等价、MVN 与 PlaybackController 测试
 │   └── test_torch_pipeline.py           # PyTorch 全链路单元测试（Vocoder/JEPA/MeanFlow JVP/Stage 冻结/流式推理）
 └── assets/

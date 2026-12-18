@@ -14,7 +14,7 @@ modules exist strictly during training).
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Literal, Optional, Tuple
 
 import torch
@@ -32,14 +32,14 @@ SPOKEN_QA_PROMPT = "Listen carefully to the spoken multiple-choice question and 
 @dataclass
 class QwenP0Config:
     model_path: str
-    audio: AudioConfig = AudioConfig()
+    audio: AudioConfig = field(default_factory=AudioConfig)
     lora_end_layer: int = -1       # <= 0 puts LoRA on ALL layers (Mel-LLM design); >0 caps LoRA layers
     jepa_layer: int = -1           # <= 0 auto-sets round(num_layers * 2/3): 16/24 for Qwen2.5-0.5B
     lora_rank: int = 64
     lora_alpha: int = 128
     lora_dropout: float = 0.05
     aux_mode: Literal["none", "jepa", "vap"] = "jepa"
-    jepa_predictor_mode: Literal["mlp", "upper_llm"] = "mlp"
+    jepa_predictor_mode: Literal["mlp", "upper_llm", "mid_linear", "upper_mlp"] = "mlp"
     jepa_horizons: Tuple[int, ...] = (1, 2, 3, 4)  # 80, 160, 240, 320 ms ahead
     jepa_predictor_dim: int = 512
     jepa_predictor_layers: int = 2
@@ -90,6 +90,21 @@ class LinearJEPAReadout(nn.Module):
     def forward(self, h_top: torch.Tensor) -> torch.Tensor:
         bsz, max_k, _ = h_top.shape
         return self.proj(self.norm(h_top)).view(bsz, max_k, self.num_horizons, self.hidden_dim)
+
+
+def build_jepa_probe(cfg, hidden_dim: int, depth: int, n_layers: int) -> Tuple[bool, nn.Module]:
+    """Keep tap depth and readout type independent. Legacy mode names are unchanged."""
+    mode = cfg.jepa_predictor_mode
+    if mode not in ("mlp", "upper_llm", "mid_linear", "upper_mlp"):
+        raise ValueError(f"Unsupported jepa_predictor_mode: {mode}")
+    use_top = mode in ("upper_llm", "upper_mlp")
+    if not 1 <= depth <= n_layers or (use_top and depth == n_layers):
+        raise ValueError(f"Invalid JEPA depth {depth} for {n_layers} layers and {mode}")
+    if mode in ("upper_llm", "mid_linear"):
+        return use_top, LinearJEPAReadout(hidden_dim, cfg.jepa_horizons)
+    return use_top, HorizonJEPAPredictor(
+        hidden_dim, cfg.jepa_predictor_dim, cfg.jepa_predictor_layers, cfg.jepa_horizons
+    )
 
 
 class VAPAuxiliaryHead(nn.Module):
@@ -183,29 +198,13 @@ class QwenEncoderFreeModel(nn.Module):
         self._ema_pairs: List[Tuple[nn.Parameter, nn.Parameter]] = []
 
         if cfg.aux_mode == "jepa":
-            if cfg.jepa_predictor_mode == "upper_llm":
-                assert self.jepa_layer < self.num_layers, (
-                    f"upper_llm predictor requires jepa_layer ({self.jepa_layer}) < num_layers ({self.num_layers})"
-                )
-                assert all(d >= 1 for d in cfg.jepa_horizons), (
-                    f"ASR upper_llm JEPA requires strictly future horizons (delta >= 1) to prevent "
-                    f"residual identity shortcut, got {cfg.jepa_horizons}"
-                )
-                inner_model.norm.register_forward_hook(self._hook_h_mid)
-                self.jepa_predictor = LinearJEPAReadout(
-                    hidden_dim=self.hidden_dim,
-                    horizons=cfg.jepa_horizons,
-                )
-            elif cfg.jepa_predictor_mode == "mlp":
-                inner_model.layers[self.jepa_layer - 1].register_forward_hook(self._hook_h_mid)
-                self.jepa_predictor = HorizonJEPAPredictor(
-                    hidden_dim=self.hidden_dim,
-                    pred_dim=cfg.jepa_predictor_dim,
-                    num_layers=cfg.jepa_predictor_layers,
-                    horizons=cfg.jepa_horizons,
-                )
-            else:
-                raise ValueError(f"Unsupported jepa_predictor_mode: {cfg.jepa_predictor_mode}")
+            if not cfg.jepa_horizons or any(d < 1 for d in cfg.jepa_horizons):
+                raise ValueError("ASR JEPA requires positive future horizons")
+            use_top, self.jepa_predictor = build_jepa_probe(
+                cfg, self.hidden_dim, self.jepa_layer, self.num_layers
+            )
+            tap = inner_model.norm if use_top else inner_model.layers[self.jepa_layer - 1]
+            tap.register_forward_hook(self._hook_h_mid)
             self._init_jepa_ema_teacher()
         elif cfg.aux_mode == "vap":
             inner_model.layers[self.jepa_layer - 1].register_forward_hook(self._hook_h_mid)
@@ -272,6 +271,8 @@ class QwenEncoderFreeModel(nn.Module):
         """Run stop-grad EMA teacher strictly on clean user-only Mel [B, K, 8, 80] -> [B, K, d]."""
         assert self.ema_audio_proj is not None and self.ema_shallow_layers is not None
         assert self.ema_audio_norm is not None and self.ema_audio_scale is not None
+        # model.train() also enables Dropout in the shadow LoRA layers.
+        self.ema_shallow_layers.eval()
 
         inner = self._inner_transformer()
         llm_dtype = inner.embed_tokens.weight.dtype

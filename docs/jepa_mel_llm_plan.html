@@ -7,47 +7,21 @@
   <script src="https://cdn.tailwindcss.com"></script>
   <style>
     :root {
-      --background: #f8fafc;
-      --content: #f1f5f9;
-      --card: #ffffff;
-      --card-border: #cbd5e1;
-      --border: #e2e8f0;
-      --foreground: #0f172a;
-      --muted-foreground: #475569;
-      --code-foreground: #0369a1;
-      --primary: #2563eb;
-      --primary-foreground: #ffffff;
-      --secondary: #e2e8f0;
-      --secondary-foreground: #1e293b;
-      --success: #059669;
-      --warning: #d97706;
-      --error: #dc2626;
-      --chart-1: #2563eb;
-      --chart-2: #0891b2;
-      --chart-3: #059669;
-      --chart-4: #7c3aed;
+      --background: #f8fafc; --content: #f1f5f9; --card: #ffffff; --card-border: #cbd5e1;
+      --border: #e2e8f0; --foreground: #0f172a; --muted-foreground: #475569;
+      --code-foreground: #0369a1; --primary: #2563eb; --primary-foreground: #ffffff;
+      --secondary: #e2e8f0; --secondary-foreground: #1e293b; --success: #059669;
+      --warning: #d97706; --error: #dc2626; --chart-1: #2563eb; --chart-2: #0891b2;
+      --chart-3: #059669; --chart-4: #7c3aed;
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --background: #0b1120;
-        --content: #111827;
-        --card: #161f32;
-        --card-border: #334155;
-        --border: #1e293b;
-        --foreground: #f1f5f9;
-        --muted-foreground: #94a3b8;
-        --code-foreground: #38bdf8;
-        --primary: #3b82f6;
-        --primary-foreground: #ffffff;
-        --secondary: #1e293b;
-        --secondary-foreground: #e2e8f0;
-        --success: #10b981;
-        --warning: #f59e0b;
-        --error: #f87171;
-        --chart-1: #60a5fa;
-        --chart-2: #22d3ee;
-        --chart-3: #34d399;
-        --chart-4: #a78bfa;
+        --background: #0b1120; --content: #111827; --card: #161f32; --card-border: #334155;
+        --border: #1e293b; --foreground: #f1f5f9; --muted-foreground: #94a3b8;
+        --code-foreground: #38bdf8; --primary: #3b82f6; --primary-foreground: #ffffff;
+        --secondary: #1e293b; --secondary-foreground: #e2e8f0; --success: #10b981;
+        --warning: #f59e0b; --error: #f87171; --chart-1: #60a5fa; --chart-2: #22d3ee;
+        --chart-3: #34d399; --chart-4: #a78bfa;
       }
     }
   </style>
@@ -379,8 +353,8 @@
 
             <rect x="536" y="252" width="142" height="54" rx="5" fill="var(--card)" stroke="var(--chart-4)" stroke-width="1.3"/>
             <text x="607" y="270" text-anchor="middle" class="svg-box-title" fill="var(--chart-4)">方案 C 双重角色 ★</text>
-            <text x="607" y="287" text-anchor="middle" class="svg-box-sub">直接充当 JEPA 预测器</text>
-            <text x="607" y="301" text-anchor="middle" class="svg-box-sub">100% 权重留存至推理期</text>
+            <text x="607" y="287" text-anchor="middle" class="svg-box-sub">复用高层为非线性主干</text>
+            <text x="607" y="301" text-anchor="middle" class="svg-box-sub">全层 LoRA 协同获梯度</text>
 
             <rect x="536" y="316" width="142" height="50" rx="5" fill="var(--card)" stroke="var(--border)" stroke-width="1"/>
             <text x="607" y="336" text-anchor="middle" class="svg-box-sub">顶层表征输出</text>
@@ -755,8 +729,8 @@
             <text x="913" y="219" text-anchor="middle" class="svg-math">L_k … L_{N−1} + RMSNorm</text>
             <rect x="832" y="229" width="162" height="53" rx="5" fill="var(--card)" stroke="var(--chart-4)" stroke-width="1.2"/>
             <text x="913" y="247" text-anchor="middle" class="svg-badge-txt" fill="var(--chart-4)">全因果 + 跨模态 Text 注意力</text>
-            <text x="913" y="264" text-anchor="middle" class="svg-box-sub">替代外置 MLP · 预测器权重</text>
-            <text x="913" y="278" text-anchor="middle" class="svg-badge-txt" fill="var(--success)">100% 留存高层 LoRA ✓</text>
+            <text x="913" y="264" text-anchor="middle" class="svg-box-sub">复用高层为非线性主干</text>
+            <text x="913" y="278" text-anchor="middle" class="svg-badge-txt" fill="var(--success)">全层 LoRA 获直接监督 ✓</text>
 
             <!-- Forward & Full Backprop Lower <-> Upper -->
             <line x1="904" y1="326" x2="904" y2="294" stroke="var(--foreground)" stroke-width="1.8" marker-end="url(#f2-fg)"/>
@@ -769,7 +743,7 @@
             <text x="913" y="352" text-anchor="middle" class="svg-box-title" fill="var(--primary)">Lower-Mid (前 2/3)</text>
             <text x="913" y="372" text-anchor="middle" class="svg-math">L₀ … L_{k−1}</text>
             <text x="913" y="395" text-anchor="middle" class="svg-box-sub">高层协同预测未来</text>
-            <text x="913" y="415" text-anchor="middle" class="svg-badge-txt" fill="var(--success)">消除浅深层目标冲突 ✓</text>
+            <text x="913" y="415" text-anchor="middle" class="svg-badge-txt" fill="var(--success)">需以 cos θ_l 实测检验 ✓</text>
 
             <!-- Forward Input -> Lower -->
             <line x1="913" y1="472" x2="913" y2="442" stroke="var(--foreground)" stroke-width="1.8" marker-end="url(#f2-fg)"/>
@@ -826,10 +800,10 @@
             <rect x="822" y="548" width="348" height="150" rx="7" fill="var(--card)" stroke="var(--chart-4)" stroke-width="1.5"/>
             <text x="836" y="571" class="svg-box-title" fill="var(--chart-4)">结构突破与零浪费优势 (Arm C ★)</text>
             <line x1="836" y1="580" x2="1156" y2="580" stroke="var(--border)" stroke-width="1"/>
-            <text x="836" y="601" class="svg-box-sub">• 辅助预测器：<tspan fill="var(--chart-4)" font-weight="700">高层 LLM 本身 + 无激活线性读出 W_Δ</tspan></text>
-            <text x="836" y="623" class="svg-box-sub">• 梯度覆盖：<tspan fill="var(--foreground)" font-weight="600">全层 LoRA (L₀..L_{N−1}) 协同统一</tspan></text>
-            <text x="836" y="645" class="svg-box-sub">• 预测器权重留存：<tspan fill="var(--success)" font-weight="700">100% 保留于高层 LoRA 中 ✓</tspan></text>
-            <text x="836" y="667" class="svg-box-sub">• 推理期额外开销：<tspan fill="var(--success)" font-weight="700">0 Params / 0 ms</tspan></text>
+            <text x="836" y="601" class="svg-box-sub">• 预测器主干：<tspan fill="var(--chart-4)" font-weight="700">高层 LLM 非线性主干 + 线性读出 W_Δ</tspan></text>
+            <text x="836" y="623" class="svg-box-sub">• 梯度覆盖：<tspan fill="var(--foreground)" font-weight="600">L₀..L_{N−1} 全层（含 ASR 顶层音频位）</tspan></text>
+            <text x="836" y="645" class="svg-box-sub">• 训练期读出：<tspan fill="var(--muted-foreground)" font-weight="600">W_Δ 3.2–21M 参数（推理期整块移除）</tspan></text>
+            <text x="836" y="667" class="svg-box-sub">• 推理期额外开销：<tspan fill="var(--success)" font-weight="700">0 Params / 0 ms（C vs D 验证中）</tspan></text>
             <text x="836" y="688" class="svg-mono">GPUs: 0(0.5B TTS) · 1(1.7B TTS) · 4&amp;5(ASR)</text>
           </svg>
         </div>
@@ -839,7 +813,7 @@
           三列严格对齐水平层位（顶部任务头与底部输入前端 100% 相同）。
           <strong>(a) Pure Mel-LLM Baseline</strong> 仅靠顶层 <code class="text-[var(--code-foreground)]">ℒ_task</code> 远距离反传，浅中层声学去噪与前瞻能力薄弱；
           <strong>(b) Shallow-Tap External-MLP JEPA</strong> 在 2/3 深度引出 <code class="text-[var(--code-foreground)]">h_mid</code> 接入外置 2 层非线性预测器 <code class="text-[var(--code-foreground)]">P_ψ</code>，但外置 MLP 既无跨模态文本注意力，其训练所得权重也在推理期被整块丢弃；
-          <strong>(c) Upper-LLM-as-JEPA-Predictor (Self-Predictive Speech-LLM)</strong> 彻底取消外置非线性预测器，直接让高层 Transformer（<code class="text-[var(--code-foreground)]">L_k..L_{N−1}</code>）凭借多头因果与跨模态文本注意力预测未来干净浅中层 EMA 状态，通过无激活线性读出 <code class="text-[var(--code-foreground)]">W_Δ</code> 进行坐标系对齐，使得 100% 的预测器参数均沉淀在高层 LoRA 中并完整留存至推理期。
+          <strong>(c) Upper-LLM-as-JEPA-Predictor (Clean-Target Self-Predictive Speech-LLM)</strong> 复用高层 Transformer（<code class="text-[var(--code-foreground)]">L_k..L_{N−1}</code>）作为非线性时序与跨模态预测主干，经无激活线性读出 <code class="text-[var(--code-foreground)]">W_Δ</code>（含 <code class="text-[var(--code-foreground)]">H(d²+d)+2d</code> 训练期参数，推理期移除）对齐未来干净浅中层 EMA 目标，使 JEPA 梯度覆盖全层 LoRA 并为 ASR 顶层音频位补上直接监督；同时配合 <code class="text-[var(--code-foreground)]">D (mid_linear)</code> 与 <code class="text-[var(--code-foreground)]">E (upper_mlp)</code> 2×2 正交对照及每层梯度余弦相似度 <code class="text-[var(--code-foreground)]">cos θ_l</code> 严格归因。
         </figcaption>
       </figure>
 
@@ -1042,14 +1016,14 @@
               <tr>
                 <td class="py-2.5 pr-3 font-semibold">∇L_JEPA 更新范围</td>
                 <td class="py-2.5 px-3 text-[var(--muted-foreground)]">—</td>
-                <td class="py-2.5 px-3">仅 L0..L_{k-1} + 外置 P_ψ（可能与深层 L_text 早期拔河）</td>
-                <td class="py-2.5 pl-3 font-semibold text-[var(--success)]">L0..L_{N-1} 全层 LoRA 协同对齐（无浅深层割裂）</td>
+                <td class="py-2.5 px-3">仅 L0..L_{k-1} + 外置 P_ψ（1.19M / 2.37M）</td>
+                <td class="py-2.5 pl-3 font-semibold text-[var(--success)]">L0..L_{N-1} 全层 LoRA（为 ASR 顶层音频位补直接梯度）</td>
               </tr>
               <tr>
-                <td class="py-2.5 pr-3 font-semibold">推理期预测器权重留存率</td>
-                <td class="py-2.5 px-3 text-[var(--muted-foreground)]">—</td>
-                <td class="py-2.5 px-3 text-[var(--warning)]">0%（P_ψ 权重在推理期全部丢弃）</td>
-                <td class="py-2.5 pl-3 font-semibold text-[var(--success)]">100%（非线性预测能力全部沉淀在高层 LoRA 内）</td>
+                <td class="py-2.5 pr-3 font-semibold">训练期读出参数 &amp; 2×2 消融</td>
+                <td class="py-2.5 px-3 text-[var(--muted-foreground)]">0</td>
+                <td class="py-2.5 px-3">P_ψ: 1.19M (0.5B) / 2.37M (1.7B)，推理期删除</td>
+                <td class="py-2.5 pl-3">W_Δ: 3.2–4.0M (0.5B) / 16.8–21.0M (1.7B)，推理期删除；配 <strong>D (mid_linear)</strong> 与 <strong>E (upper_mlp)</strong> 剥离归因</td>
               </tr>
               <tr class="bg-[var(--content)]">
                 <td class="py-2.5 pr-3 font-semibold">推理期额外参数与延迟</td>
@@ -1232,12 +1206,12 @@
                 <td class="py-2.5 pl-2 text-[var(--success)]">运行中 · Ep4 step 3250/8910 · Ep3 WER 72.91% · loss_text 0.664</td>
               </tr>
               <tr>
-                <td class="py-2.5 pr-2 font-mono font-bold text-[var(--primary)]">GPU 8</td>
-                <td class="py-2.5 px-2">ASR/QA · 1.7B</td>
-                <td class="py-2.5 px-2 font-semibold text-[var(--primary)]">方案 B (MLP)</td>
-                <td class="py-2.5 px-2 font-mono">arm_jepa_anneal</td>
-                <td class="py-2.5 px-2">L19 外置 MLP JEPA (余弦退火)</td>
-                <td class="py-2.5 pl-2 text-[var(--warning)]">运行中 · Ep3 step 2600/8910 · loss_text 3.147（浅深层拔河）</td>
+                <td class="py-2.5 pr-2 font-mono font-bold text-[var(--warning)]">GPU 8</td>
+                <td class="py-2.5 px-2">ASR/QA · 0.5B</td>
+                <td class="py-2.5 px-2 font-bold text-[var(--warning)]">方案 D (Mid-Linear)</td>
+                <td class="py-2.5 px-2 font-mono">qwen05b_mid_linear</td>
+                <td class="py-2.5 px-2">L16 线性读出 W_Δ（严格同超参 λ=0.20, warmup=600 + EMA 修复）</td>
+                <td class="py-2.5 pl-2 text-[var(--warning)] font-semibold">已切卡启动 · 与 GPU 4 构成 C vs D 首发核心归因对决</td>
               </tr>
               <tr class="bg-[var(--content)]">
                 <td class="py-2.5 pr-2 font-mono font-bold text-[var(--chart-4)]">GPU 4</td>

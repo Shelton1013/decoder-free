@@ -24,7 +24,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from .data_p0 import normalize_english_text
 from .meanflow import AdaLNResBlock, SinusoidalTimeEmbed, TemporalAdaLNBlock
 from .mel_ctc_ear import MelCTCEar
-from .qwen_p0_asr import HorizonJEPAPredictor, LinearJEPAReadout
+from .qwen_p0_asr import build_jepa_probe
 
 _CTC_ALPHABET = " abcdefghijklmnopqrstuvwxyz'"
 _CTC_CHAR2IDX = {c: idx + 1 for idx, c in enumerate(_CTC_ALPHABET)}
@@ -107,7 +107,7 @@ class QwenTTSConfig:
     lookback_drop_prob: float = 0.0
     # Optional training-only System-Side Clean-Target Causal JEPA (deleted at inference)
     enable_jepa: bool = False
-    jepa_predictor_mode: Literal["mlp", "upper_llm"] = "mlp"
+    jepa_predictor_mode: Literal["mlp", "upper_llm", "mid_linear", "upper_mlp"] = "mlp"
     jepa_layer: int = 16
     jepa_horizons: Tuple[int, ...] = (0, 1, 2, 3)  # Clean k, k+1, k+2, k+3 (+85..+341 ms ahead of input k-1)
     jepa_predictor_dim: int = 512
@@ -696,27 +696,15 @@ class QwenCodecFreeTTSModel(nn.Module):
         self.ema_shallow_layers: Optional[nn.ModuleList] = None
         self._ema_pairs: List[Tuple[nn.Parameter, nn.Parameter]] = []
 
+        self._jepa_from_top = False
         if cfg.enable_jepa:
-            if cfg.jepa_predictor_mode == "upper_llm":
-                assert self.jepa_layer < self.num_layers, (
-                    f"upper_llm predictor requires jepa_layer ({self.jepa_layer}) < num_layers ({self.num_layers})"
-                )
-                # Upper LLM layers L_{jepa_layer}..L_{N-1} act directly as the Causal JEPA Predictor;
-                # h_top is already returned by inner(...) in forward_train without needing a mid-layer hook.
-                self.jepa_predictor = LinearJEPAReadout(
-                    hidden_dim=self.hidden_dim,
-                    horizons=cfg.jepa_horizons,
-                )
-            elif cfg.jepa_predictor_mode == "mlp":
+            if not cfg.jepa_horizons or any(d < 0 for d in cfg.jepa_horizons):
+                raise ValueError("TTS JEPA requires nonnegative horizons on shifted inputs")
+            self._jepa_from_top, self.jepa_predictor = build_jepa_probe(
+                cfg, self.hidden_dim, self.jepa_layer, self.num_layers
+            )
+            if not self._jepa_from_top:
                 inner.layers[self.jepa_layer - 1].register_forward_hook(self._hook_h_mid)
-                self.jepa_predictor = HorizonJEPAPredictor(
-                    hidden_dim=self.hidden_dim,
-                    pred_dim=cfg.jepa_predictor_dim,
-                    num_layers=cfg.jepa_predictor_layers,
-                    horizons=cfg.jepa_horizons,
-                )
-            else:
-                raise ValueError(f"Unsupported jepa_predictor_mode: {cfg.jepa_predictor_mode}")
             self._init_jepa_ema_teacher()
 
     def _hook_h_mid(self, _module: nn.Module, _inp: tuple, out: object) -> None:
@@ -960,7 +948,7 @@ class QwenCodecFreeTTSModel(nn.Module):
             attention_mask[i, :L] = 1
 
         self._captured_h_mid = None
-        self._capture_mid = bool(self.cfg.enable_jepa and self.cfg.jepa_predictor_mode == "mlp")
+        self._capture_mid = bool(self.cfg.enable_jepa and not self._jepa_from_top)
         try:
             out = inner(inputs_embeds=inputs_embeds, attention_mask=attention_mask, use_cache=False)
         finally:
@@ -1150,13 +1138,13 @@ class QwenCodecFreeTTSModel(nn.Module):
                     ear_preds = ear_logits.argmax(dim=-1)
                     mel_ctc_nonblank = (ear_preds[sub_mask_ear] != 0).float().mean()
 
-        # Optional System-Side Clean-Target Causal JEPA Loss (External-MLP on h_mid OR Upper-LLM on h_top)
+        # System-side JEPA: mid/top tap crossed with linear/MLP readout
         loss_jepa = zero
         jepa_cos = zero
         jepa_std = zero
         if self.cfg.enable_jepa and self.jepa_predictor is not None:
             max_k = target_mel.size(1)
-            if self.cfg.jepa_predictor_mode == "upper_llm":
+            if self._jepa_from_top:
                 h_src_audio = hidden.new_zeros((bsz, max_k, self.hidden_dim), dtype=torch.float32)
                 for i in range(bsz):
                     k_len = int(target_lens[i].item())
