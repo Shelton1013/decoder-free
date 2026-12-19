@@ -202,8 +202,8 @@ class QwenEncoderFreeModel(nn.Module):
         self._ema_pairs: List[Tuple[nn.Parameter, nn.Parameter]] = []
 
         if cfg.aux_mode == "jepa":
-            if not cfg.jepa_horizons or any(d < 1 for d in cfg.jepa_horizons):
-                raise ValueError("ASR JEPA requires positive future horizons")
+            if not cfg.jepa_horizons or any(d < 0 for d in cfg.jepa_horizons):
+                raise ValueError("ASR JEPA requires non-negative horizons (0 = same-step denoising, >0 = future)")
             use_top, self.jepa_predictor = build_jepa_probe(
                 cfg, self.hidden_dim, self.jepa_layer, self.num_layers
             )
