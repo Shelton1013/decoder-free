@@ -525,22 +525,33 @@ class QwenEncoderFreeModel(nn.Module):
 
     def trainable_param_groups(self, lr_proj: float, lr_lora: float, weight_decay: float = 0.01) -> List[Dict[str, object]]:
         proj_params: List[nn.Parameter] = []
-        other_params: List[nn.Parameter] = []
+        lora_params: List[nn.Parameter] = []
+        aux_params: List[nn.Parameter] = []
         proj_ids = {
             id(p)
             for p in list(self.audio_proj.parameters()) + list(self.audio_norm.parameters()) + [self.audio_scale]
         }
+        aux_ids = set()
+        if self.jepa_predictor is not None:
+            aux_ids.update(id(p) for p in self.jepa_predictor.parameters())
+        if self.vap_head is not None:
+            aux_ids.update(id(p) for p in self.vap_head.parameters())
         for p in self.parameters():
             if not p.requires_grad:
                 continue
             if id(p) in proj_ids:
                 proj_params.append(p)
+            elif id(p) in aux_ids:
+                aux_params.append(p)
             else:
-                other_params.append(p)
-        return [
-            {"params": proj_params, "lr": lr_proj, "weight_decay": weight_decay},
-            {"params": other_params, "lr": lr_lora, "weight_decay": weight_decay},
+                lora_params.append(p)
+        groups: List[Dict[str, object]] = [
+            {"name": "proj", "params": proj_params, "lr": lr_proj, "weight_decay": weight_decay},
+            {"name": "lora", "params": lora_params, "lr": lr_lora, "weight_decay": weight_decay},
         ]
+        if aux_params:
+            groups.append({"name": "aux", "params": aux_params, "lr": lr_lora, "weight_decay": weight_decay})
+        return groups
 
     def export_inference_state_dict(self) -> Dict[str, torch.Tensor]:
         """Export strictly inference-needed weights (audio_proj + audio_norm + audio_scale + LoRA); drops JEPA/VAP."""
@@ -551,6 +562,37 @@ class QwenEncoderFreeModel(nn.Module):
             if k.startswith(("audio_proj.", "audio_norm.", "audio_scale")) or "lora_" in k:
                 state[k] = v.detach().cpu()
         return state
+
+    def export_resume_weights(self) -> Dict[str, torch.Tensor]:
+        """Export all trainable weights plus EMA teacher state for lossless full-state training resumption."""
+        state: Dict[str, torch.Tensor] = {}
+        for k, v in self.state_dict().items():
+            if (
+                k.startswith(("audio_proj.", "audio_norm.", "audio_scale", "jepa_predictor.", "vap_head.", "ema_"))
+                or "lora_" in k
+            ):
+                state[k] = v.detach().cpu()
+        return state
+
+    def load_resume_weights(self, state: Dict[str, torch.Tensor]) -> bool:
+        """Load full resume weights (supporting branching from aux_mode='none' into 'jepa'/'vap').
+
+        Returns True iff historical EMA teacher weights were present in `state`.
+        """
+        has_ema = any(k.startswith("ema_") for k in state.keys())
+        missing, unexpected = self.load_state_dict(state, strict=False)
+        bad_unexp = [u for u in unexpected if not u.startswith(("jepa_predictor.", "vap_head.", "ema_"))]
+        if bad_unexp:
+            raise RuntimeError(f"Unexpected keys when loading resume weights: {bad_unexp}")
+        bad_miss = [
+            m
+            for m in missing
+            if (m.startswith(("audio_proj.", "audio_norm.", "audio_scale")) or "lora_" in m)
+            and not m.startswith("ema_")
+        ]
+        if bad_miss:
+            raise RuntimeError(f"Missing core trainable keys when loading resume weights: {bad_miss[:10]}")
+        return has_ema
 
     def load_inference_state_dict(self, state: Dict[str, torch.Tensor]) -> None:
         _, unexpected = self.load_state_dict(state, strict=False)

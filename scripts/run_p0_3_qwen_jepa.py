@@ -202,7 +202,19 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--grad-diag-every", type=int, default=250, help="Log exact in-training (R, C, clip) every N opt steps (0=off)")
     parser.add_argument("--eval-only", action="store_true")
-    parser.add_argument("--ckpt", type=str, default=None, help="Checkpoint to load (for eval-only or shared warm-start branching)")
+    parser.add_argument("--ckpt", type=str, default=None, help="Inference checkpoint to load (for eval-only or weights-only warm-start)")
+    parser.add_argument(
+        "--resume-ckpt",
+        type=str,
+        default=None,
+        help="Full training-state checkpoint (resume_state.pt) to resume weights, AdamW moments, LR schedule, epoch, step, and RNG",
+    )
+    parser.add_argument(
+        "--stop-after-epoch",
+        type=int,
+        default=0,
+        help="Stop cleanly after finishing this 1-indexed epoch while keeping full --epochs LR schedule (0 = run all epochs)",
+    )
     parser.add_argument("--skip-final-test", action="store_true", help="Skip 5-benchmark final test (useful when building a shared warm-start ckpt)")
     args = parser.parse_args()
 
@@ -251,7 +263,15 @@ def main() -> None:
         aux_warmup_steps=args.aux_warmup_steps,
     )
     model = QwenEncoderFreeModel(cfg).to(device)
-    if args.ckpt is not None:
+    resume_payload: Optional[Dict[str, object]] = None
+    resume_has_ema = False
+    if args.resume_ckpt is not None:
+        resume_payload = torch.load(args.resume_ckpt, map_location="cpu")
+        resume_has_ema = model.load_resume_weights(resume_payload["weights"])
+        if args.aux_mode == "jepa" and not resume_has_ema:
+            # Immediately align clean EMA teacher to the resumed clean-aligned shallow weights!
+            model.update_jepa_ema(decay=0.0)
+    elif args.ckpt is not None:
         model.load_inference_state_dict(torch.load(args.ckpt, map_location=device))
         if args.aux_mode == "jepa":
             # Immediately align clean EMA teacher to the warm-started shallow weights!
@@ -300,10 +320,28 @@ def main() -> None:
         total_opt_steps = args.max_steps if args.max_steps > 0 else steps_per_epoch * args.epochs
         warmup_steps = max(50, int(0.05 * total_opt_steps))
 
-        opt = torch.optim.AdamW(
-            model.trainable_param_groups(lr_proj=args.lr_proj, lr_lora=args.lr_lora),
-            betas=(0.9, 0.95),
-        )
+        param_groups = model.trainable_param_groups(lr_proj=args.lr_proj, lr_lora=args.lr_lora)
+        base_lrs = [float(g["lr"]) for g in param_groups]
+        if resume_payload is not None and "optimizer" in resume_payload:
+            saved_opt = resume_payload["optimizer"]
+            n_saved = len(saved_opt["param_groups"])
+            if n_saved == len(param_groups):
+                opt = torch.optim.AdamW(param_groups, betas=(0.9, 0.95))
+                opt.load_state_dict(saved_opt)
+            elif n_saved == 2 and len(param_groups) == 3:
+                # Lossless Stage-1 (none: [proj, lora]) -> Stage-2 (jepa/vap: [proj, lora, aux]) branching!
+                opt = torch.optim.AdamW(param_groups[:2], betas=(0.9, 0.95))
+                opt.load_state_dict(saved_opt)
+                opt.add_param_group(param_groups[2])
+            else:
+                raise RuntimeError(
+                    f"Cannot resume optimizer with {n_saved} saved param groups into {len(param_groups)} model groups"
+                )
+            # Reset group LRs to base_lrs before creating LambdaLR so sched.base_lrs matches config exactly
+            for grp, blr in zip(opt.param_groups, base_lrs):
+                grp["lr"] = blr
+        else:
+            opt = torch.optim.AdamW(param_groups, betas=(0.9, 0.95))
 
         def lr_lambda(step_idx: int) -> float:
             if step_idx < warmup_steps:
@@ -315,7 +353,41 @@ def main() -> None:
         best_dev_wer = 999.0
         opt_step = 0
         jepa_active_steps = 0
+        start_epoch = 1
         jepa_ema_snapped = args.jepa_start_epoch <= 1
+        if resume_payload is not None:
+            start_epoch = int(resume_payload["epoch"]) + 1
+            opt_step = int(resume_payload["opt_step"])
+            jepa_active_steps = int(resume_payload.get("jepa_active_steps", 0))
+            best_dev_wer = float(resume_payload.get("best_dev_wer", 999.0))
+            if args.aux_mode == "jepa":
+                jepa_ema_snapped = resume_has_ema or (start_epoch >= args.jepa_start_epoch)
+            # Position LR scheduler at exact resumed opt_step along the full --epochs cosine curve
+            sched.last_epoch = opt_step
+            resumed_lrs = [blr * lr_lambda(opt_step) for blr in base_lrs]
+            for grp, rlr in zip(opt.param_groups, resumed_lrs):
+                grp["lr"] = rlr
+            sched._last_lr = resumed_lrs
+            if not os.path.exists(os.path.join(args.out_dir, "best_inference.pt")):
+                torch.save(model.export_inference_state_dict(), os.path.join(args.out_dir, "best_inference.pt"))
+            # Restore exact Stage-1 end-of-epoch CPU & CUDA RNG states AFTER building auxiliary modules
+            if "rng_cpu" in resume_payload and resume_payload["rng_cpu"] is not None:
+                torch.set_rng_state(resume_payload["rng_cpu"])
+            if (
+                torch.cuda.is_available()
+                and "rng_cuda" in resume_payload
+                and resume_payload["rng_cuda"] is not None
+            ):
+                torch.cuda.set_rng_state(resume_payload["rng_cuda"])
+            print(
+                f"[P0-3-V2:{args.aux_mode}:{args.jepa_predictor_mode}] RESUMED from {args.resume_ckpt} | "
+                f"start_epoch={start_epoch} opt_step={opt_step}/{total_opt_steps} "
+                f"jepa_active_steps={jepa_active_steps} lr_proj={resumed_lrs[0]:.6f} lr_lora={resumed_lrs[1]:.6f} "
+                f"best_dev_wer={best_dev_wer:.2f} has_ema={resume_has_ema}",
+                flush=True,
+            )
+        resume_start_step = opt_step
+        end_epoch = min(args.epochs, args.stop_after_epoch) if args.stop_after_epoch > 0 else args.epochs
         t_start = time.perf_counter()
 
         # Pre-group trainable parameters for exact in-training (R, C) gradient telemetry
@@ -344,7 +416,7 @@ def main() -> None:
                 pred_cache["pred"] = out_p
             pred_hook_handle = model.jepa_predictor.register_forward_hook(_cap_pred)
 
-        for epoch in range(1, args.epochs + 1):
+        for epoch in range(start_epoch, end_epoch + 1):
             # Clean-first curriculum: pure clean speech until noise_start_epoch, then MUSAN mixing
             cur_p_noise = 0.0 if epoch < args.noise_start_epoch else args.p_noise
             train_ds.p_noise = cur_p_noise
@@ -389,11 +461,16 @@ def main() -> None:
                     aux_scale = 0.0
 
                 next_step = opt_step + 1
+                next_jepa_step = jepa_active_steps + 1
                 do_grad_diag = (
                     pred_hook_handle is not None
                     and aux_active
                     and aux_scale > 0.0
-                    and (next_step in (10, 50) or next_step % args.grad_diag_every == 0)
+                    and (
+                        next_step in (10, 50)
+                        or next_jepa_step in (10, 50, 200, 600)
+                        or next_step % args.grad_diag_every == 0
+                    )
                 )
                 if do_grad_diag and micro_count == 0:
                     acc_gj_vecs = {
@@ -506,7 +583,12 @@ def main() -> None:
                         jepa_active_steps += 1
                     opt_step += 1
 
-                    if opt_step == 1 or opt_step % 50 == 0 or opt_step == total_opt_steps:
+                    if (
+                        opt_step == 1
+                        or opt_step == resume_start_step + 1
+                        or opt_step % 50 == 0
+                        or opt_step == total_opt_steps
+                    ):
                         vram_gb = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
                         rec = {
                             "type": "train",
@@ -561,14 +643,39 @@ def main() -> None:
                 torch.save(model.export_inference_state_dict(), os.path.join(args.out_dir, "best_inference.pt"))
             torch.save(model.export_inference_state_dict(), os.path.join(args.out_dir, "last_inference.pt"))
 
+            # Save lossless full training-state checkpoint (weights + AdamW + LR step + RNG) for exact branching/resumption
+            resume_out = {
+                "weights": model.export_resume_weights(),
+                "optimizer": opt.state_dict(),
+                "epoch": epoch,
+                "opt_step": opt_step,
+                "jepa_active_steps": jepa_active_steps,
+                "best_dev_wer": best_dev_wer,
+                "total_opt_steps": total_opt_steps,
+                "warmup_steps": warmup_steps,
+                "aux_mode": args.aux_mode,
+                "jepa_predictor_mode": args.jepa_predictor_mode,
+                "rng_cpu": torch.get_rng_state(),
+                "rng_cuda": torch.cuda.get_rng_state().cpu() if torch.cuda.is_available() else None,
+            }
+            resume_tmp = os.path.join(args.out_dir, "resume_state.pt.tmp")
+            resume_dst = os.path.join(args.out_dir, "resume_state.pt")
+            torch.save(resume_out, resume_tmp)
+            os.replace(resume_tmp, resume_dst)
+
             if args.max_steps > 0 and opt_step >= args.max_steps:
                 break
 
         if pred_hook_handle is not None:
             pred_hook_handle.remove()
 
-    if args.skip_final_test and not args.eval_only:
-        print(f"[P0-3-V2:{args.aux_mode}] Warm-start checkpoint ready at {os.path.join(args.out_dir, 'last_inference.pt')}; skipping final test.", flush=True)
+    stopped_early = (not args.eval_only) and args.stop_after_epoch > 0 and args.stop_after_epoch < args.epochs
+    if (args.skip_final_test or stopped_early) and not args.eval_only:
+        print(
+            f"[P0-3-V2:{args.aux_mode}] Checkpoint ready at {os.path.join(args.out_dir, 'resume_state.pt')} "
+            f"(stopped_early={stopped_early}); skipping final test.",
+            flush=True,
+        )
         return
 
     best_ckpt = os.path.join(args.out_dir, "best_inference.pt")
