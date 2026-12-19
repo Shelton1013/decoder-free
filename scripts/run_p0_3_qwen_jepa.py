@@ -358,7 +358,8 @@ def main() -> None:
         if resume_payload is not None:
             start_epoch = int(resume_payload["epoch"]) + 1
             opt_step = int(resume_payload["opt_step"])
-            jepa_active_steps = int(resume_payload.get("jepa_active_steps", 0))
+            resumed_from_aux = str(resume_payload.get("aux_mode", "none"))
+            jepa_active_steps = 0 if resumed_from_aux == "none" else int(resume_payload.get("jepa_active_steps", 0))
             best_dev_wer = float(resume_payload.get("best_dev_wer", 999.0))
             if args.aux_mode == "jepa":
                 jepa_ema_snapped = resume_has_ema or (start_epoch >= args.jepa_start_epoch)
@@ -578,7 +579,7 @@ def main() -> None:
                     opt.step()
                     sched.step()
                     opt.zero_grad(set_to_none=True)
-                    if epoch >= args.jepa_start_epoch:
+                    if args.aux_mode != "none" and epoch >= args.jepa_start_epoch:
                         model.update_jepa_ema()
                         jepa_active_steps += 1
                     opt_step += 1
