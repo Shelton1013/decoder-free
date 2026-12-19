@@ -171,7 +171,17 @@ def main() -> None:
         action="store_true",
         help="Apply Clean-Target JEPA strictly on noisy batch items (0 interference on clean speech)",
     )
-    parser.add_argument("--jepa-horizons", type=str, default="1,2,3,4", help="Comma-separated future JEPA horizons (ticks)")
+    parser.add_argument(
+        "--jepa-masked-only",
+        action="store_true",
+        help="For Delta=0 Masked Denoising JEPA, compute loss strictly on masked audio ticks",
+    )
+    parser.add_argument(
+        "--jepa-ema-align-prefix",
+        action="store_true",
+        help="Prepend prompt prefix embeddings to EMA teacher so attention sink & RoPE positions match online stream",
+    )
+    parser.add_argument("--jepa-horizons", type=str, default="1,2,3,4", help="Comma-separated JEPA horizons (ticks; 0 = same-step denoising)")
     parser.add_argument("--jepa-ema-decay", type=float, default=0.996)
     parser.add_argument("--lora-end-layer", type=int, default=-1, help="-1 = all layers (Mel-LLM)")
     parser.add_argument("--jepa-layer", type=int, default=-1, help="EMA shallow depth (-1 = round(2/3 * num_layers))")
@@ -179,7 +189,21 @@ def main() -> None:
     parser.add_argument("--lora-alpha", type=int, default=128)
     parser.add_argument("--lambda-aux", type=float, default=0.5)
     parser.add_argument("--aux-warmup-steps", type=int, default=200)
-    parser.add_argument("--aux-cosine-decay", action="store_true", help="Cosine-anneal aux loss weight in second half")
+    parser.add_argument("--aux-cosine-decay", action="store_true", help="Cosine-anneal aux loss weight in second half (legacy floor 5%)")
+    parser.add_argument(
+        "--aux-decay-start-frac",
+        type=float,
+        default=0.0,
+        help="Global progress fraction where P0 aux cosine decay to 0.0 begins (requires --aux-exit-frac > 0)",
+    )
+    parser.add_argument(
+        "--aux-exit-frac",
+        type=float,
+        default=0.0,
+        help="Global progress fraction where P0 aux weight reaches EXACT 0.0 and disables JEPA completely (0 = off)",
+    )
+    parser.add_argument("--audio-mask-ratio", type=float, default=0.0, help="Deterministic temporal tick mask ratio (e.g. 0.20 for P1)")
+    parser.add_argument("--audio-mask-max-span", type=int, default=3, help="Max contiguous masked ticks per span (1..max_span)")
     parser.add_argument(
         "--jepa-start-epoch",
         type=int,
@@ -196,6 +220,7 @@ def main() -> None:
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--eval-batch-size", type=int, default=16)
     parser.add_argument("--dev-max-samples", type=int, default=400)
+    parser.add_argument("--dev-other-max-samples", type=int, default=0, help="If >0, also evaluate dev-other and select best ckpt by avg(dev-clean, dev-other)")
     parser.add_argument("--lr-proj", type=float, default=1e-3)
     parser.add_argument("--lr-lora", type=float, default=3e-4)
     parser.add_argument("--num-workers", type=int, default=6)
@@ -233,6 +258,12 @@ def main() -> None:
     splits = [s.strip() for s in args.train_splits.split(",") if s.strip()]
     train_items = load_librispeech_splits(libri_root, splits)
     dev_clean_items = load_librispeech_manifest(libri_root, "dev-clean")
+    dev_other_items = []
+    if args.dev_other_max_samples > 0:
+        try:
+            dev_other_items = load_librispeech_manifest(libri_root, "dev-other")
+        except Exception as exc:
+            print(f"[WARN] dev-other unavailable ({exc}); falling back to dev-clean only.", flush=True)
     test_clean_items = load_librispeech_manifest(libri_root, "test-clean")
     test_other_items = load_librispeech_manifest(libri_root, "test-other")
 
@@ -257,6 +288,8 @@ def main() -> None:
         jepa_predictor_mode=args.jepa_predictor_mode,
         jepa_loss_type=args.jepa_loss_type,
         jepa_noisy_only=args.jepa_noisy_only,
+        jepa_masked_only=args.jepa_masked_only,
+        jepa_ema_align_prefix=args.jepa_ema_align_prefix,
         jepa_horizons=horizons_tuple,
         jepa_ema_decay=args.jepa_ema_decay,
         lambda_aux=args.lambda_aux,
@@ -289,6 +322,7 @@ def main() -> None:
     )
 
     dev_clean_ds = P0ASRDataset(dev_clean_items, mvn=mvn, cfg=audio_cfg, p_noise=0.0)
+    dev_other_ds = P0ASRDataset(dev_other_items, mvn=mvn, cfg=audio_cfg, p_noise=0.0) if dev_other_items else None
     test_clean_ds = P0ASRDataset(test_clean_items, mvn=mvn, cfg=audio_cfg, p_noise=0.0)
     test_other_ds = P0ASRDataset(test_other_items, mvn=mvn, cfg=audio_cfg, p_noise=0.0)
     test_noisy5_ds = P0ASRDataset(
@@ -309,6 +343,8 @@ def main() -> None:
             p_noise=0.0,
             snr_range=(args.snr_min, args.snr_max),
             train_seed=args.seed,
+            audio_mask_ratio=args.audio_mask_ratio,
+            audio_mask_max_span=args.audio_mask_max_span,
         )
         sampler = LengthBucketBatchSampler(
             lengths=[it.byte_size for it in train_items],
@@ -371,6 +407,9 @@ def main() -> None:
             sched._last_lr = resumed_lrs
             if not os.path.exists(os.path.join(args.out_dir, "best_inference.pt")):
                 torch.save(model.export_inference_state_dict(), os.path.join(args.out_dir, "best_inference.pt"))
+                if dev_other_ds is not None:
+                    # Reset best_dev_wer when switching to combined (dev-clean + dev-other) selection metric
+                    best_dev_wer = 999.0
             # Restore exact Stage-1 end-of-epoch CPU & CUDA RNG states AFTER building auxiliary modules
             if "rng_cpu" in resume_payload and resume_payload["rng_cpu"] is not None:
                 torch.set_rng_state(resume_payload["rng_cpu"])
@@ -454,10 +493,19 @@ def main() -> None:
             for batch in train_loader:
                 aux_active = args.aux_mode != "none" and epoch >= args.jepa_start_epoch
                 if aux_active:
-                    aux_scale = min(1.0, float(jepa_active_steps + 1) / float(max(1, args.aux_warmup_steps)))
-                    if args.aux_cosine_decay and opt_step > total_opt_steps // 2:
-                        prog = float(opt_step - total_opt_steps // 2) / float(max(1, total_opt_steps - total_opt_steps // 2))
-                        aux_scale *= 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+                    global_prog = float(opt_step) / float(max(1, total_opt_steps))
+                    if args.aux_exit_frac > 0.0 and global_prog >= args.aux_exit_frac:
+                        aux_scale = 0.0
+                    else:
+                        aux_scale = min(1.0, float(jepa_active_steps + 1) / float(max(1, args.aux_warmup_steps)))
+                        if args.aux_exit_frac > 0.0 and global_prog > args.aux_decay_start_frac:
+                            decay_t = (global_prog - args.aux_decay_start_frac) / max(
+                                1e-6, args.aux_exit_frac - args.aux_decay_start_frac
+                            )
+                            aux_scale *= 0.5 * (1.0 + math.cos(math.pi * min(1.0, decay_t)))
+                        elif args.aux_cosine_decay and opt_step > total_opt_steps // 2:
+                            prog = float(opt_step - total_opt_steps // 2) / float(max(1, total_opt_steps - total_opt_steps // 2))
+                            aux_scale *= 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
                 else:
                     aux_scale = 0.0
 
@@ -487,6 +535,8 @@ def main() -> None:
                     texts=batch["texts"],
                     vad_ticks=batch["vad_ticks"].to(device, non_blocking=True),
                     aux_weight_scale=aux_scale,
+                    audio_masked_mask=batch["audio_masked_mask"].to(device, non_blocking=True),
+                    is_noisy=batch["is_noisy"].to(device, non_blocking=True),
                 )
                 if do_grad_diag and acc_gj_vecs is not None and "pred" in pred_cache:
                     pred_t = pred_cache["pred"]
@@ -579,7 +629,7 @@ def main() -> None:
                     opt.step()
                     sched.step()
                     opt.zero_grad(set_to_none=True)
-                    if args.aux_mode != "none" and epoch >= args.jepa_start_epoch:
+                    if args.aux_mode != "none" and epoch >= args.jepa_start_epoch and aux_scale > 0.0:
                         model.update_jepa_ema()
                         jepa_active_steps += 1
                     opt_step += 1
@@ -599,6 +649,7 @@ def main() -> None:
                             "p_noise": cur_p_noise,
                             "step": opt_step,
                             "total_steps": total_opt_steps,
+                            "aux_scale": round(aux_scale, 4),
                             "loss_text": round(accum_text / micro_count, 4),
                             "loss_aux": round(accum_aux / micro_count, 4),
                             "jepa_cos": round(accum_cos / micro_count, 4),
@@ -625,6 +676,19 @@ def main() -> None:
                 max_samples=args.dev_max_samples if args.max_steps == 0 else min(32, args.dev_max_samples),
                 num_workers=args.num_workers,
             )
+            sel_wer = float(dev_res["wer"])
+            extra_dev: Dict[str, object] = {}
+            if dev_other_ds is not None:
+                dev_o_res = evaluate_asr_split(
+                    model,
+                    dev_other_ds,
+                    batch_size=args.eval_batch_size,
+                    device=device,
+                    max_samples=args.dev_other_max_samples if args.max_steps == 0 else min(32, args.dev_other_max_samples),
+                    num_workers=args.num_workers,
+                )
+                sel_wer = 0.5 * (float(dev_res["wer"]) + float(dev_o_res["wer"]))
+                extra_dev = {"dev_other_wer": float(dev_o_res["wer"]), "dev_avg_wer": round(sel_wer, 2)}
             layer_stats = model.layer_lora_norm_summary()
             dev_rec = {
                 "type": "dev_eval",
@@ -634,13 +698,14 @@ def main() -> None:
                 "step": opt_step,
                 **layer_stats,
                 **dev_res,
+                **extra_dev,
             }
             print(json.dumps(dev_rec), flush=True)
             with metrics_file.open("a", encoding="utf-8") as mf:
                 mf.write(json.dumps(dev_rec) + "\n")
 
-            if float(dev_res["wer"]) < best_dev_wer:
-                best_dev_wer = float(dev_res["wer"])
+            if sel_wer < best_dev_wer:
+                best_dev_wer = sel_wer
                 torch.save(model.export_inference_state_dict(), os.path.join(args.out_dir, "best_inference.pt"))
             torch.save(model.export_inference_state_dict(), os.path.join(args.out_dir, "last_inference.pt"))
 

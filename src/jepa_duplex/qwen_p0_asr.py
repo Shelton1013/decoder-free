@@ -42,7 +42,9 @@ class QwenP0Config:
     jepa_predictor_mode: Literal["mlp", "upper_llm", "mid_linear", "upper_mlp"] = "mlp"
     jepa_loss_type: Literal["mse", "cosine"] = "mse"
     jepa_noisy_only: bool = False
-    jepa_horizons: Tuple[int, ...] = (1, 2, 3, 4)  # 80, 160, 240, 320 ms ahead
+    jepa_masked_only: bool = False
+    jepa_ema_align_prefix: bool = False
+    jepa_horizons: Tuple[int, ...] = (1, 2, 3, 4)  # 80, 160, 240, 320 ms ahead (0 = same-step denoising)
     jepa_predictor_dim: int = 512
     jepa_predictor_layers: int = 2
     jepa_ema_decay: float = 0.996
@@ -269,8 +271,17 @@ class QwenEncoderFreeModel(nn.Module):
         return x.to(self._inner_transformer().embed_tokens.weight.dtype)
 
     @torch.no_grad()
-    def encode_clean_ema_target(self, clean_mel: torch.Tensor) -> torch.Tensor:
-        """Run stop-grad EMA teacher strictly on clean user-only Mel [B, K, 8, 80] -> [B, K, d]."""
+    def encode_clean_ema_target(
+        self,
+        clean_mel: torch.Tensor,
+        prefix_emb: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Run stop-grad EMA teacher strictly on clean user-only Mel [B, K, 8, 80] -> [B, K, d].
+
+        When `self.cfg.jepa_ema_align_prefix` is True and `prefix_emb` is provided, prepends
+        the exact same prompt prefix tokens as the online branch so `<|im_start|>` attention
+        sink and RoPE position IDs match the online stream bit-for-bit while staying strictly causal.
+        """
         assert self.ema_audio_proj is not None and self.ema_shallow_layers is not None
         assert self.ema_audio_norm is not None and self.ema_audio_scale is not None
         # model.train() also enables Dropout in the shadow LoRA layers.
@@ -282,13 +293,22 @@ class QwenEncoderFreeModel(nn.Module):
         flat = clean_mel.reshape(clean_mel.size(0), clean_mel.size(1), -1).to(proj_dtype)
         x = (self.ema_audio_norm(self.ema_audio_proj(flat)) * self._eff_scale(self.ema_audio_scale)).to(llm_dtype)
 
-        bsz, seq_len, _ = x.shape
+        bsz = x.size(0)
+        p_len = 0
+        if self.cfg.jepa_ema_align_prefix and prefix_emb is not None:
+            p_len = int(prefix_emb.size(0))
+            pref = prefix_emb.to(dtype=llm_dtype, device=x.device).unsqueeze(0).expand(bsz, -1, -1)
+            x = torch.cat([pref, x], dim=1)
+
+        seq_len = x.size(1)
         pos_ids = torch.arange(seq_len, device=x.device).unsqueeze(0).expand(bsz, -1)
         pos_emb = inner.rotary_emb(x, pos_ids)
 
         for layer in self.ema_shallow_layers:
             out = layer(x, attention_mask=None, position_ids=pos_ids, position_embeddings=pos_emb)
             x = out[0] if isinstance(out, tuple) else out
+        if p_len > 0:
+            x = x[:, p_len:, :]
         return x
 
     def _encode_prompt_parts(self, prompt_text: str, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -308,6 +328,8 @@ class QwenEncoderFreeModel(nn.Module):
         vad_ticks: Optional[torch.Tensor] = None,
         prompt_text: str = ASR_PROMPT,
         aux_weight_scale: float = 1.0,
+        audio_masked_mask: Optional[torch.Tensor] = None,
+        is_noisy: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         device = user_mel.device
         inner = self._inner_transformer()
@@ -387,26 +409,44 @@ class QwenEncoderFreeModel(nn.Module):
         if run_aux and self.cfg.aux_mode == "jepa" and self.jepa_predictor is not None:
             assert h_mid_audio is not None
             preds = self.jepa_predictor(h_mid_audio.float())
-            targets = self.encode_clean_ema_target(clean_mel).float()
+            targets = self.encode_clean_ema_target(clean_mel, prefix_emb=prefix_emb).float()
             targets_norm = F.layer_norm(targets, (self.hidden_dim,))
 
-            noisy_mask: Optional[torch.Tensor] = None
-            if self.cfg.jepa_noisy_only:
-                noisy_mask = (user_mel - clean_mel).abs().amax(dim=(1, 2, 3)) > 1e-5  # [B]
+            noisy_utts = (
+                is_noisy.to(device=device, dtype=torch.bool)
+                if is_noisy is not None
+                else ((user_mel - clean_mel).abs().amax(dim=(1, 2, 3)) > 1e-5)
+            )
+            noisy_mask: Optional[torch.Tensor] = noisy_utts if self.cfg.jepa_noisy_only else None
 
             h_loss_sum = zero
             cos_sum = zero
             n_h = 0
             for h_idx, delta in enumerate(self.cfg.jepa_horizons):
-                if max_k <= delta:
-                    continue
-                valid_pair = audio_valid_mask[:, :-delta] & audio_valid_mask[:, delta:]
-                if noisy_mask is not None:
-                    valid_pair = valid_pair & noisy_mask[:, None]
-                if not valid_pair.any():
-                    continue
-                p_slice = preds[:, :-delta, h_idx, :]
-                t_slice = targets_norm[:, delta:, :].detach()
+                if delta == 0:
+                    valid_pair = audio_valid_mask.clone()
+                    if self.cfg.jepa_masked_only and audio_masked_mask is not None:
+                        valid_pair = valid_pair & audio_masked_mask
+                    elif audio_masked_mask is not None and audio_masked_mask.any():
+                        # For Delta=0 masked denoising: supervise masked ticks AND noisy ticks
+                        # (excluding clean unmasked ticks to prevent trivial residual identity copy!)
+                        valid_pair = valid_pair & (audio_masked_mask | noisy_utts[:, None])
+                    elif noisy_mask is not None:
+                        valid_pair = valid_pair & noisy_mask[:, None]
+                    if not valid_pair.any():
+                        continue
+                    p_slice = preds[:, :, h_idx, :]
+                    t_slice = targets_norm.detach()
+                else:
+                    if max_k <= delta:
+                        continue
+                    valid_pair = audio_valid_mask[:, :-delta] & audio_valid_mask[:, delta:]
+                    if noisy_mask is not None:
+                        valid_pair = valid_pair & noisy_mask[:, None]
+                    if not valid_pair.any():
+                        continue
+                    p_slice = preds[:, :-delta, h_idx, :]
+                    t_slice = targets_norm[:, delta:, :].detach()
                 cos_val = F.cosine_similarity(p_slice, t_slice, dim=-1)
                 if self.cfg.jepa_loss_type == "cosine":
                     step_err = 1.0 - cos_val

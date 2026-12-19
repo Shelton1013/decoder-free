@@ -285,6 +285,8 @@ class P0ASRDataset(Dataset):
         mel_clip: float = 5.0,
         eval_seed: int = 1234,
         train_seed: int = 42,
+        audio_mask_ratio: float = 0.0,
+        audio_mask_max_span: int = 3,
     ):
         self.items = items
         self.cfg = cfg
@@ -297,6 +299,8 @@ class P0ASRDataset(Dataset):
         self.mel_clip = mel_clip
         self.eval_seed = eval_seed
         self.train_seed = int(train_seed)
+        self.audio_mask_ratio = float(audio_mask_ratio)
+        self.audio_mask_max_span = max(1, int(audio_mask_max_span))
         self.epoch = 1
 
     def set_epoch(self, epoch: int) -> None:
@@ -319,11 +323,13 @@ class P0ASRDataset(Dataset):
 
         vad_ticks = compute_tick_vad(clean_wav, self.cfg)
         clean_mel = self._extract_clipped(clean_wav)
+        is_noisy = False
 
         if self.fixed_eval_snr_db is not None and self.noise_pool is not None:
             rng = np.random.default_rng(self.eval_seed + idx)
             noisy_wav = self.noise_pool.mix_noise(clean_wav, self.fixed_eval_snr_db, rng)
             user_mel = self._extract_clipped(noisy_wav)
+            is_noisy = True
         elif self.p_noise > 0.0 and self.noise_pool is not None:
             # Deterministic per-(seed, epoch, idx) RNG so every experimental arm sees
             # bit-for-bit identical MUSAN noise decisions, files, crops, and SNRs!
@@ -332,15 +338,36 @@ class P0ASRDataset(Dataset):
                 snr_db = float(rng.uniform(self.snr_range[0], self.snr_range[1]))
                 noisy_wav = self.noise_pool.mix_noise(clean_wav, snr_db, rng)
                 user_mel = self._extract_clipped(noisy_wav)
+                is_noisy = True
             else:
                 user_mel = clean_mel
         else:
             user_mel = clean_mel
 
+        k_ticks = int(user_mel.shape[0])
+        tick_mask = np.zeros(k_ticks, dtype=bool)
+        if self.audio_mask_ratio > 0.0 and self.fixed_eval_snr_db is None and k_ticks >= 2:
+            # Separate deterministic RNG so masked control (A-mask) & Masked Denoising JEPA
+            # receive bit-for-bit identical temporal tick masks on every utterance and epoch!
+            mrng = np.random.default_rng([self.train_seed + 7777, self.epoch, idx])
+            target_masked = max(1, min(k_ticks - 1, int(round(k_ticks * self.audio_mask_ratio))))
+            for _ in range(k_ticks * 2):
+                if int(tick_mask.sum()) >= target_masked:
+                    break
+                span = int(mrng.integers(1, self.audio_mask_max_span + 1))
+                start = int(mrng.integers(0, k_ticks))
+                tick_mask[start : min(k_ticks, start + span)] = True
+            if tick_mask.all():
+                tick_mask[0] = False
+            user_mel = user_mel.copy()
+            user_mel[tick_mask] = 0.0
+
         return {
             "user_mel": torch.from_numpy(user_mel),
             "clean_mel": torch.from_numpy(clean_mel),
             "vad_ticks": torch.from_numpy(vad_ticks),
+            "audio_masked": torch.from_numpy(tick_mask),
+            "is_noisy": is_noisy,
             "text": item.text,
             "utt_id": item.utt_id,
         }
@@ -358,6 +385,8 @@ def collate_p0_asr(batch: List[Dict[str, object]]) -> Dict[str, object]:
     clean_mel = torch.zeros((bsz, max_k, patch_frames, n_mels), dtype=torch.float32)
     vad_ticks = torch.zeros((bsz, max_k), dtype=torch.float32)
     valid_mask = torch.zeros((bsz, max_k), dtype=torch.bool)
+    masked_mask = torch.zeros((bsz, max_k), dtype=torch.bool)
+    is_noisy = torch.zeros((bsz,), dtype=torch.bool)
 
     for i, b in enumerate(batch):
         k = lens[i]
@@ -365,6 +394,10 @@ def collate_p0_asr(batch: List[Dict[str, object]]) -> Dict[str, object]:
         clean_mel[i, :k] = b["clean_mel"]  # type: ignore[assignment]
         vad_ticks[i, :k] = b["vad_ticks"]  # type: ignore[assignment]
         valid_mask[i, :k] = True
+        if "audio_masked" in b:
+            masked_mask[i, :k] = b["audio_masked"]  # type: ignore[assignment]
+        if "is_noisy" in b:
+            is_noisy[i] = bool(b["is_noisy"])
 
     return {
         "user_mel": user_mel,
@@ -372,6 +405,8 @@ def collate_p0_asr(batch: List[Dict[str, object]]) -> Dict[str, object]:
         "vad_ticks": vad_ticks,
         "audio_lens": torch.tensor(lens, dtype=torch.long),
         "audio_valid_mask": valid_mask,
+        "audio_masked_mask": masked_mask,
+        "is_noisy": is_noisy,
         "texts": [str(b["text"]) for b in batch],
         "utt_ids": [str(b["utt_id"]) for b in batch],
     }
