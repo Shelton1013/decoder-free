@@ -40,6 +40,8 @@ class QwenP0Config:
     lora_dropout: float = 0.05
     aux_mode: Literal["none", "jepa", "vap"] = "jepa"
     jepa_predictor_mode: Literal["mlp", "upper_llm", "mid_linear", "upper_mlp"] = "mlp"
+    jepa_loss_type: Literal["mse", "cosine"] = "mse"
+    jepa_noisy_only: bool = False
     jepa_horizons: Tuple[int, ...] = (1, 2, 3, 4)  # 80, 160, 240, 320 ms ahead
     jepa_predictor_dim: int = 512
     jepa_predictor_layers: int = 2
@@ -388,6 +390,10 @@ class QwenEncoderFreeModel(nn.Module):
             targets = self.encode_clean_ema_target(clean_mel).float()
             targets_norm = F.layer_norm(targets, (self.hidden_dim,))
 
+            noisy_mask: Optional[torch.Tensor] = None
+            if self.cfg.jepa_noisy_only:
+                noisy_mask = (user_mel - clean_mel).abs().amax(dim=(1, 2, 3)) > 1e-5  # [B]
+
             h_loss_sum = zero
             cos_sum = zero
             n_h = 0
@@ -395,16 +401,21 @@ class QwenEncoderFreeModel(nn.Module):
                 if max_k <= delta:
                     continue
                 valid_pair = audio_valid_mask[:, :-delta] & audio_valid_mask[:, delta:]
+                if noisy_mask is not None:
+                    valid_pair = valid_pair & noisy_mask[:, None]
                 if not valid_pair.any():
                     continue
                 p_slice = preds[:, :-delta, h_idx, :]
                 t_slice = targets_norm[:, delta:, :].detach()
-                sq_err = (p_slice - t_slice).pow(2).mean(dim=-1)
+                cos_val = F.cosine_similarity(p_slice, t_slice, dim=-1)
+                if self.cfg.jepa_loss_type == "cosine":
+                    step_err = 1.0 - cos_val
+                else:
+                    step_err = (p_slice - t_slice).pow(2).mean(dim=-1)
                 m = valid_pair.float()
-                h_loss_sum = h_loss_sum + (sq_err * m).sum() / m.sum().clamp_min(1.0)
+                h_loss_sum = h_loss_sum + (step_err * m).sum() / m.sum().clamp_min(1.0)
                 with torch.no_grad():
-                    cos = F.cosine_similarity(p_slice, t_slice, dim=-1)
-                    cos_sum = cos_sum + (cos * m).sum() / m.sum().clamp_min(1.0)
+                    cos_sum = cos_sum + (cos_val.detach() * m).sum() / m.sum().clamp_min(1.0)
                 n_h += 1
 
             if n_h > 0:

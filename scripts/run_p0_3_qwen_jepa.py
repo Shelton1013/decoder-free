@@ -160,6 +160,17 @@ def main() -> None:
         default="mlp",
         help="Tap x readout: mlp = mid/MLP, upper_llm = top/linear, mid_linear = mid/linear, upper_mlp = top/MLP",
     )
+    parser.add_argument(
+        "--jepa-loss-type",
+        choices=["mse", "cosine"],
+        default="mse",
+        help="mse = mean squared error over d; cosine = scale-invariant (1 - cos_sim)",
+    )
+    parser.add_argument(
+        "--jepa-noisy-only",
+        action="store_true",
+        help="Apply Clean-Target JEPA strictly on noisy batch items (0 interference on clean speech)",
+    )
     parser.add_argument("--jepa-horizons", type=str, default="1,2,3,4", help="Comma-separated future JEPA horizons (ticks)")
     parser.add_argument("--jepa-ema-decay", type=float, default=0.996)
     parser.add_argument("--lora-end-layer", type=int, default=-1, help="-1 = all layers (Mel-LLM)")
@@ -190,7 +201,8 @@ def main() -> None:
     parser.add_argument("--num-workers", type=int, default=6)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--eval-only", action="store_true")
-    parser.add_argument("--ckpt", type=str, default=None)
+    parser.add_argument("--ckpt", type=str, default=None, help="Checkpoint to load (for eval-only or shared warm-start branching)")
+    parser.add_argument("--skip-final-test", action="store_true", help="Skip 5-benchmark final test (useful when building a shared warm-start ckpt)")
     args = parser.parse_args()
 
     set_seed(args.seed)
@@ -230,6 +242,8 @@ def main() -> None:
         lora_alpha=args.lora_alpha,
         aux_mode=args.aux_mode,
         jepa_predictor_mode=args.jepa_predictor_mode,
+        jepa_loss_type=args.jepa_loss_type,
+        jepa_noisy_only=args.jepa_noisy_only,
         jepa_horizons=horizons_tuple,
         jepa_ema_decay=args.jepa_ema_decay,
         lambda_aux=args.lambda_aux,
@@ -238,6 +252,11 @@ def main() -> None:
     model = QwenEncoderFreeModel(cfg).to(device)
     if args.ckpt is not None:
         model.load_inference_state_dict(torch.load(args.ckpt, map_location=device))
+        if args.aux_mode == "jepa":
+            # Immediately align clean EMA teacher to the warm-started shallow weights!
+            model.update_jepa_ema(decay=0.0)
+    # Re-seed AFTER building auxiliary modules so LoRA dropout & noise sampling are bit-for-bit identical across all arms!
+    set_seed(args.seed + 1000)
 
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
     n_total = sum(p.numel() for p in model.parameters())
@@ -424,6 +443,10 @@ def main() -> None:
 
             if args.max_steps > 0 and opt_step >= args.max_steps:
                 break
+
+    if args.skip_final_test and not args.eval_only:
+        print(f"[P0-3-V2:{args.aux_mode}] Warm-start checkpoint ready at {os.path.join(args.out_dir, 'last_inference.pt')}; skipping final test.", flush=True)
+        return
 
     best_ckpt = os.path.join(args.out_dir, "best_inference.pt")
     if not args.eval_only and os.path.exists(best_ckpt):
