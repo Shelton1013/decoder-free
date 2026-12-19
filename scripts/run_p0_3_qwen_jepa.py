@@ -200,6 +200,7 @@ def main() -> None:
     parser.add_argument("--lr-lora", type=float, default=3e-4)
     parser.add_argument("--num-workers", type=int, default=6)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--grad-diag-every", type=int, default=250, help="Log exact in-training (R, C, clip) every N opt steps (0=off)")
     parser.add_argument("--eval-only", action="store_true")
     parser.add_argument("--ckpt", type=str, default=None, help="Checkpoint to load (for eval-only or shared warm-start branching)")
     parser.add_argument("--skip-final-test", action="store_true", help="Skip 5-benchmark final test (useful when building a shared warm-start ckpt)")
@@ -287,6 +288,7 @@ def main() -> None:
             noise_pool=noise_pool,
             p_noise=0.0,
             snr_range=(args.snr_min, args.snr_max),
+            train_seed=args.seed,
         )
         sampler = LengthBucketBatchSampler(
             lengths=[it.byte_size for it in train_items],
@@ -316,10 +318,37 @@ def main() -> None:
         jepa_ema_snapped = args.jepa_start_epoch <= 1
         t_start = time.perf_counter()
 
+        # Pre-group trainable parameters for exact in-training (R, C) gradient telemetry
+        inner_layers = model._inner_transformer().layers
+        diag_groups: Dict[str, List[torch.nn.Parameter]] = {
+            "proj_ln": [p for p in list(model.audio_proj.parameters()) + list(model.audio_norm.parameters()) if p.requires_grad],
+            "audio_scale": [model.audio_scale] if model.audio_scale.requires_grad else [],
+            "shallow_lora": [
+                p for i in range(model.jepa_layer) for p in inner_layers[i].parameters() if p.requires_grad
+            ],
+            "upper_lora": [
+                p for i in range(model.jepa_layer, model.num_layers) for p in inner_layers[i].parameters() if p.requires_grad
+            ],
+        }
+        diag_flat_params: List[torch.nn.Parameter] = []
+        diag_slices: Dict[str, tuple] = {}
+        for gname, plist in diag_groups.items():
+            st_i = len(diag_flat_params)
+            diag_flat_params.extend(plist)
+            diag_slices[gname] = (st_i, len(diag_flat_params))
+
+        pred_cache: Dict[str, torch.Tensor] = {}
+        pred_hook_handle = None
+        if args.aux_mode == "jepa" and model.jepa_predictor is not None and args.grad_diag_every > 0:
+            def _cap_pred(_m: torch.nn.Module, _inp: tuple, out_p: torch.Tensor) -> None:
+                pred_cache["pred"] = out_p
+            pred_hook_handle = model.jepa_predictor.register_forward_hook(_cap_pred)
+
         for epoch in range(1, args.epochs + 1):
             # Clean-first curriculum: pure clean speech until noise_start_epoch, then MUSAN mixing
             cur_p_noise = 0.0 if epoch < args.noise_start_epoch else args.p_noise
             train_ds.p_noise = cur_p_noise
+            train_ds.set_epoch(epoch)
             sampler.set_epoch(epoch)
 
             if args.aux_mode == "jepa" and epoch >= args.jepa_start_epoch and not jepa_ema_snapped:
@@ -347,6 +376,7 @@ def main() -> None:
             accum_cos = 0.0
             accum_std = 0.0
             micro_count = 0
+            acc_gj_vecs: Optional[Dict[str, torch.Tensor]] = None
 
             for batch in train_loader:
                 aux_active = args.aux_mode != "none" and epoch >= args.jepa_start_epoch
@@ -357,6 +387,20 @@ def main() -> None:
                         aux_scale *= 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
                 else:
                     aux_scale = 0.0
+
+                next_step = opt_step + 1
+                do_grad_diag = (
+                    pred_hook_handle is not None
+                    and aux_active
+                    and aux_scale > 0.0
+                    and (next_step in (10, 50) or next_step % args.grad_diag_every == 0)
+                )
+                if do_grad_diag and micro_count == 0:
+                    acc_gj_vecs = {
+                        gname: torch.zeros(sum(p.numel() for p in plist), device=device, dtype=torch.float32)
+                        for gname, plist in diag_groups.items()
+                    }
+                pred_cache.clear()
                 out = model.forward_train(
                     user_mel=batch["user_mel"].to(device, non_blocking=True),
                     clean_mel=batch["clean_mel"].to(device, non_blocking=True),
@@ -366,6 +410,37 @@ def main() -> None:
                     vad_ticks=batch["vad_ticks"].to(device, non_blocking=True),
                     aux_weight_scale=aux_scale,
                 )
+                if do_grad_diag and acc_gj_vecs is not None and "pred" in pred_cache:
+                    pred_t = pred_cache["pred"]
+                    if pred_t.requires_grad:
+                        g_pred = torch.autograd.grad(
+                            out["loss_total"] / float(args.grad_accum),
+                            pred_t,
+                            retain_graph=True,
+                            allow_unused=True,
+                        )[0]
+                        if g_pred is not None:
+                            gj_all = torch.autograd.grad(
+                                pred_t,
+                                diag_flat_params,
+                                grad_outputs=g_pred,
+                                retain_graph=True,
+                                allow_unused=True,
+                            )
+                            for gname, (st_i, ed_i) in diag_slices.items():
+                                plist = diag_groups[gname]
+                                if not plist:
+                                    continue
+                                vec = torch.cat(
+                                    [
+                                        g.detach().float().reshape(-1)
+                                        if g is not None
+                                        else torch.zeros(p.numel(), device=device, dtype=torch.float32)
+                                        for p, g in zip(plist, gj_all[st_i:ed_i])
+                                    ]
+                                )
+                                acc_gj_vecs[gname].add_(vec)
+                pred_cache.clear()
                 (out["loss_total"] / float(args.grad_accum)).backward()
 
                 accum_text += float(out["loss_text"].item())
@@ -375,9 +450,54 @@ def main() -> None:
                 micro_count += 1
 
                 if micro_count == args.grad_accum:
-                    torch.nn.utils.clip_grad_norm_(
-                        [p for p in model.parameters() if p.requires_grad], max_norm=1.0
+                    grad_diag_rec: Optional[Dict[str, object]] = None
+                    if acc_gj_vecs is not None:
+                        gd: Dict[str, object] = {}
+                        for gname, plist in diag_groups.items():
+                            if not plist:
+                                continue
+                            vtot = torch.cat(
+                                [
+                                    p.grad.detach().float().reshape(-1)
+                                    if p.grad is not None
+                                    else torch.zeros(p.numel(), device=device, dtype=torch.float32)
+                                    for p in plist
+                                ]
+                            )
+                            vj = acc_gj_vecs[gname]
+                            vt = vtot - vj
+                            nt, nj = float(vt.norm().item()), float(vj.norm().item())
+                            c_val = float(torch.dot(vt, vj).item() / (nt * nj)) if (nt > 1e-12 and nj > 1e-12) else 0.0
+                            gd[gname] = {
+                                "R": round(nj / max(nt, 1e-12), 5),
+                                "C": round(c_val, 5),
+                                "norm_t": round(nt, 4),
+                                "norm_j": round(nj, 4),
+                            }
+                        grad_diag_rec = gd
+                        acc_gj_vecs = None
+
+                    raw_gnorm = float(
+                        torch.nn.utils.clip_grad_norm_(
+                            [p for p in model.parameters() if p.requires_grad], max_norm=1.0
+                        ).item()
                     )
+                    if grad_diag_rec is not None:
+                        diag_out = {
+                            "type": "grad_diag",
+                            "aux_mode": args.aux_mode,
+                            "jepa_predictor_mode": args.jepa_predictor_mode,
+                            "epoch": epoch,
+                            "step": opt_step + 1,
+                            "eff_lambda": round(args.lambda_aux * aux_scale, 5),
+                            "raw_grad_norm": round(raw_gnorm, 4),
+                            "clip_factor": round(min(1.0, 1.0 / max(raw_gnorm, 1e-12)), 4),
+                            "groups": grad_diag_rec,
+                        }
+                        print(json.dumps(diag_out), flush=True)
+                        with metrics_file.open("a", encoding="utf-8") as mf:
+                            mf.write(json.dumps(diag_out) + "\n")
+
                     opt.step()
                     sched.step()
                     opt.zero_grad(set_to_none=True)
@@ -443,6 +563,9 @@ def main() -> None:
 
             if args.max_steps > 0 and opt_step >= args.max_steps:
                 break
+
+        if pred_hook_handle is not None:
+            pred_hook_handle.remove()
 
     if args.skip_final_test and not args.eval_only:
         print(f"[P0-3-V2:{args.aux_mode}] Warm-start checkpoint ready at {os.path.join(args.out_dir, 'last_inference.pt')}; skipping final test.", flush=True)

@@ -284,6 +284,7 @@ class P0ASRDataset(Dataset):
         max_ticks: int = 250,
         mel_clip: float = 5.0,
         eval_seed: int = 1234,
+        train_seed: int = 42,
     ):
         self.items = items
         self.cfg = cfg
@@ -295,6 +296,11 @@ class P0ASRDataset(Dataset):
         self.max_ticks = max_ticks
         self.mel_clip = mel_clip
         self.eval_seed = eval_seed
+        self.train_seed = int(train_seed)
+        self.epoch = 1
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
 
     def _extract_clipped(self, wav: np.ndarray) -> np.ndarray:
         mel = self.ext.extract_patches(wav, normalize=True)
@@ -319,7 +325,9 @@ class P0ASRDataset(Dataset):
             noisy_wav = self.noise_pool.mix_noise(clean_wav, self.fixed_eval_snr_db, rng)
             user_mel = self._extract_clipped(noisy_wav)
         elif self.p_noise > 0.0 and self.noise_pool is not None:
-            rng = np.random.default_rng()
+            # Deterministic per-(seed, epoch, idx) RNG so every experimental arm sees
+            # bit-for-bit identical MUSAN noise decisions, files, crops, and SNRs!
+            rng = np.random.default_rng([self.train_seed, self.epoch, idx])
             if float(rng.random()) < self.p_noise:
                 snr_db = float(rng.uniform(self.snr_range[0], self.snr_range[1]))
                 noisy_wav = self.noise_pool.mix_noise(clean_wav, snr_db, rng)
