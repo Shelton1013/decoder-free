@@ -153,6 +153,9 @@ def main() -> None:
         default="train-clean-100",
         help="Comma-separated LibriSpeech splits (e.g. train-clean-100 or train-clean-100,train-clean-360)",
     )
+    parser.add_argument("--train-subset-frac", type=float, default=1.0, help="Deterministic labeled subset fraction (e.g. 0.2 = 20h of train-clean-100)")
+    parser.add_argument("--train-subset-seed", type=int, default=2026, help="Fixed seed for deterministic labeled/unlabeled split")
+    parser.add_argument("--unlabeled-include-remainder", action="store_true", help="Include the unused (1-frac) remainder of train-splits as strictly unlabeled audio-only data (text stripped)")
     parser.add_argument("--out-dir", type=str, required=True)
     parser.add_argument("--aux-mode", choices=["none", "jepa", "vap"], required=True)
     parser.add_argument(
@@ -268,16 +271,34 @@ def main() -> None:
     vb_root = os.path.join(args.data_root, "voicebench")
 
     splits = [s.strip() for s in args.train_splits.split(",") if s.strip()]
-    train_items = load_librispeech_splits(libri_root, splits)
+    all_train_items = load_librispeech_splits(libri_root, splits)
+    remainder_items: List[UtteranceItem] = []
+    if 0.0 < args.train_subset_frac < 1.0:
+        idx_order = list(range(len(all_train_items)))
+        random.Random(args.train_subset_seed).shuffle(idx_order)
+        n_keep = max(1, int(round(len(all_train_items) * args.train_subset_frac)))
+        train_items = [all_train_items[i] for i in idx_order[:n_keep]]
+        remainder_items = [all_train_items[i] for i in idx_order[n_keep:]]
+    else:
+        train_items = all_train_items
+
     unlab_splits = [s.strip() for s in args.unlabeled_splits.split(",") if s.strip()]
     unlab_items: List[UtteranceItem] = []
     if unlab_splits:
         raw_unlab = load_librispeech_splits(libri_root, unlab_splits)
-        # Explicitly discard ALL transcripts so unlabeled audio can NEVER leak text labels!
-        unlab_items = [
+        unlab_items.extend(
             UtteranceItem(audio_path=it.audio_path, text="", utt_id=it.utt_id, byte_size=it.byte_size)
             for it in raw_unlab
-        ]
+        )
+    if args.unlabeled_include_remainder and remainder_items:
+        unlab_items.extend(
+            UtteranceItem(audio_path=it.audio_path, text="", utt_id=it.utt_id, byte_size=it.byte_size)
+            for it in remainder_items
+        )
+    if unlab_items:
+        lab_ids = {it.utt_id for it in train_items}
+        unlab_ids = {it.utt_id for it in unlab_items}
+        assert lab_ids.isdisjoint(unlab_ids), f"Overlap between labeled and unlabeled sets: {len(lab_ids & unlab_ids)}"
     dev_clean_items = load_librispeech_manifest(libri_root, "dev-clean")
     dev_other_items = []
     if args.dev_other_max_samples > 0:

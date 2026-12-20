@@ -236,6 +236,12 @@ def main() -> None:
     parser.add_argument("--jepa-warmup-steps", type=int, default=200)
     parser.add_argument("--jepa-cosine-decay", action="store_true")
     parser.add_argument("--eval-samples", type=int, default=24)
+    parser.add_argument(
+        "--init-asr-lora-ckpt",
+        type=str,
+        default="",
+        help="Optional trained ASR checkpoint (e.g. 460h best_inference.pt) to warm-start all Qwen LoRA layers",
+    )
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -293,6 +299,12 @@ def main() -> None:
         jepa_warmup_steps=args.jepa_warmup_steps,
     )
     model = QwenCodecFreeTTSModel(cfg).to(device)
+    if args.init_asr_lora_ckpt:
+        n_loaded = model.load_asr_lora_init(args.init_asr_lora_ckpt)
+        print(
+            f"[P0-2:{args.head_type}] Warm-started {n_loaded} Qwen LoRA tensors from ASR ckpt: {args.init_asr_lora_ckpt}",
+            flush=True,
+        )
     vocos = VocosMelHelper(args.vocos_dir, device=device, patch_frames=args.patch_frames)
 
     whisper_snap = None

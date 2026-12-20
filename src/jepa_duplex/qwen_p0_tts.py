@@ -1410,6 +1410,26 @@ class QwenCodecFreeTTSModel(nn.Module):
             {"params": lora_p, "lr": lr_lora, "weight_decay": weight_decay},
         ]
 
+    def load_asr_lora_init(self, ckpt_path: str) -> int:
+        """Warm-start all Qwen LLM LoRA layers (L0..L_{N-1}) from a trained ASR checkpoint.
+
+        Only loads `lora_` tensors (skipping 80-bin ASR audio_proj & EMA keys), then hard-syncs
+        TTS EMA shallow layers if JEPA is enabled.
+        """
+        raw = torch.load(ckpt_path, map_location="cpu")
+        state = raw["weights"] if isinstance(raw, dict) and "weights" in raw else raw
+        lora_state = {
+            k: v for k, v in state.items() if ("lora_" in k) and (not k.startswith("ema_"))
+        }
+        if not lora_state:
+            raise RuntimeError(f"No LoRA keys found in ASR checkpoint: {ckpt_path}")
+        _, unexpected = self.load_state_dict(lora_state, strict=False)
+        if unexpected:
+            raise RuntimeError(f"Unexpected LoRA keys when loading ASR init into TTS: {unexpected[:10]}")
+        if self.cfg.enable_jepa:
+            self.update_jepa_ema(decay=0.0)
+        return len(lora_state)
+
     def export_state_dict(self) -> Dict[str, torch.Tensor]:
         """Export strictly inference-needed weights (drops CTC, MelCTCEar, JEPA Predictor & EMA Teacher -> 0 overhead)."""
         return {
