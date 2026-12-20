@@ -33,6 +33,7 @@ from jepa_duplex.data_p0 import (
     LengthBucketBatchSampler,
     MusanNoisePool,
     P0ASRDataset,
+    UtteranceItem,
     collate_p0_asr,
     fit_or_load_librispeech_mvn,
     load_librispeech_manifest,
@@ -204,6 +205,17 @@ def main() -> None:
     )
     parser.add_argument("--audio-mask-ratio", type=float, default=0.0, help="Deterministic temporal tick mask ratio (e.g. 0.20 for P1)")
     parser.add_argument("--audio-mask-max-span", type=int, default=3, help="Max contiguous masked ticks per span (1..max_span)")
+    parser.add_argument("--unlabeled-splits", type=str, default="", help="Comma-separated LibriSpeech splits used STRICTLY as unlabeled audio-only JEPA data (transcripts stripped)")
+    parser.add_argument("--lambda-unlab", type=float, default=0.0, help="Weight of unlabeled audio-only JEPA loss during joint semi-supervised training")
+    parser.add_argument("--unlab-steps-per-opt", type=int, default=1, help="Number of unlabeled micro-batches per labeled micro-batch in joint training")
+    parser.add_argument("--unlab-p-noise", type=float, default=0.5, help="MUSAN noise probability on unlabeled JEPA audio")
+    parser.add_argument("--unlab-mask-ratio", type=float, default=0.0, help="Temporal tick mask ratio applied ONLY to unlabeled JEPA audio")
+    parser.add_argument("--unlab-mask-max-span", type=int, default=3, help="Max contiguous masked ticks on unlabeled JEPA audio")
+    parser.add_argument("--unlab-var-reg", type=float, default=0.05, help="VICReg temporal std hinge weight on unlabeled JEPA to prevent collapse")
+    parser.add_argument("--unlab-pretrain-epochs", type=float, default=0.0, help="Run pure audio-only unlabeled JEPA pretraining epochs BEFORE labeled ASR")
+    parser.add_argument("--unlab-pretrain-lr-proj", type=float, default=1e-3, help="Audio projector LR during pure unlabeled JEPA pretraining")
+    parser.add_argument("--unlab-pretrain-lr-lora", type=float, default=3e-4, help="Shallow LoRA / predictor LR during pure unlabeled JEPA pretraining")
+    parser.add_argument("--unlab-pretrain-only-jepa", action="store_true", help="Disable JEPA during labeled ASR epochs after pure unlabeled pretraining (pure Mel-LLM FT)")
     parser.add_argument(
         "--jepa-start-epoch",
         type=int,
@@ -257,6 +269,15 @@ def main() -> None:
 
     splits = [s.strip() for s in args.train_splits.split(",") if s.strip()]
     train_items = load_librispeech_splits(libri_root, splits)
+    unlab_splits = [s.strip() for s in args.unlabeled_splits.split(",") if s.strip()]
+    unlab_items: List[UtteranceItem] = []
+    if unlab_splits:
+        raw_unlab = load_librispeech_splits(libri_root, unlab_splits)
+        # Explicitly discard ALL transcripts so unlabeled audio can NEVER leak text labels!
+        unlab_items = [
+            UtteranceItem(audio_path=it.audio_path, text="", utt_id=it.utt_id, byte_size=it.byte_size)
+            for it in raw_unlab
+        ]
     dev_clean_items = load_librispeech_manifest(libri_root, "dev-clean")
     dev_other_items = []
     if args.dev_other_max_samples > 0:
@@ -271,8 +292,8 @@ def main() -> None:
     mvn = fit_or_load_librispeech_mvn(mvn_path, train_items, cfg=audio_cfg, min_std=0.5)
     noise_pool = MusanNoisePool(musan_root, target_sr=audio_cfg.sample_rate)
     print(
-        f"[P0-3-V2:{args.aux_mode}] splits={splits} train={len(train_items)} dev={len(dev_clean_items)} "
-        f"test_clean={len(test_clean_items)} test_other={len(test_other_items)} | musan_files={len(noise_pool)}",
+        f"[P0-3-V2:{args.aux_mode}] splits={splits} train={len(train_items)} unlab={len(unlab_items)} ({unlab_splits}) "
+        f"dev={len(dev_clean_items)} test_clean={len(test_clean_items)} test_other={len(test_other_items)} | musan_files={len(noise_pool)}",
         flush=True,
     )
 
@@ -335,6 +356,134 @@ def main() -> None:
     metrics_file = Path(args.out_dir) / "metrics.jsonl"
 
     if not args.eval_only:
+        # Optional Stage-0 / Bridge: Pure Audio-Only Unlabeled JEPA Pretraining (ZERO text transcripts!)
+        unlab_ds: Optional[P0ASRDataset] = None
+        unlab_sampler: Optional[LengthBucketBatchSampler] = None
+        if unlab_items:
+            unlab_ds = P0ASRDataset(
+                unlab_items,
+                mvn=mvn,
+                cfg=audio_cfg,
+                noise_pool=noise_pool,
+                p_noise=args.unlab_p_noise,
+                snr_range=(args.snr_min, args.snr_max),
+                train_seed=args.seed + 5000,
+                audio_mask_ratio=args.unlab_mask_ratio,
+                audio_mask_max_span=args.unlab_mask_max_span,
+            )
+            unlab_sampler = LengthBucketBatchSampler(
+                lengths=[it.byte_size for it in unlab_items],
+                batch_size=args.batch_size,
+                drop_last=True,
+                seed=args.seed + 5000,
+            )
+
+        did_unlab_pretrain = False
+        if args.unlab_pretrain_epochs > 0.0 and unlab_ds is not None and unlab_sampler is not None:
+            assert args.aux_mode == "jepa", "--unlab-pretrain-epochs requires --aux-mode jepa"
+            model.update_jepa_ema(decay=0.0)
+            inner_layers_pt = model._inner_transformer().layers
+            frozen_upper_params: List[torch.nn.Parameter] = []
+            if not model._jepa_uses_top:
+                for i in range(model.jepa_layer, model.num_layers):
+                    for p in inner_layers_pt[i].parameters():
+                        if p.requires_grad:
+                            p.requires_grad = False
+                            frozen_upper_params.append(p)
+
+            pt_steps_per_ep = max(1, len(unlab_sampler) // args.grad_accum)
+            pt_total_steps = max(1, int(round(args.unlab_pretrain_epochs * pt_steps_per_ep)))
+            pt_warmup = max(50, min(300, int(0.08 * pt_total_steps)))
+            pt_opt = torch.optim.AdamW(
+                model.trainable_param_groups(lr_proj=args.unlab_pretrain_lr_proj, lr_lora=args.unlab_pretrain_lr_lora),
+                betas=(0.9, 0.95),
+            )
+
+            def pt_lr_lambda(step_idx: int) -> float:
+                if step_idx < pt_warmup:
+                    return float(step_idx + 1) / float(pt_warmup)
+                prog = (step_idx - pt_warmup) / max(1, pt_total_steps - pt_warmup)
+                return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+
+            pt_sched = torch.optim.lr_scheduler.LambdaLR(pt_opt, pt_lr_lambda)
+            print(
+                f"[UNLAB-PRETRAIN] Starting {args.unlab_pretrain_epochs} ep ({pt_total_steps} opt steps) on {unlab_splits} "
+                f"| p_noise={args.unlab_p_noise} mask={args.unlab_mask_ratio} var_reg={args.unlab_var_reg} "
+                f"| frozen_upper={len(frozen_upper_params)} tensors",
+                flush=True,
+            )
+            pt_step = 0
+            pt_ep = 0
+            t_pt = time.perf_counter()
+            model.train()
+            pt_opt.zero_grad(set_to_none=True)
+            acc_j = acc_v = acc_c = acc_os = acc_ts = 0.0
+            mc = 0
+            while pt_step < pt_total_steps:
+                pt_ep += 1
+                unlab_ds.set_epoch(pt_ep)
+                unlab_sampler.set_epoch(pt_ep)
+                pt_loader = DataLoader(
+                    unlab_ds,
+                    batch_sampler=unlab_sampler,
+                    num_workers=args.num_workers,
+                    collate_fn=collate_p0_asr,
+                    pin_memory=True,
+                )
+                for ubatch in pt_loader:
+                    uout = model.forward_unlabeled_jepa(
+                        user_mel=ubatch["user_mel"].to(device, non_blocking=True),
+                        clean_mel=ubatch["clean_mel"].to(device, non_blocking=True),
+                        audio_valid_mask=ubatch["audio_valid_mask"].to(device, non_blocking=True),
+                        audio_masked_mask=ubatch["audio_masked_mask"].to(device, non_blocking=True),
+                        is_noisy=ubatch["is_noisy"].to(device, non_blocking=True),
+                        var_reg_weight=args.unlab_var_reg,
+                    )
+                    (uout["loss_total"] / float(args.grad_accum)).backward()
+                    acc_j += float(uout["loss_jepa"].item())
+                    acc_v += float(uout["loss_var"].item())
+                    acc_c += float(uout["jepa_cos_sim"].item())
+                    acc_os += float(uout["online_std"].item())
+                    acc_ts += float(uout["jepa_target_std"].item())
+                    mc += 1
+                    if mc == args.grad_accum:
+                        torch.nn.utils.clip_grad_norm_(
+                            [p for p in model.parameters() if p.requires_grad], max_norm=1.0
+                        )
+                        pt_opt.step()
+                        pt_sched.step()
+                        pt_opt.zero_grad(set_to_none=True)
+                        model.update_jepa_ema()
+                        pt_step += 1
+                        if pt_step == 1 or pt_step % 50 == 0 or pt_step == pt_total_steps:
+                            vram_gb = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
+                            prec = {
+                                "type": "unlab_pretrain",
+                                "epoch": pt_ep,
+                                "step": pt_step,
+                                "total_steps": pt_total_steps,
+                                "loss_jepa": round(acc_j / mc, 4),
+                                "loss_var": round(acc_v / mc, 4),
+                                "jepa_cos": round(acc_c / mc, 4),
+                                "online_std": round(acc_os / mc, 4),
+                                "target_std": round(acc_ts / mc, 4),
+                                "lr_proj": round(pt_sched.get_last_lr()[0], 6),
+                                "peak_vram_gb": round(vram_gb, 2),
+                                "elapsed_s": round(time.perf_counter() - t_pt, 1),
+                            }
+                            print(json.dumps(prec), flush=True)
+                            with metrics_file.open("a", encoding="utf-8") as mf:
+                                mf.write(json.dumps(prec) + "\n")
+                        acc_j = acc_v = acc_c = acc_os = acc_ts = 0.0
+                        mc = 0
+                        if pt_step >= pt_total_steps:
+                            break
+            for p in frozen_upper_params:
+                p.requires_grad = True
+            torch.save(model.export_inference_state_dict(), os.path.join(args.out_dir, "after_unlab_pretrain.pt"))
+            did_unlab_pretrain = True
+            print(f"[UNLAB-PRETRAIN] Completed {pt_step} steps in {time.perf_counter()-t_pt:.1f}s -> entering labeled ASR!", flush=True)
+
         train_ds = P0ASRDataset(
             train_items,
             mvn=mvn,
@@ -358,7 +507,7 @@ def main() -> None:
 
         param_groups = model.trainable_param_groups(lr_proj=args.lr_proj, lr_lora=args.lr_lora)
         base_lrs = [float(g["lr"]) for g in param_groups]
-        if resume_payload is not None and "optimizer" in resume_payload:
+        if resume_payload is not None and "optimizer" in resume_payload and not did_unlab_pretrain:
             saved_opt = resume_payload["optimizer"]
             n_saved = len(saved_opt["param_groups"])
             if n_saved == len(param_groups):
@@ -456,6 +605,32 @@ def main() -> None:
                 pred_cache["pred"] = out_p
             pred_hook_handle = model.jepa_predictor.register_forward_hook(_cap_pred)
 
+        # Cyclic unlabeled iterator for Joint Semi-Supervised training (100h labeled ASR + 360h unlabeled JEPA)
+        unlab_cycle_epoch = 0
+        unlab_iter = None
+
+        def _next_unlab_batch() -> Dict[str, object]:
+            nonlocal unlab_cycle_epoch, unlab_iter
+            assert unlab_ds is not None and unlab_sampler is not None
+            while True:
+                if unlab_iter is None:
+                    unlab_cycle_epoch += 1
+                    unlab_ds.set_epoch(unlab_cycle_epoch)
+                    unlab_sampler.set_epoch(unlab_cycle_epoch)
+                    unlab_iter = iter(
+                        DataLoader(
+                            unlab_ds,
+                            batch_sampler=unlab_sampler,
+                            num_workers=max(2, args.num_workers // 2),
+                            collate_fn=collate_p0_asr,
+                            pin_memory=True,
+                        )
+                    )
+                try:
+                    return next(unlab_iter)
+                except StopIteration:
+                    unlab_iter = None
+
         for epoch in range(start_epoch, end_epoch + 1):
             # Clean-first curriculum: pure clean speech until noise_start_epoch, then MUSAN mixing
             cur_p_noise = 0.0 if epoch < args.noise_start_epoch else args.p_noise
@@ -487,11 +662,19 @@ def main() -> None:
             accum_aux = 0.0
             accum_cos = 0.0
             accum_std = 0.0
+            accum_unlab = 0.0
+            accum_ucos = 0.0
+            accum_ustd = 0.0
+            unlab_micro = 0
             micro_count = 0
             acc_gj_vecs: Optional[Dict[str, torch.Tensor]] = None
 
             for batch in train_loader:
-                aux_active = args.aux_mode != "none" and epoch >= args.jepa_start_epoch
+                aux_active = (
+                    args.aux_mode != "none"
+                    and epoch >= args.jepa_start_epoch
+                    and not (did_unlab_pretrain and args.unlab_pretrain_only_jepa)
+                )
                 if aux_active:
                     global_prog = float(opt_step) / float(max(1, total_opt_steps))
                     if args.aux_exit_frac > 0.0 and global_prog >= args.aux_exit_frac:
@@ -509,12 +692,22 @@ def main() -> None:
                 else:
                     aux_scale = 0.0
 
+                lab_aux_scale = aux_scale if args.lambda_aux > 0.0 else 0.0
+                run_unlab_step = (
+                    unlab_ds is not None
+                    and args.aux_mode == "jepa"
+                    and args.lambda_unlab > 0.0
+                    and aux_active
+                    and aux_scale > 0.0
+                )
+
                 next_step = opt_step + 1
                 next_jepa_step = jepa_active_steps + 1
                 do_grad_diag = (
                     pred_hook_handle is not None
                     and aux_active
-                    and aux_scale > 0.0
+                    and lab_aux_scale > 0.0
+                    and not run_unlab_step
                     and (
                         next_step in (10, 50)
                         or next_jepa_step in (10, 50, 200, 600)
@@ -534,7 +727,7 @@ def main() -> None:
                     audio_valid_mask=batch["audio_valid_mask"].to(device, non_blocking=True),
                     texts=batch["texts"],
                     vad_ticks=batch["vad_ticks"].to(device, non_blocking=True),
-                    aux_weight_scale=aux_scale,
+                    aux_weight_scale=lab_aux_scale,
                     audio_masked_mask=batch["audio_masked_mask"].to(device, non_blocking=True),
                     is_noisy=batch["is_noisy"].to(device, non_blocking=True),
                 )
@@ -570,6 +763,25 @@ def main() -> None:
                                 acc_gj_vecs[gname].add_(vec)
                 pred_cache.clear()
                 (out["loss_total"] / float(args.grad_accum)).backward()
+
+                if run_unlab_step:
+                    n_u = max(1, int(args.unlab_steps_per_opt))
+                    u_scale = (args.lambda_unlab * aux_scale) / float(args.grad_accum * n_u)
+                    for _ in range(n_u):
+                        ubatch = _next_unlab_batch()
+                        uout = model.forward_unlabeled_jepa(
+                            user_mel=ubatch["user_mel"].to(device, non_blocking=True),
+                            clean_mel=ubatch["clean_mel"].to(device, non_blocking=True),
+                            audio_valid_mask=ubatch["audio_valid_mask"].to(device, non_blocking=True),
+                            audio_masked_mask=ubatch["audio_masked_mask"].to(device, non_blocking=True),
+                            is_noisy=ubatch["is_noisy"].to(device, non_blocking=True),
+                            var_reg_weight=args.unlab_var_reg,
+                        )
+                        (u_scale * uout["loss_total"]).backward()
+                        accum_unlab += float(uout["loss_jepa"].item())
+                        accum_ucos += float(uout["jepa_cos_sim"].item())
+                        accum_ustd += float(uout["online_std"].item())
+                        unlab_micro += 1
 
                 accum_text += float(out["loss_text"].item())
                 accum_aux += float(out["loss_aux"].item())
@@ -629,7 +841,7 @@ def main() -> None:
                     opt.step()
                     sched.step()
                     opt.zero_grad(set_to_none=True)
-                    if args.aux_mode != "none" and epoch >= args.jepa_start_epoch and aux_scale > 0.0:
+                    if aux_active and aux_scale > 0.0:
                         model.update_jepa_ema()
                         jepa_active_steps += 1
                     opt_step += 1
@@ -654,6 +866,9 @@ def main() -> None:
                             "loss_aux": round(accum_aux / micro_count, 4),
                             "jepa_cos": round(accum_cos / micro_count, 4),
                             "jepa_std": round(accum_std / micro_count, 4),
+                            "loss_unlab": round(accum_unlab / max(1, unlab_micro), 4) if unlab_micro > 0 else 0.0,
+                            "unlab_cos": round(accum_ucos / max(1, unlab_micro), 4) if unlab_micro > 0 else 0.0,
+                            "unlab_std": round(accum_ustd / max(1, unlab_micro), 4) if unlab_micro > 0 else 0.0,
                             "lr_proj": round(sched.get_last_lr()[0], 6),
                             "peak_vram_gb": round(vram_gb, 2),
                             "elapsed_s": round(time.perf_counter() - t_start, 1),
@@ -663,6 +878,8 @@ def main() -> None:
                             mf.write(json.dumps(rec) + "\n")
 
                     accum_text = accum_aux = accum_cos = accum_std = 0.0
+                    accum_unlab = accum_ucos = accum_ustd = 0.0
+                    unlab_micro = 0
                     micro_count = 0
 
                     if args.max_steps > 0 and opt_step >= args.max_steps:
