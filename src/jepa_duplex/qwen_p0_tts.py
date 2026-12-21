@@ -25,7 +25,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from .data_p0 import normalize_english_text
 from .meanflow import AdaLNResBlock, SinusoidalTimeEmbed, TemporalAdaLNBlock
 from .mel_ctc_ear import MelCTCEar
-from .qwen_p0_asr import build_jepa_probe
+from .qwen_p0_asr import build_jepa_probe, resolve_lora_target_modules
 
 _CTC_ALPHABET = " abcdefghijklmnopqrstuvwxyz'"
 _CTC_CHAR2IDX = {c: idx + 1 for idx, c in enumerate(_CTC_ALPHABET)}
@@ -160,6 +160,7 @@ class QwenTTSConfig:
     stop_tail_ticks: int = 1
     sched_samp_prob: float = 0.0
     grad_checkpointing: bool = False
+    ema_zero_base_copy: Optional[bool] = None
     ar_input_mode: Literal["full", "haar_coarse"] = "full"
     history_noise_std: float = 0.08
     history_span_mask_prob: float = 0.0
@@ -681,15 +682,25 @@ class QwenCodecFreeTTSModel(nn.Module):
         base_llm.config.use_cache = False
         self.hidden_dim = int(base_llm.config.hidden_size)
 
+        total_base_params = sum(p.numel() for p in base_llm.parameters())
         for p in base_llm.parameters():
             p.requires_grad = False
+
+        self._lora_targets = resolve_lora_target_modules(base_llm)
+        mtype = str(getattr(base_llm.config, "model_type", "")).lower()
+        is_moe_backbone = int(getattr(base_llm.config, "num_experts", 0) or 0) > 1 or "moe" in mtype
+        self._use_peft_ema_adapter = (
+            bool(cfg.ema_zero_base_copy)
+            if cfg.ema_zero_base_copy is not None
+            else (is_moe_backbone or total_base_params >= 2_500_000_000)
+        )
 
         lora_cfg = LoraConfig(
             r=cfg.lora_rank,
             lora_alpha=cfg.lora_alpha,
             lora_dropout=cfg.lora_dropout,
             bias="none",
-            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            target_modules=self._lora_targets,
         )
         self.llm = get_peft_model(base_llm, lora_cfg)
         if cfg.grad_checkpointing:
@@ -780,6 +791,8 @@ class QwenCodecFreeTTSModel(nn.Module):
         self.ema_sys_norm: Optional[nn.LayerNorm] = None
         self.ema_sys_scale: Optional[nn.Parameter] = None
         self.ema_shallow_layers: Optional[nn.ModuleList] = None
+        self._online_lora_params: List[nn.Parameter] = []
+        self._ema_lora_params: List[nn.Parameter] = []
         self._ema_pairs: List[Tuple[nn.Parameter, nn.Parameter]] = []
 
         self._jepa_from_top = False
@@ -805,10 +818,7 @@ class QwenCodecFreeTTSModel(nn.Module):
         self.ema_sys_proj = copy.deepcopy(self.sys_proj)
         self.ema_sys_norm = copy.deepcopy(self.sys_norm)
         self.ema_sys_scale = nn.Parameter(self.sys_scale.detach().clone(), requires_grad=False)
-        self.ema_shallow_layers = nn.ModuleList(
-            [copy.deepcopy(inner.layers[i]) for i in range(self.jepa_layer)]
-        )
-        for mod in (self.ema_sys_proj, self.ema_sys_norm, self.ema_shallow_layers):
+        for mod in (self.ema_sys_proj, self.ema_sys_norm):
             for p in mod.parameters():
                 p.requires_grad = False
 
@@ -816,6 +826,41 @@ class QwenCodecFreeTTSModel(nn.Module):
         for ema_mod, onl_mod in ((self.ema_sys_proj, self.sys_proj), (self.ema_sys_norm, self.sys_norm)):
             for pe, po in zip(ema_mod.parameters(), onl_mod.parameters()):
                 self._ema_pairs.append((pe, po))
+
+        if self._use_peft_ema_adapter:
+            ema_lora_cfg = LoraConfig(
+                r=self.cfg.lora_rank,
+                lora_alpha=self.cfg.lora_alpha,
+                lora_dropout=0.0,
+                bias="none",
+                target_modules=self._lora_targets,
+                layers_to_transform=list(range(self.jepa_layer)),
+            )
+            self.llm.add_adapter("ema", ema_lora_cfg)
+            self.llm.set_adapter("default")
+            param_dict = dict(self.llm.named_parameters())
+            self._online_lora_params = []
+            self._ema_lora_params = []
+            for name, p in param_dict.items():
+                if ".ema." in name:
+                    p.requires_grad = False
+                    self._ema_lora_params.append(p)
+                    onl_name = name.replace(".ema.", ".default.")
+                    if onl_name in param_dict:
+                        po = param_dict[onl_name]
+                        p.data.copy_(po.data)
+                        self._ema_pairs.append((p, po))
+                elif ".default." in name:
+                    p.requires_grad = True
+                    self._online_lora_params.append(p)
+            self.ema_shallow_layers = None
+            return
+
+        self.ema_shallow_layers = nn.ModuleList(
+            [copy.deepcopy(inner.layers[i]) for i in range(self.jepa_layer)]
+        )
+        for p in self.ema_shallow_layers.parameters():
+            p.requires_grad = False
         for i in range(self.jepa_layer):
             for (_, pe), (_, po) in zip(
                 self.ema_shallow_layers[i].named_parameters(),
@@ -835,9 +880,7 @@ class QwenCodecFreeTTSModel(nn.Module):
     @torch.no_grad()
     def encode_clean_ema_target(self, clean_mel: torch.Tensor) -> torch.Tensor:
         """Run stop-grad EMA teacher strictly on 100% clean, 0-dropout target Mel [B, max_K, pf, 100] -> [B, max_K, d]."""
-        assert self.ema_sys_proj is not None and self.ema_shallow_layers is not None
-        assert self.ema_sys_norm is not None and self.ema_sys_scale is not None
-        self.ema_shallow_layers.eval()
+        assert self.ema_sys_proj is not None and self.ema_sys_norm is not None and self.ema_sys_scale is not None
         inner = self._inner_transformer()
         llm_dtype = inner.embed_tokens.weight.dtype
         proj_dtype = next(self.ema_sys_proj.parameters()).dtype
@@ -853,9 +896,28 @@ class QwenCodecFreeTTSModel(nn.Module):
         bsz, seq_len, _ = x.shape
         pos_ids = torch.arange(seq_len, device=x.device).unsqueeze(0).expand(bsz, -1)
         pos_emb = inner.rotary_emb(x, pos_ids)
-        for layer in self.ema_shallow_layers:
-            out = layer(x, attention_mask=None, position_ids=pos_ids, position_embeddings=pos_emb)
-            x = out[0] if isinstance(out, tuple) else out
+        if self._use_peft_ema_adapter:
+            saved_rg = [(p, p.requires_grad) for p in self._online_lora_params]
+            prev_cap = self._capture_mid
+            self._capture_mid = False
+            self.llm.set_adapter("ema")
+            try:
+                for idx in range(self.jepa_layer):
+                    out = inner.layers[idx](x, attention_mask=None, position_ids=pos_ids, position_embeddings=pos_emb)
+                    x = out[0] if isinstance(out, tuple) else out
+            finally:
+                self.llm.set_adapter("default")
+                self._capture_mid = prev_cap
+                for p, rg in saved_rg:
+                    p.requires_grad = rg
+                for p in self._ema_lora_params:
+                    p.requires_grad = False
+        else:
+            assert self.ema_shallow_layers is not None
+            self.ema_shallow_layers.eval()
+            for layer in self.ema_shallow_layers:
+                out = layer(x, attention_mask=None, position_ids=pos_ids, position_embeddings=pos_emb)
+                x = out[0] if isinstance(out, tuple) else out
         return x
 
     def _inner_transformer(self) -> nn.Module:
@@ -1590,7 +1652,9 @@ class QwenCodecFreeTTSModel(nn.Module):
         raw = torch.load(ckpt_path, map_location="cpu")
         state = raw["weights"] if isinstance(raw, dict) and "weights" in raw else raw
         load_map: Dict[str, torch.Tensor] = {
-            k: v for k, v in state.items() if ("lora_" in k) and (not k.startswith("ema_"))
+            k: v
+            for k, v in state.items()
+            if ("lora_" in k) and (not k.startswith("ema_")) and (".ema." not in k)
         }
         if not load_map:
             raise RuntimeError(f"No LoRA keys found in ASR checkpoint: {ckpt_path}")
@@ -1625,5 +1689,6 @@ class QwenCodecFreeTTSModel(nn.Module):
             k: v.detach().cpu()
             for k, v in self.state_dict().items()
             if (not k.startswith(("jepa_predictor.", "ema_", "ctc_head.", "mel_ctc_ear.")))
+            and (".ema." not in k)
             and ((not k.startswith("llm.")) or ("lora_" in k))
         }

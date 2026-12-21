@@ -51,7 +51,22 @@ class QwenP0Config:
     lambda_aux: float = 0.5
     aux_warmup_steps: int = 200
     grad_checkpointing: bool = False
+    ema_zero_base_copy: Optional[bool] = None  # None = auto (True for >=3B or MoE models to save 10-41 GB VRAM!)
     dtype: str = "bfloat16"
+
+
+def resolve_lora_target_modules(base_llm: nn.Module) -> List[str]:
+    """Select PEFT target_modules safely across Dense Qwen2/Qwen3, Qwen3-MoE (Qwen3-Omni), and Phi-4."""
+    mtype = str(getattr(base_llm.config, "model_type", "")).lower()
+    has_moe = int(getattr(base_llm.config, "num_experts", 0) or 0) > 1 or "moe" in mtype
+    if has_moe:
+        # On 128-expert MoE (e.g. Qwen3-Omni-30B-A3B), targeting `gate_proj` substring would attach
+        # LoRA to 18,432 expert linears (~6B trainable params). Target self-attention projections cleanly!
+        return ["q_proj", "k_proj", "v_proj", "o_proj"]
+    mod_names = {name.split(".")[-1] for name, _ in base_llm.named_modules()}
+    if "qkv_proj" in mod_names and "gate_up_proj" in mod_names:
+        return ["qkv_proj", "o_proj", "gate_up_proj", "down_proj"]
+    return ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 
 
 class HorizonJEPAPredictor(nn.Module):
@@ -159,15 +174,25 @@ class QwenEncoderFreeModel(nn.Module):
         assert 1 <= self.jepa_layer <= self.num_layers
 
         # Freeze entire base model, then inject LoRA into L0..L_{lora_end_layer-1}
+        total_base_params = sum(p.numel() for p in base_llm.parameters())
         for p in base_llm.parameters():
             p.requires_grad = False
+
+        self._lora_targets = resolve_lora_target_modules(base_llm)
+        mtype = str(getattr(base_llm.config, "model_type", "")).lower()
+        is_moe_backbone = int(getattr(base_llm.config, "num_experts", 0) or 0) > 1 or "moe" in mtype
+        self._use_peft_ema_adapter = (
+            bool(cfg.ema_zero_base_copy)
+            if cfg.ema_zero_base_copy is not None
+            else (is_moe_backbone or total_base_params >= 2_500_000_000)
+        )
 
         lora_cfg = LoraConfig(
             r=cfg.lora_rank,
             lora_alpha=cfg.lora_alpha,
             lora_dropout=cfg.lora_dropout,
             bias="none",
-            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            target_modules=self._lora_targets,
             layers_to_transform=list(range(self.lora_end_layer)),
         )
         self.llm = get_peft_model(base_llm, lora_cfg)
@@ -203,6 +228,8 @@ class QwenEncoderFreeModel(nn.Module):
         self.ema_audio_norm: Optional[nn.LayerNorm] = None
         self.ema_audio_scale: Optional[nn.Parameter] = None
         self.ema_shallow_layers: Optional[nn.ModuleList] = None
+        self._online_lora_params: List[nn.Parameter] = []
+        self._ema_lora_params: List[nn.Parameter] = []
         self._ema_pairs: List[Tuple[nn.Parameter, nn.Parameter]] = []
 
         self._jepa_uses_top: bool = False
@@ -232,19 +259,19 @@ class QwenEncoderFreeModel(nn.Module):
             self._captured_h_mid = out[0] if isinstance(out, tuple) else out  # type: ignore[assignment]
 
     def _init_jepa_ema_teacher(self) -> None:
-        """Create stop-gradient shadow copy of (audio_proj, audio_norm, audio_scale, L0..L_{jepa_layer-1})."""
+        """Create stop-gradient shadow copy of (audio_proj, audio_norm, audio_scale, L0..L_{jepa_layer-1}).
+
+        For >=3B or MoE backbones (e.g. Qwen3-Omni-30B-A3B), uses a frozen 0-dropout PEFT second adapter
+        (`adapter_name='ema'`) sharing the frozen base weights (+0.00 GB base VRAM duplication instead of +41 GB!).
+        """
         inner = self._inner_transformer()
         self.ema_audio_proj = copy.deepcopy(self.audio_proj)
         self.ema_audio_norm = copy.deepcopy(self.audio_norm)
         self.ema_audio_scale = nn.Parameter(self.audio_scale.detach().clone(), requires_grad=False)
-        self.ema_shallow_layers = nn.ModuleList(
-            [copy.deepcopy(inner.layers[i]) for i in range(self.jepa_layer)]
-        )
-        for mod in (self.ema_audio_proj, self.ema_audio_norm, self.ema_shallow_layers):
+        for mod in (self.ema_audio_proj, self.ema_audio_norm):
             for p in mod.parameters():
                 p.requires_grad = False
 
-        # Cache direct (ema, online) pairs ONLY for trainable params so EMA update takes < 0.5 ms
         self._ema_pairs = [(self.ema_audio_scale, self.audio_scale)]
         for ema_mod, onl_mod in (
             (self.ema_audio_proj, self.audio_proj),
@@ -252,6 +279,41 @@ class QwenEncoderFreeModel(nn.Module):
         ):
             for pe, po in zip(ema_mod.parameters(), onl_mod.parameters()):
                 self._ema_pairs.append((pe, po))
+
+        if self._use_peft_ema_adapter:
+            ema_lora_cfg = LoraConfig(
+                r=self.cfg.lora_rank,
+                lora_alpha=self.cfg.lora_alpha,
+                lora_dropout=0.0,
+                bias="none",
+                target_modules=self._lora_targets,
+                layers_to_transform=list(range(min(self.jepa_layer, self.lora_end_layer))),
+            )
+            self.llm.add_adapter("ema", ema_lora_cfg)
+            self.llm.set_adapter("default")
+            param_dict = dict(self.llm.named_parameters())
+            self._online_lora_params = []
+            self._ema_lora_params = []
+            for name, p in param_dict.items():
+                if ".ema." in name:
+                    p.requires_grad = False
+                    self._ema_lora_params.append(p)
+                    onl_name = name.replace(".ema.", ".default.")
+                    if onl_name in param_dict:
+                        po = param_dict[onl_name]
+                        p.data.copy_(po.data)
+                        self._ema_pairs.append((p, po))
+                elif ".default." in name:
+                    p.requires_grad = True
+                    self._online_lora_params.append(p)
+            self.ema_shallow_layers = None
+            return
+
+        self.ema_shallow_layers = nn.ModuleList(
+            [copy.deepcopy(inner.layers[i]) for i in range(self.jepa_layer)]
+        )
+        for p in self.ema_shallow_layers.parameters():
+            p.requires_grad = False
         for i in range(self.jepa_layer):
             for (_, pe), (_, po) in zip(
                 self.ema_shallow_layers[i].named_parameters(),
@@ -290,10 +352,7 @@ class QwenEncoderFreeModel(nn.Module):
         the exact same prompt prefix tokens as the online branch so `<|im_start|>` attention
         sink and RoPE position IDs match the online stream bit-for-bit while staying strictly causal.
         """
-        assert self.ema_audio_proj is not None and self.ema_shallow_layers is not None
-        assert self.ema_audio_norm is not None and self.ema_audio_scale is not None
-        # model.train() also enables Dropout in the shadow LoRA layers.
-        self.ema_shallow_layers.eval()
+        assert self.ema_audio_proj is not None and self.ema_audio_norm is not None and self.ema_audio_scale is not None
 
         inner = self._inner_transformer()
         llm_dtype = inner.embed_tokens.weight.dtype
@@ -312,9 +371,29 @@ class QwenEncoderFreeModel(nn.Module):
         pos_ids = torch.arange(seq_len, device=x.device).unsqueeze(0).expand(bsz, -1)
         pos_emb = inner.rotary_emb(x, pos_ids)
 
-        for layer in self.ema_shallow_layers:
-            out = layer(x, attention_mask=None, position_ids=pos_ids, position_embeddings=pos_emb)
-            x = out[0] if isinstance(out, tuple) else out
+        if self._use_peft_ema_adapter:
+            saved_rg = [(p, p.requires_grad) for p in self._online_lora_params]
+            prev_cap = self._capture_jepa
+            self._capture_jepa = False
+            self.llm.set_adapter("ema")
+            try:
+                for idx in range(self.jepa_layer):
+                    out = inner.layers[idx](x, attention_mask=None, position_ids=pos_ids, position_embeddings=pos_emb)
+                    x = out[0] if isinstance(out, tuple) else out
+            finally:
+                self.llm.set_adapter("default")
+                self._capture_jepa = prev_cap
+                for p, rg in saved_rg:
+                    p.requires_grad = rg
+                for p in self._ema_lora_params:
+                    p.requires_grad = False
+        else:
+            assert self.ema_shallow_layers is not None
+            # model.train() also enables Dropout in the shadow LoRA layers.
+            self.ema_shallow_layers.eval()
+            for layer in self.ema_shallow_layers:
+                out = layer(x, attention_mask=None, position_ids=pos_ids, position_embeddings=pos_emb)
+                x = out[0] if isinstance(out, tuple) else out
         if p_len > 0:
             x = x[:, p_len:, :]
         return x
@@ -665,7 +744,11 @@ class QwenEncoderFreeModel(nn.Module):
         inner = self._inner_transformer()
         shallow_norms, deep_norms = [], []
         for i, layer in enumerate(inner.layers):
-            norms = [p.detach().float().norm().item() for n, p in layer.named_parameters() if "lora_B" in n]
+            norms = [
+                p.detach().float().norm().item()
+                for n, p in layer.named_parameters()
+                if ("lora_B" in n) and (".ema." not in n)
+            ]
             if not norms:
                 continue
             mean_n = sum(norms) / len(norms)
@@ -710,10 +793,10 @@ class QwenEncoderFreeModel(nn.Module):
         return groups
 
     def export_inference_state_dict(self) -> Dict[str, torch.Tensor]:
-        """Export strictly inference-needed weights (audio_proj + audio_norm + audio_scale + LoRA); drops JEPA/VAP."""
+        """Export strictly inference-needed weights (audio_proj + audio_norm + audio_scale + online LoRA); drops JEPA/VAP/EMA."""
         state: Dict[str, torch.Tensor] = {}
         for k, v in self.state_dict().items():
-            if k.startswith(("jepa_predictor.", "vap_head.", "ema_")):
+            if k.startswith(("jepa_predictor.", "vap_head.", "ema_")) or ".ema." in k:
                 continue
             if k.startswith(("audio_proj.", "audio_norm.", "audio_scale")) or "lora_" in k:
                 state[k] = v.detach().cpu()
@@ -735,16 +818,18 @@ class QwenEncoderFreeModel(nn.Module):
 
         Returns True iff historical EMA teacher weights were present in `state`.
         """
-        has_ema = any(k.startswith("ema_") for k in state.keys())
+        has_ema = any(k.startswith("ema_") or ".ema." in k for k in state.keys())
         missing, unexpected = self.load_state_dict(state, strict=False)
-        bad_unexp = [u for u in unexpected if not u.startswith(("jepa_predictor.", "vap_head.", "ema_"))]
+        bad_unexp = [
+            u for u in unexpected if not (u.startswith(("jepa_predictor.", "vap_head.", "ema_")) or ".ema." in u)
+        ]
         if bad_unexp:
             raise RuntimeError(f"Unexpected keys when loading resume weights: {bad_unexp}")
         bad_miss = [
             m
             for m in missing
             if (m.startswith(("audio_proj.", "audio_norm.", "audio_scale")) or "lora_" in m)
-            and not m.startswith("ema_")
+            and not (m.startswith("ema_") or ".ema." in m)
         ]
         if bad_miss:
             raise RuntimeError(f"Missing core trainable keys when loading resume weights: {bad_miss[:10]}")
@@ -752,6 +837,6 @@ class QwenEncoderFreeModel(nn.Module):
 
     def load_inference_state_dict(self, state: Dict[str, torch.Tensor]) -> None:
         _, unexpected = self.load_state_dict(state, strict=False)
-        bad = [u for u in unexpected if not u.startswith(("jepa_predictor.", "vap_head.", "ema_"))]
+        bad = [u for u in unexpected if not (u.startswith(("jepa_predictor.", "vap_head.", "ema_")) or ".ema." in u)]
         if bad:
             raise RuntimeError(f"Unexpected keys when loading inference checkpoint: {bad}")

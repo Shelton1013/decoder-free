@@ -19,6 +19,7 @@ import torch.multiprocessing as mp
 from transformers import AutoTokenizer, Qwen2Config, Qwen2ForCausalLM
 
 from build_large_scale_manifests import build_librilight_manifest
+from extract_omni_backbone import extract_omni_thinker
 from jepa_duplex.causal_mel import PerBinMVN
 from jepa_duplex.config import AudioConfig
 from jepa_duplex.data_p0 import (
@@ -375,11 +376,87 @@ def test_ddp_sampler_and_gloo_allreduce() -> None:
     print("[PASS] Multi-rank LengthBucketBatchSampler & 2-process Gloo coalesced grad allreduce (with None grad) verified!")
 
 
+def test_omni_extractor_and_zero_copy_peft_ema(tmpdir: str) -> None:
+    from safetensors.torch import save_file
+
+    qdir = os.path.join(tmpdir, "tiny_qwen")
+    # 1. Verify bit-for-bit equivalence between legacy deepcopy EMA and zero-base-copy PEFT Dual-Adapter EMA
+    cfg_deep = QwenP0Config(
+        model_path=qdir,
+        lora_rank=4,
+        lora_alpha=8,
+        lora_dropout=0.1,
+        aux_mode="jepa",
+        jepa_predictor_mode="mid_linear",
+        jepa_layer=4,
+        ema_zero_base_copy=False,
+        dtype="float32",
+    )
+    cfg_peft = QwenP0Config(**{**cfg_deep.__dict__, "ema_zero_base_copy": True})
+    torch.manual_seed(777)
+    m_deep = QwenEncoderFreeModel(cfg_deep)
+    torch.manual_seed(777)
+    m_peft = QwenEncoderFreeModel(cfg_peft)
+    assert m_peft._use_peft_ema_adapter and m_peft.ema_shallow_layers is None
+
+    clean_mel = torch.randn(2, 6, 8, 80)
+    m_deep.train()
+    m_peft.train()
+    t_deep = m_deep.encode_clean_ema_target(clean_mel)
+    t_peft = m_peft.encode_clean_ema_target(clean_mel)
+    assert (t_deep - t_peft).abs().max().item() < 1e-6, "Dual-Adapter EMA output differed from deepcopy EMA!"
+    exp_sd = m_peft.export_inference_state_dict()
+    assert all((".ema." not in k and not k.startswith("ema_")) for k in exp_sd.keys())
+
+    # 2. Build mock Qwen3-Omni / Qwen2.5-Omni checkpoint with audio_tower, visual, talker, code2wav & thinker
+    omni_src = Path(tmpdir) / "mock_qwen_omni"
+    omni_src.mkdir(parents=True, exist_ok=True)
+    base_qwen = Qwen2ForCausalLM.from_pretrained(qdir)
+    omni_tensors = {
+        "thinker.audio_tower.conv1.weight": torch.randn(16, 80, 3),
+        "thinker.visual.patch_embed.weight": torch.randn(16, 3, 2, 2),
+        "talker.codec_head.weight": torch.randn(32, 64),
+        "code2wav.upsample.weight": torch.randn(16, 16, 4),
+    }
+    for k, v in base_qwen.state_dict().items():
+        omni_tensors[f"thinker.{k}"] = v.clone()
+    save_file(omni_tensors, str(omni_src / "model.safetensors"), metadata={"format": "pt"})
+    q_cfg = json.loads((Path(qdir) / "config.json").read_text(encoding="utf-8"))
+    omni_cfg = {
+        "model_type": "qwen2_5_omni",
+        "thinker_config": {
+            "audio_config": {"num_mel_bins": 128},
+            "text_config": {
+                **q_cfg,
+                "model_type": "qwen2_5_omni_text",
+                "rope_scaling": {"rope_type": "default", "mrope_section": [4, 2, 2], "interleaved": True},
+            },
+        },
+        "talker_config": {"hidden_size": 64},
+    }
+    (omni_src / "config.json").write_text(json.dumps(omni_cfg), encoding="utf-8")
+    for tf in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
+        p = Path(qdir) / tf
+        if p.exists():
+            (omni_src / tf).write_bytes(p.read_bytes())
+
+    omni_out = str(Path(tmpdir) / "extracted_thinker_no_enc")
+    info = extract_omni_thinker(str(omni_src), omni_out)
+    assert info["deleted_encoder_talker_tensors"] == 4
+    m_loaded = QwenEncoderFreeModel(
+        QwenP0Config(model_path=omni_out, lora_rank=4, lora_alpha=8, aux_mode="jepa", ema_zero_base_copy=True, dtype="float32")
+    )
+    out_t = m_loaded.encode_clean_ema_target(clean_mel)
+    assert out_t.shape == (2, 6, 64)
+    print("[PASS] Qwen-Omni physical encoder/talker stripper & Zero-Base-Copy PEFT Dual-Adapter EMA verified!")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as td:
         test_p0_1_zero_phantom_model_deepcopy(td)
         test_p0_2_disjoint_musan_and_paired_noise(td)
         test_presets_and_seek_manifests(td)
         test_grad_checkpointing_and_unified_tts(td)
+        test_omni_extractor_and_zero_copy_peft_ema(td)
         test_ddp_sampler_and_gloo_allreduce()
-    print("\n=== ALL 5 LARGE-SCALE & P0 AUDIT TEST SUITES PASSED 100%! ===")
+    print("\n=== ALL 6 LARGE-SCALE, OMNI & P0 AUDIT TEST SUITES PASSED 100%! ===")

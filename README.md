@@ -37,19 +37,25 @@ PYTHONPATH=src python tests/test_large_scale_upgrades.py
 
 ---
 
-### Step 2：下载预训练底座与评测模型
+### Step 2：下载并抽取 `Qwen3-Omni` 无编码器 Thinker 主干（及评测模型）
 
-使用内置脚本一次性将 LLM 底座、冻结 `Vocos-24kHz` 声码器、TTS 评测器 `Whisper-large-v3` 以及 `VoiceBench` Spoken QA 缓存到本地磁盘（之后多卡 `torchrun` 可完全离线运行，避免并发拉取 HuggingFace 限流）：
+为严格对标原版 Mel-LLM（借用多模态预训练 LLM 内部的百万小时音文对齐先验，同时 **100% 物理删除语音编码器**），`download_models.py` 在下载 `Qwen/Qwen3-Omni-30B-A3B-Instruct`（或 `Qwen/Qwen2.5-Omni-3B / 7B`）后会自动调用 `scripts/extract_omni_backbone.py`，在磁盘上 **100% 剥离 `audio_tower`、`visual`、`talker` 与 `code2wav`**，仅导出纯净的 `Thinker-NoEncoder` 语言主干；同时模型代码对 `>=3B / MoE` 主干自动启用 **零底座复制的 PEFT 双适配器 EMA（`+0.00 GB` 冻结底座冗余显存，省去 ~41 GB 显存）**。
+
+> **显存选型提示**：
+> - **80 GB 显存卡（A100-80G / H100 / H800）**：直接使用 **`Qwen/Qwen3-Omni-30B-A3B-Instruct`**（总参 30B、每 token 激活 3B 的 MoE Thinker，剥离编码器后 BF16 主干约 `61 GB`，配合零复制 EMA + `--grad-checkpointing` 单卡约 `65–68 GB` 即可流畅跑）；
+> - **48 GB 显存卡（A6000 / L40S）**：`Qwen3-Omni` 官方未发小尺寸稠密版，建议改传 `--llms Qwen/Qwen2.5-Omni-7B`（主干 `~14 GB`）或 `Qwen/Qwen2.5-Omni-3B`（主干 `~6 GB`），同样自动剥离编码器导出纯 `Thinker-NoEncoder`！
 
 ```bash
 export DATA_ROOT=/data/jepa_duplex_data
 export MODEL_ROOT=/data/models
 
-# 默认下载 Qwen2.5-3B-Instruct（可按显存改为 Qwen/Qwen2.5-7B-Instruct 或追加 Qwen/Qwen2.5-0.5B-Instruct）
+# 一键下载 Qwen3-Omni + 自动物理剥离编码器导出 Qwen3-Omni-30B-A3B-Instruct-Thinker-NoEncoder
+# （加 --delete-raw-omni-after-extract 可在抽取完成后自动删掉原始带编码器目录，立省 ~65 GB 磁盘）
 python3 scripts/download_models.py \
   --model-root "${MODEL_ROOT}" \
   --data-root "${DATA_ROOT}" \
-  --llms Qwen/Qwen2.5-3B-Instruct,Qwen/Qwen2.5-0.5B-Instruct
+  --llms Qwen/Qwen3-Omni-30B-A3B-Instruct \
+  --delete-raw-omni-after-extract
 ```
 
 ---
@@ -67,7 +73,43 @@ python3 scripts/download_models.py \
 | **VoiceBench (`openbookqa`)** | **主线 A** | 端到端语音问答（Spoken QA）理解能力零样本评测（455 题） | `455` 条 | `~1 GB` | 已由 Step 2 `download_models.py` 自动下载 |
 | **GigaSpeech (`M` / `XL`，可选)** | **主线 A 扩展** | 跨域多场景（播客/YouTube/有声书）无标注 JEPA 扩展或跨域 `GigaSpeech-TEST` 评测 | `1,000 h` / `10,000 h` | `~150 GB` / `~1.2 TB` | 需申请官方权限后运行 `build_large_scale_manifests.py --mode gigaspeech` |
 
-> **建议预留磁盘空间**：全套 `LibriSpeech-960h + MUSAN + Libri-Light (small + medium 5.7kh) + LibriTTS-R 585h + 模型与 Checkpoints` 建议预留 **`>= 1.0 TB`** 可用空间（下载解压完成后可删除 `${DATA_ROOT}/_archives` 释放约 `500 GB` 压缩包空间）。
+> **建议预留磁盘空间**：全套 `LibriSpeech-960h + MUSAN + Libri-Light (small + medium 5.7kh) + LibriTTS-R 585h + Qwen3-Omni Thinker 与 Checkpoints` 建议预留 **`>= 1.1 TB`** 可用空间（下载解压完成后可删除 `${DATA_ROOT}/_archives` 释放约 `500 GB` 压缩包空间）。
+
+#### 1.5 全部数据集与模型的官方直链下载地址明细（方便手动 `wget` / `aria2c` / 内网离线搬运）
+
+```text
+# (A) LibriSpeech-960h (OpenSLR SLR12 -> 解压至 ${DATA_ROOT}/librispeech/)
+https://www.openslr.org/resources/12/train-clean-100.tar.gz
+https://www.openslr.org/resources/12/train-clean-360.tar.gz
+https://www.openslr.org/resources/12/train-other-500.tar.gz
+https://www.openslr.org/resources/12/dev-clean.tar.gz
+https://www.openslr.org/resources/12/dev-other.tar.gz
+https://www.openslr.org/resources/12/test-clean.tar.gz
+https://www.openslr.org/resources/12/test-other.tar.gz
+
+# (B) MUSAN 噪声与音乐库 (OpenSLR SLR17 -> 解压至 ${DATA_ROOT}/)
+https://www.openslr.org/resources/17/musan.tar.gz
+
+# (C) Libri-Light 无标注纯音频库 (Meta Official -> 解压至 ${DATA_ROOT}/libri_light/)
+https://dl.fbaipublicfiles.com/librilight/data/small.tar     # 577h  (~35 GB)
+https://dl.fbaipublicfiles.com/librilight/data/medium.tar    # 5,193h (~321 GB, 主线 A 核心推荐)
+# (超大规模可选) https://dl.fbaipublicfiles.com/librilight/data/large.tar  # 51,934h (~3.05 TB)
+
+# (D) LibriTTS-R 全量 585h 24kHz 高音质 TTS 库 (OpenSLR SLR141 -> 解压至 ${DATA_ROOT}/libritts_r/)
+https://www.openslr.org/resources/141/train_clean_100.tar.gz
+https://www.openslr.org/resources/141/train_clean_360.tar.gz
+https://www.openslr.org/resources/141/train_other_500.tar.gz
+https://www.openslr.org/resources/141/dev_clean.tar.gz
+https://www.openslr.org/resources/141/test_clean.tar.gz
+
+# (E) HuggingFace 模型与评测集仓库地址（若国内节点直连慢，可设 export HF_ENDPOINT=https://hf-mirror.com）
+https://huggingface.co/Qwen/Qwen3-Omni-30B-A3B-Instruct       # 80GB 显存卡主力底座（自动抽 Thinker-NoEncoder）
+https://huggingface.co/Qwen/Qwen2.5-Omni-7B                   # 48GB 显存卡备选底座（自动抽 Thinker-NoEncoder）
+https://huggingface.co/Qwen/Qwen2.5-Omni-3B                   # 24/48GB 显存卡快速底座（自动抽 Thinker-NoEncoder）
+https://huggingface.co/charactr/vocos-mel-24khz               # TTS 冻结 24kHz Vocos 声码器
+https://huggingface.co/openai/whisper-large-v3                # TTS 智能度 WER 评测模型
+https://huggingface.co/datasets/hlt-lab/voicebench            # Spoken QA 评测集 (openbookqa/*.parquet)
+```
 
 #### 2. 一键并行下载 + 自动解压 + 生成 Libri-Light 零拷贝清单
 
@@ -122,7 +164,8 @@ python3 scripts/build_large_scale_manifests.py \
 ```bash
 export DATA_ROOT=/data/jepa_duplex_data
 export MODEL_ROOT=/data/models
-export LLM_PATH="${MODEL_ROOT}/Qwen2.5-3B-Instruct"
+# 使用物理剥离 audio_tower/visual/talker 后的纯净 Qwen3-Omni Thinker 主干（若 48GB 卡则指向 Qwen2.5-Omni-7B-Thinker-NoEncoder）
+export LLM_PATH="${MODEL_ROOT}/Qwen3-Omni-30B-A3B-Instruct-Thinker-NoEncoder"
 export OMP_NUM_THREADS=4
 export MKL_NUM_THREADS=4
 export TOKENIZERS_PARALLELISM=false

@@ -112,7 +112,7 @@ def broadcast_trainable_and_ema(model: torch.nn.Module, info: DistInfo) -> None:
         return
     use_cpu_stage = dist.get_backend() != "nccl"
     for name, p in model.named_parameters():
-        if p.requires_grad or name.startswith("ema_"):
+        if p.requires_grad or name.startswith("ema_") or ".ema." in name:
             if use_cpu_stage and p.is_cuda:
                 tmp = p.data.detach().cpu()
                 dist.broadcast(tmp, src=0)
