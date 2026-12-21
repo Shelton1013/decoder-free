@@ -394,10 +394,15 @@ def _run_tts_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
     vocos = VocosMelHelper(args.vocos_dir, device=device, patch_frames=args.patch_frames) if dist_info.is_main else None
 
     whisper_snap = None
-    if dist_info.is_main and os.path.isdir(args.whisper_dir):
-        snaps = sorted(Path(args.whisper_dir).iterdir())
-        if snaps:
-            whisper_snap = str(snaps[0])
+    if dist_info.is_main and args.whisper_dir and os.path.isdir(args.whisper_dir):
+        if os.path.isfile(os.path.join(args.whisper_dir, "config.json")):
+            whisper_snap = args.whisper_dir
+        else:
+            snaps = sorted(
+                p for p in Path(args.whisper_dir).iterdir() if p.is_dir() and (p / "config.json").is_file()
+            )
+            if snaps:
+                whisper_snap = str(snaps[0])
     whisper_eval = WhisperEvaluator(whisper_snap, device=device) if (dist_info.is_main and whisper_snap) else None
 
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)

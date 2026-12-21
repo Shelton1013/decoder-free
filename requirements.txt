@@ -2,10 +2,15 @@ torch>=2.2.0
 torchaudio>=2.2.0
 numpy>=1.24.0
 scipy>=1.11.0
-pytest>=7.4.0
 soundfile>=0.12.1
 tqdm>=4.66.0
-# Optional for real pretrained LLM backbones (Phi-4-Mini / Qwen3.5-4B) and ASR/UTMOS eval:
-# transformers>=4.45.0
-# peft>=0.13.0
-# openai-whisper
+pytest>=7.4.0
+transformers>=4.45.0
+peft>=0.13.0
+accelerate>=0.34.0
+tokenizers>=0.20.0
+huggingface_hub>=0.25.0
+vocos>=0.1.0
+jiwer>=3.0.4
+pyarrow>=15.0.0
+g2p_en>=2.1.0

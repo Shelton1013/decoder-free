@@ -1,104 +1,383 @@
 # Encoder-Free & Codec-Free Speech-LLM with Training-Only Causal JEPA
 
-本仓库包含完整的 **Encoder-Free & Codec-Free Speech-LLM（Mel-LLM + Training-Only Causal JEPA）** 研究代码、论文级架构图谱、三方案受控验证套件，以及前期全双工语音大模型文献深度研读报告。
+本仓库实现 **Align-First Clean-Target Self-Predictive Learning for Encoder-Free & Codec-Free Speech Language Models**，以原版 **Mel-LLM (`arXiv:2606.10231`) / MELLE (`arXiv:2407.08551`)** 为严格对称基线：
 
-## 最新核心方案与论文级架构文档（2026-12 更新）
+- **理解侧（ASR / 强噪 ASR / Spoken QA）**：无独立语音编码器（裸 Log-Mel Patch → 2 层帧级 MLP → Pretrained Qwen + 全层 LoRA → 冻结 `lm_head`）。
+- **生成侧（Zero-Shot Codec-Free Mel TTS）**：无神经音频 Tokenizer / Codec（同一 LLM 主干 → `TrueMELLEHead` 连续 Mel 隐采样 + 5 层 Conv1D Post-Net / 或 1-Step `Temporal MeanFlow` → 冻结 `Vocos-24kHz`）。
+- **训练期核心机制（Align-First Clean-Target Causal JEPA）**：先以少量音文配对数据建立跨模态对齐起点（Align-First），再在海量无标注/带噪语音上通过在线分支预测 **100% 干净无噪独立 EMA Teacher** 的多步未来隐表征，并在训练后段余弦退火至 `0.0` 完全退出；**导出推理权重时 100% 移除 `jepa_predictor.*`、`ema_*` 与 `ctc_head.*`，实现严格 `+0` 额外推理参数、`+0 ms` 额外推理延迟**。
 
-我们以原版 **Mel-LLM (`arXiv:2606.10231`) / MELLE (`arXiv:2407.08551`)** 为严格受控基线（固定顶层任务头与零开销推理图完全一致），在 `Qwen2.5-0.5B` 与 `Qwen3-1.7B` 双尺度上，同时在 **ASR / 强噪 ASR / VoiceBench Spoken QA** 与 **Zero-Shot Codec-Free Mel TTS (`r=2` Latent Sampling + 5-Layer Conv1D Post-Net)** 上开展三路严格单变量对比：
-
-1. **方案 A · Pure Mel-LLM Baseline** (`--aux-mode none`)
-2. **方案 B · Shallow-Tap External-MLP Causal JEPA** (`--jepa-predictor-mode mlp`)
-3. **方案 C · Upper-LLM-as-JEPA-Predictor / Clean-Target Self-Predictive Speech-LLM ★** (`--jepa-predictor-mode upper_llm`) — 复用高层 LLM (`L_k..L_{N-1}`) 作为非线性时序与跨模态预测主干，配无激活单层线性读出 `LinearJEPAReadout`，使 JEPA 梯度覆盖全层可训练 LoRA（并为 ASR 顶层音频位提供直接监督），推理期移除辅助线性读出与 EMA 教师保持 **+0 参数 / +0 ms 延迟**；同时支持 **2×2 正交消融**（`D: mid_linear`、`E: upper_mlp`）与 **每层梯度余弦相似度 $\cos\theta_l$ 探针**。
-
-| 文档 / 入口 | 文件路径 | 说明 |
-| :--- | :--- | :--- |
-| **论文级矢量架构图与实验全景（HTML）** | [`docs/jepa_mel_llm_plan.html`](./docs/jepa_mel_llm_plan.html) | 含 **Figures 1–3** 高清矢量论文图（端到端双流管线、三方案并排精细对照、严格因果时间对齐几何），支持训练/推理切换与一键导出 `.svg` |
-| **三方案技术规范与复现命令（Markdown）** | [`docs/jepa_mel_llm_design.md`](./docs/jepa_mel_llm_design.md) | 完整数学公式、防残差捷径铁律、Mel-LLM 6 项原版机制补齐、实证结论与 10 卡复现命令 |
-| **P0-2 TTS 设计与三维诊断文档** | [`docs/p0_2_tts_design.md`](./docs/p0_2_tts_design.md) | Codec-Free 流式 TTS 机制与 Exp A/B/C/D 诊断协议 |
-| **前期文献深度研读版（从零精读）** | [`index.html`](./index.html) | 零基础音频课 + 6 篇经典连续语音大模型源码级拆解 |
-| **专家汇报版（含 PPT 演讲模式）** | [`expert.html`](./expert.html) | 12 页组会立项汇报（按 `P` 键切换 PPT 翻页模式） |
+> **详细技术规范与前期 40+ 组配对实验结果**：见 [`docs/jepa_mel_llm_design.md`](./docs/jepa_mel_llm_design.md) 与交互式矢量架构图谱 [`docs/jepa_mel_llm_plan.html`](./docs/jepa_mel_llm_plan.html)。
 
 ---
 
-## 覆盖核心文献与架构（2023 – 2026）
+## 一、新服务器从零部署完整指南（Step-by-Step）
 
-1. **MELLE** (`arXiv:2407.08551`) — 去 VQ 与 AR+NAR，锚定先验 $\mathcal{N}(\mathbf{y}_t, \mathbf{I})$ 与 $\mathcal{L}_{\text{flux}}$ 打破强时间自相关拷贝捷径
-2. **Transfusion** (`arXiv:2408.11039`) — 单一共享 Transformer、Hybrid Attention Mask 信息论必然性与多步去噪分岔原理
-3. **KALL-E** (`arXiv:2412.16846`) — Flow-VAE 强 KL（$\beta$ 重建-生成帕累托权衡）、仿射耦合层与纯 KL Next-Distribution 预测
-4. **VibeVoice** (`arXiv:2508.19205`) — 3200× 极限压缩至 7.5 Hz、$\sigma$-VAE 防塌缩、双路解耦与 4 层逐帧扩散头
-5. **Mel-LLM** (`arXiv:2606.10231`) — 真 Encoder-free 12.5 Hz 裸梅尔、逐层 LoRA 自发层级分化与声学-语义信息瓶颈权衡
-6. **Haru-4B** (`higurashi-ai/Haru-4B`, 2026) — 7.5 Hz 语音-文本 1:1 匹配单位置三流相加 + MeanFlow 平均速度场 1 步采样原生全双工
-7. **JEPA 与 Audio/Speech JEPA 家族** — I-JEPA (`2301.08243`)、A-JEPA (`2311.15830`)、Audio-JEPA (`2507.02915`)、WavJEPA (`2509.23238`)、JEPA-Tokenizer (`2512.07168`)、S-JEPA / GLaS-JEPA / AV-JEPA，以及与 Flow-VAE 的互信息对立统一
+假设新服务器大容量数据盘挂载在 `/data`（请按实际路径替换下文中的 `DATA_ROOT` 与 `MODEL_ROOT`）。
 
-## 浏览与在线部署
-
-- **本地打开**：克隆后在浏览器直接打开 [`index.html`](./index.html) 或 [`expert.html`](./expert.html)。
-- **GitHub Pages**：在仓库 `Settings → Pages` 将 Source 设为 `main` 分支根目录 `/`，即可通过：
-  - 最新三方案论文级架构图谱：`https://shelton1013.github.io/decoder-free/docs/jepa_mel_llm_plan.html`
-  - 个人研读版：`https://shelton1013.github.io/decoder-free/`
-  - 专家汇报版：`https://shelton1013.github.io/decoder-free/expert.html`
-
-## JEPA-Duplex Track-A 可运行代码与验证套件
-
-本仓库同时提供 **JEPA-Duplex Track-A（Encoder-free · VQ-free · Codec-free · Single-Backbone · One-Step Full-Duplex）** 的模块化 PyTorch 实现、P0–P2 分阶段验证脚本与严格因果测试套件：
-
-### 快速运行（本地测试 & GPU 服务器 P0→P2 冒烟）
+### Step 1：克隆仓库、安装依赖并运行单测自检
 
 ```bash
-# 1. 本地无 PyTorch 也可直接验证 Step 0 严格零前瞻因果 Mel、流式等价性、Per-Bin MVN 与 PlaybackController
-PYTHONPATH=src pytest -v tests/
+git clone https://github.com/Shelton1013/decoder-free.git
+cd decoder-free
 
-# 2. 在 GPU 服务器安装 PyTorch 依赖后，运行完整单元测试（含 Vocoder 流式等价、MeanFlow JVP、JEPA EMA/剪枝与 80 ms 闭环）
+# 建议使用 Python 3.10+ 与 CUDA 12.x PyTorch 环境
+conda create -n jepa_speech python=3.10 -y
+conda activate jepa_speech
+
 pip install -r requirements.txt
-PYTHONPATH=src pytest -v tests/
 
-# 3. P0-1 / Stage 0：独立预训练 2–5M 轻量因果 Vocoder + 计算全局 Per-Bin MVN（先跑 --synthetic 冒烟，再接 --wav-dir）
-python3 scripts/train_p0_vocoder.py --synthetic --steps 20 --initial-channels 128 --out-dir runs/stage0_debug
+# （可选，加速数据集并行下载）安装 aria2
+# sudo apt-get update && sudo apt-get install -y aria2 libsndfile1 ffmpeg
 
-# 4. P0-2 / Stage 2：640 维 Mel 空间 One-Step MeanFlow 消融（对比 mlp vs temporal / lookback 与 1 vs 2 vs 8 步采样）
-python3 scripts/train_p0_meanflow_tts.py --synthetic --head-type temporal --steps 30
-python3 scripts/train_p0_meanflow_tts.py --synthetic --head-type mlp --no-lookback --steps 30
-
-# 5. P0-3 / Stage 1：Encoder-free LLM +/- Clean-User Causal JEPA 严格对照（推理自动剪枝 JEPA 保持零开销）
-python3 scripts/train_p0_jepa_asr.py --synthetic --enable-jepa --steps 30
-python3 scripts/train_p0_jepa_asr.py --synthetic --no-jepa --steps 30
-
-# 6. P1 & P2 / Stage 3–4：抗回声混合输入全双工联调 + 策略微调 + 80 ms 实时闭环测速
-python3 scripts/train_full_duplex.py --synthetic --stage3-steps 20 --stage4-steps 10 --infer-ticks 15
+# 一键运行全链路单测（校验 P0-1 零幽灵拷贝、P0-2 MUSAN 隔离、16k_40ms/vocos24k_43ms 前端、零拷贝切片与多进程 DDP 梯度同步）
+PYTHONPATH=src python tests/test_large_scale_upgrades.py
 ```
 
-## 目录结构
+看到 `=== ALL 5 LARGE-SCALE & P0 AUDIT TEST SUITES PASSED 100%! ===` 即说明代码与环境 100% 正常。
+
+---
+
+### Step 2：下载预训练底座与评测模型
+
+使用内置脚本一次性将 LLM 底座、冻结 `Vocos-24kHz` 声码器、TTS 评测器 `Whisper-large-v3` 以及 `VoiceBench` Spoken QA 缓存到本地磁盘（之后多卡 `torchrun` 可完全离线运行，避免并发拉取 HuggingFace 限流）：
+
+```bash
+export DATA_ROOT=/data/jepa_duplex_data
+export MODEL_ROOT=/data/models
+
+# 默认下载 Qwen2.5-3B-Instruct（可按显存改为 Qwen/Qwen2.5-7B-Instruct 或追加 Qwen/Qwen2.5-0.5B-Instruct）
+python3 scripts/download_models.py \
+  --model-root "${MODEL_ROOT}" \
+  --data-root "${DATA_ROOT}" \
+  --llms Qwen/Qwen2.5-3B-Instruct,Qwen/Qwen2.5-0.5B-Instruct
+```
+
+---
+
+### Step 3：所需数据集清单与一键下载 / 零拷贝切片指令
+
+#### 1. 双线实验所需数据集总览表
+
+| 数据集 | 所属实验线 | 用途 | 语音规模 | 预计占用磁盘（含压缩包/解压后） | 获取方式 |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| **LibriSpeech-960h** | **主线 A + B** | 标注 ASR 训练（`100h` / 全量 `960h`）、验证（`dev-clean/other`）、测试（`test-clean/other`）及主线 B 的 `T0` 统一底座热启动 | `960 h` + Dev/Test | `~60 GB` / `~65 GB` | `download_large_scale_datasets.sh` 自动从 OpenSLR (SLR12) 拉取 |
+| **MUSAN** | **主线 A** | 在线抗噪训练 + `5dB / 0dB` 强噪测试（代码自动按文件 85% / 15% 严格无重叠划分训练池与评测池） | `~109 h` 噪声/音乐 | `~11 GB` / `~11 GB` | `download_large_scale_datasets.sh` 自动从 OpenSLR (SLR17) 拉取 |
+| **Libri-Light (`small` / `medium`)** | **主线 A ★** | **核心海量无标注纯音频 JEPA 数据**（强制 `text=""`，利用官方 VAD JSON 生成 `4–16s` 零拷贝 `SoundFile.seek` 清单，**0 额外音频拷贝**） | `small`: `577 h`<br>`medium`: `5,193 h` | `small`: `~35 GB`<br>`medium`: `~320 GB` | `download_large_scale_datasets.sh` 自动从 Meta 官方源拉取并生成 JSONL |
+| **LibriTTS-R (Full 585h)** | **主线 B ★** | **24 kHz 高音质 Codec-Free Zero-Shot TTS 全量训练与评测**（`train-clean-100 + 360 + other-500` = `585 h`，`2,311` 说话人） | `585 h` + Dev/Test | `~85 GB` / `~95 GB` | `download_large_scale_datasets.sh` 自动从 OpenSLR (SLR141) 拉取 |
+| **VoiceBench (`openbookqa`)** | **主线 A** | 端到端语音问答（Spoken QA）理解能力零样本评测（455 题） | `455` 条 | `~1 GB` | 已由 Step 2 `download_models.py` 自动下载 |
+| **GigaSpeech (`M` / `XL`，可选)** | **主线 A 扩展** | 跨域多场景（播客/YouTube/有声书）无标注 JEPA 扩展或跨域 `GigaSpeech-TEST` 评测 | `1,000 h` / `10,000 h` | `~150 GB` / `~1.2 TB` | 需申请官方权限后运行 `build_large_scale_manifests.py --mode gigaspeech` |
+
+> **建议预留磁盘空间**：全套 `LibriSpeech-960h + MUSAN + Libri-Light (small + medium 5.7kh) + LibriTTS-R 585h + 模型与 Checkpoints` 建议预留 **`>= 1.0 TB`** 可用空间（下载解压完成后可删除 `${DATA_ROOT}/_archives` 释放约 `500 GB` 压缩包空间）。
+
+#### 2. 一键并行下载 + 自动解压 + 生成 Libri-Light 零拷贝清单
+
+```bash
+export DATA_ROOT=/data/jepa_duplex_data
+
+# 默认全开：LibriSpeech-960h + MUSAN + Libri-Light(small & medium) + LibriTTS-R-585h（8 路并发，支持断点续传）
+DATA_ROOT="${DATA_ROOT}" JOBS=8 bash scripts/download_large_scale_datasets.sh
+```
+
+*(如果只想先跑某一条线，可通过环境变量按需开关，例如仅跑主线 A 且只下 `Libri-Light medium`：`ENABLE_LIBRILIGHT_SMALL=0 ENABLE_LIBRITTS_R_585=0 DATA_ROOT=${DATA_ROOT} JOBS=8 bash scripts/download_large_scale_datasets.sh`)*
+
+下载完成后，`${DATA_ROOT}` 标准目录结构如下：
+
+```text
+/data/jepa_duplex_data/
+├── librispeech/LibriSpeech/{train-clean-100,train-clean-360,train-other-500,dev-clean,dev-other,test-clean,test-other}
+├── musan/{noise,music}
+├── libri_light/{small,medium}
+├── manifests/
+│   ├── librilight_small_unlab.jsonl     # 577h 零拷贝 seek 无标注清单 (text="")
+│   └── librilight_medium_unlab.jsonl    # 5,193h 零拷贝 seek 无标注清单 (text="")
+├── libritts_r/LibriTTS_R/{train-clean-100,train-clean-360,train-other-500,dev-clean,test-clean}
+├── vocos_24khz/{config.yaml,pytorch_model.bin}
+└── voicebench/openbookqa/*.parquet
+```
+
+*(可选：若额外下载了 GigaSpeech 官方目录 `/data/gigaspeech`，执行以下一行即可生成零拷贝无标注清单与跨域测试清单)*：
+
+```bash
+# 生成 GigaSpeech-XL 10,000h 纯无标注清单 (text="")
+python3 scripts/build_large_scale_manifests.py \
+  --mode gigaspeech --input-root /data/gigaspeech --gigaspeech-subset XL --strip-text \
+  --out-jsonl "${DATA_ROOT}/manifests/gigaspeech_xl_unlab.jsonl"
+
+# 生成 GigaSpeech-TEST 跨域测试集清单
+python3 scripts/build_large_scale_manifests.py \
+  --mode gigaspeech --input-root /data/gigaspeech --gigaspeech-split TEST \
+  --out-jsonl "${DATA_ROOT}/manifests/gigaspeech_test.jsonl"
+```
+
+---
+
+## 二、大规模双线并行实验运行指令（`torchrun` 多卡版）
+
+> **卡数与批大小换算说明**：以下指令默认按单机 **8 张 GPU**（`--nproc_per_node=8, --batch-size 8, --grad-accum 2`，全局有效批大小 `8 × 8 × 2 = 128`）编写。
+> - 若为 **4 张 GPU**（单线分 4 卡并行）：改为 `--nproc_per_node=4 --batch-size 8 --grad-accum 4`（保持全局批大小 `128` 不变）；并用 `CUDA_VISIBLE_DEVICES=0,1,2,3` 跑主线 A、`CUDA_VISIBLE_DEVICES=4,5,6,7` 同时跑主线 B（注意两条 `torchrun` 指定不同 `--master_port`，如 `29501` 与 `29502`）。
+> - 若单卡显存为 80 GB（A100/H100/H800），可将 `--batch-size 16 --grad-accum 1` 提速，或将底座直接替换为 `${MODEL_ROOT}/Qwen2.5-7B-Instruct`。
+
+通用环境变量设置：
+
+```bash
+export DATA_ROOT=/data/jepa_duplex_data
+export MODEL_ROOT=/data/models
+export LLM_PATH="${MODEL_ROOT}/Qwen2.5-3B-Instruct"
+export OMP_NUM_THREADS=4
+export MKL_NUM_THREADS=4
+export TOKENIZERS_PARALLELISM=false
+```
+
+---
+
+### 主线 A：大规模 Align-First + 万小时无标注 JEPA（Encoder-Free ASR / 抗噪 ASR / Spoken QA）
+
+全部采用原生高清 **`--audio-preset 16k_40ms`**（16 kHz / 80-bin 满频段 / `25 Hz` 帧率）与 **`--musan-split-mode disjoint`**（严格隔离未见评测噪声）。
+
+#### 实验组 A1（核心主卖点表：`100h` 标注 + `5,193h` Libri-Light 无标注，1:52 高无标注比）
+
+**第 1 步 — 训练共享 Stage-1 音文对齐起点（跑完 Ep2 自动保存完整状态 `resume_state.pt` 供各组无损分叉）**：
+
+```bash
+PYTHONPATH=src torchrun --nproc_per_node=8 --master_port=29501 scripts/run_p0_3_qwen_jepa.py \
+  --model-path "${LLM_PATH}" --data-root "${DATA_ROOT}" \
+  --audio-preset 16k_40ms --musan-split-mode disjoint --grad-checkpointing \
+  --lora-rank 128 --lora-alpha 256 --train-splits train-clean-100 \
+  --aux-mode none --epochs 12 --stop-after-epoch 2 --skip-final-test \
+  --batch-size 8 --grad-accum 2 --lr-proj 8e-4 --lr-lora 2e-4 \
+  --dev-max-samples 2703 --dev-other-max-samples 2864 \
+  --out-dir runs/a1_3b_100h_stage1
+```
+
+**第 2 步 — 从同一个 `resume_state.pt` 严格配对分叉三组核心对照**：
+
+```bash
+# [A1-Baseline] 纯 Mel-LLM 基线（无法利用 5,193h 无标注音频，跑满 Ep3..12）
+PYTHONPATH=src torchrun --nproc_per_node=8 --master_port=29501 scripts/run_p0_3_qwen_jepa.py \
+  --model-path "${LLM_PATH}" --data-root "${DATA_ROOT}" \
+  --audio-preset 16k_40ms --musan-split-mode disjoint --grad-checkpointing \
+  --lora-rank 128 --lora-alpha 256 --train-splits train-clean-100 \
+  --aux-mode none --epochs 12 --noise-start-epoch 3 --p-noise 0.5 \
+  --batch-size 8 --grad-accum 2 --lr-proj 8e-4 --lr-lora 2e-4 \
+  --dev-max-samples 2703 --dev-other-max-samples 2864 \
+  --resume-ckpt runs/a1_3b_100h_stage1/resume_state.pt \
+  --out-dir runs/a1_3b_100h_mel_llm_base
+
+# [A1-Joint5k ★] Align-First + Joint Libri-Light 5,193h 无标注 JEPA (Δ=0..4 + 20% 遮挡) + 80% 进度完全退出
+PYTHONPATH=src torchrun --nproc_per_node=8 --master_port=29501 scripts/run_p0_3_qwen_jepa.py \
+  --model-path "${LLM_PATH}" --data-root "${DATA_ROOT}" \
+  --audio-preset 16k_40ms --musan-split-mode disjoint --grad-checkpointing \
+  --lora-rank 128 --lora-alpha 256 --train-splits train-clean-100 \
+  --unlabeled-manifest "${DATA_ROOT}/manifests/librilight_medium_unlab.jsonl" \
+  --aux-mode jepa --jepa-predictor-mode mid_linear --jepa-loss-type mse \
+  --jepa-horizons 0,1,2,3,4 --jepa-ema-decay 0.998 --jepa-ema-align-prefix \
+  --jepa-start-epoch 3 --noise-start-epoch 3 --p-noise 0.5 \
+  --lambda-aux 0.2 --lambda-unlab 1.0 --unlab-steps-per-opt 2 \
+  --unlab-p-noise 0.5 --unlab-mask-ratio 0.20 --unlab-var-reg 0.05 \
+  --aux-warmup-steps 400 --aux-decay-start-frac 0.55 --aux-exit-frac 0.80 \
+  --epochs 12 --batch-size 8 --grad-accum 2 --lr-proj 8e-4 --lr-lora 2e-4 \
+  --dev-max-samples 2703 --dev-other-max-samples 2864 \
+  --resume-ckpt runs/a1_3b_100h_stage1/resume_state.pt \
+  --out-dir runs/a1_3b_100h_joint_ll5k
+
+# [A1-Bridge5k] Align-First -> 0.5 Ep Libri-Light 5,193h 纯无标注桥接预训练（冻结高层）-> 纯 Mel-LLM CE 微调
+PYTHONPATH=src torchrun --nproc_per_node=8 --master_port=29501 scripts/run_p0_3_qwen_jepa.py \
+  --model-path "${LLM_PATH}" --data-root "${DATA_ROOT}" \
+  --audio-preset 16k_40ms --musan-split-mode disjoint --grad-checkpointing \
+  --lora-rank 128 --lora-alpha 256 --train-splits train-clean-100 \
+  --unlabeled-manifest "${DATA_ROOT}/manifests/librilight_medium_unlab.jsonl" \
+  --aux-mode jepa --jepa-predictor-mode mid_linear --jepa-loss-type mse \
+  --jepa-horizons 0,1,2,3,4 --jepa-ema-decay 0.998 --jepa-ema-align-prefix \
+  --unlab-pretrain-epochs 0.5 --unlab-pretrain-only-jepa \
+  --unlab-p-noise 0.5 --unlab-mask-ratio 0.20 --unlab-var-reg 0.05 \
+  --epochs 10 --noise-start-epoch 1 --p-noise 0.5 \
+  --batch-size 8 --grad-accum 2 --lr-proj 6e-4 --lr-lora 1.8e-4 \
+  --dev-max-samples 2703 --dev-other-max-samples 2864 \
+  --ckpt runs/a1_3b_100h_stage1/last_inference.pt \
+  --out-dir runs/a1_3b_100h_bridge_ll5k
+```
+
+*(可选机制对照 `A1-Cold5k`：将上一条 `Bridge5k` 命令去掉 `--ckpt runs/a1_3b_100h_stage1/last_inference.pt` 并设 `--epochs 12 --noise-start-epoch 3`，即可在 5,000h 大规模下验证冷启动无标注 JEPA 的正交子空间锁死现象。)*
+
+---
+
+#### 实验组 A2（高资源冲 SOTA 绝对值：`960h` LibriSpeech 全量标注 + `5,193h` Libri-Light 无标注）
+
+```bash
+# 1. 共享 Stage-1 起点（960h 全量标注跑完 Ep1 保存 resume_state.pt）
+PYTHONPATH=src torchrun --nproc_per_node=8 --master_port=29501 scripts/run_p0_3_qwen_jepa.py \
+  --model-path "${LLM_PATH}" --data-root "${DATA_ROOT}" \
+  --audio-preset 16k_40ms --musan-split-mode disjoint --grad-checkpointing \
+  --lora-rank 128 --lora-alpha 256 \
+  --train-splits train-clean-100,train-clean-360,train-other-500 \
+  --aux-mode none --epochs 8 --stop-after-epoch 1 --skip-final-test \
+  --batch-size 8 --grad-accum 2 --lr-proj 8e-4 --lr-lora 2e-4 \
+  --dev-max-samples 2703 --dev-other-max-samples 2864 \
+  --out-dir runs/a2_3b_960h_stage1
+
+# 2. [A2-Baseline] 960h 纯 Mel-LLM 强基线（冲个位数 Clean WER）
+PYTHONPATH=src torchrun --nproc_per_node=8 --master_port=29501 scripts/run_p0_3_qwen_jepa.py \
+  --model-path "${LLM_PATH}" --data-root "${DATA_ROOT}" \
+  --audio-preset 16k_40ms --musan-split-mode disjoint --grad-checkpointing \
+  --lora-rank 128 --lora-alpha 256 \
+  --train-splits train-clean-100,train-clean-360,train-other-500 \
+  --aux-mode none --epochs 8 --noise-start-epoch 2 --p-noise 0.5 \
+  --batch-size 8 --grad-accum 2 --lr-proj 8e-4 --lr-lora 2e-4 \
+  --dev-max-samples 2703 --dev-other-max-samples 2864 \
+  --resume-ckpt runs/a2_3b_960h_stage1/resume_state.pt \
+  --out-dir runs/a2_3b_960h_mel_llm_base
+
+# 3. [A2-JEPA ★] 960h + Libri-Light 5,193h 无标注 JEPA + 75% 进度完全退出
+PYTHONPATH=src torchrun --nproc_per_node=8 --master_port=29501 scripts/run_p0_3_qwen_jepa.py \
+  --model-path "${LLM_PATH}" --data-root "${DATA_ROOT}" \
+  --audio-preset 16k_40ms --musan-split-mode disjoint --grad-checkpointing \
+  --lora-rank 128 --lora-alpha 256 \
+  --train-splits train-clean-100,train-clean-360,train-other-500 \
+  --unlabeled-manifest "${DATA_ROOT}/manifests/librilight_medium_unlab.jsonl" \
+  --aux-mode jepa --jepa-predictor-mode mid_linear --jepa-loss-type mse \
+  --jepa-horizons 0,1,2,3,4 --jepa-ema-decay 0.998 --jepa-ema-align-prefix \
+  --jepa-start-epoch 2 --noise-start-epoch 2 --p-noise 0.5 \
+  --lambda-aux 0.15 --lambda-unlab 0.75 --unlab-steps-per-opt 1 \
+  --unlab-p-noise 0.5 --unlab-mask-ratio 0.20 --unlab-var-reg 0.05 \
+  --aux-warmup-steps 500 --aux-decay-start-frac 0.50 --aux-exit-frac 0.75 \
+  --epochs 8 --batch-size 8 --grad-accum 2 --lr-proj 8e-4 --lr-lora 2e-4 \
+  --dev-max-samples 2703 --dev-other-max-samples 2864 \
+  --resume-ckpt runs/a2_3b_960h_stage1/resume_state.pt \
+  --out-dir runs/a2_3b_960h_jepa_ll5k
+```
+
+---
+
+### 主线 B：听说统一热启动 + `LibriTTS-R 585h` 全量抗漂移 Codec-Free TTS
+
+为彻底解决小数据（53h）过拟合、跨任务帧率失配及长句连续 Mel 自回归曝光偏差，主线 B 统一使用 **Vocos 24 kHz 100-bin Mel + `pf=4`（`42.67 ms / 23.44 Hz`）**：
+
+#### Step T0 — 训练统一 `vocos24k_43ms` 960h ASR 共享主干（供后续全部 TTS 组 100% 零失配迁移 `audio_proj + LoRA`）
+
+```bash
+PYTHONPATH=src torchrun --nproc_per_node=8 --master_port=29502 scripts/run_p0_3_qwen_jepa.py \
+  --model-path "${LLM_PATH}" --data-root "${DATA_ROOT}" \
+  --vocos-dir "${DATA_ROOT}/vocos_24khz" --audio-preset vocos24k_43ms \
+  --musan-split-mode disjoint --grad-checkpointing \
+  --lora-rank 128 --lora-alpha 256 \
+  --train-splits train-clean-100,train-clean-360,train-other-500 \
+  --aux-mode none --epochs 6 --noise-start-epoch 3 --p-noise 0.3 \
+  --batch-size 8 --grad-accum 2 --lr-proj 8e-4 --lr-lora 2e-4 \
+  --dev-max-samples 2703 \
+  --out-dir runs/b0_3b_unified_vocos960_asr
+```
+
+#### Step T1 / T2 / T3 — 在 `LibriTTS-R 585h` 全量上运行受控 TTS 对照
+
+```bash
+# [T1: Scaled MELLE 基线] 585h 全量 + 统一热启动（原始 BPE + 全量 Mel 反馈，无 JEPA）
+PYTHONPATH=src torchrun --nproc_per_node=8 --master_port=29502 scripts/run_p0_2_qwen_tts.py \
+  --model-path "${LLM_PATH}" \
+  --data-root "${DATA_ROOT}/libritts_r" \
+  --train-splits train-clean-100,train-clean-360,train-other-500 \
+  --vocos-dir "${DATA_ROOT}/vocos_24khz" \
+  --whisper-dir "${MODEL_ROOT}/whisper-large-v3" \
+  --head-type melle --patch-frames 4 --sys-proj-type mlp2 \
+  --lora-rank 128 --lora-alpha 256 --grad-checkpointing \
+  --prompt-order melle_icl --stop-tail-ticks 2 \
+  --lambda-asr 0.25 --enable-ctc --ctc-upsample 2 --lambda-ctc 0.25 \
+  --init-asr-lora-ckpt runs/b0_3b_unified_vocos960_asr/best_inference.pt \
+  --epochs 12 --batch-size 8 --grad-accum 2 --lr-head 4e-4 --lr-lora 1.5e-4 \
+  --eval-samples 50 --out-dir runs/b1_3b_tts585_melle_bpe
+
+# [T2: 抗曝光偏差增强基线] T1 + G2P 音素前端 + Haar-Coarse 历史滤波 + Scheduled Sampling（无 JEPA）
+PYTHONPATH=src torchrun --nproc_per_node=8 --master_port=29502 scripts/run_p0_2_qwen_tts.py \
+  --model-path "${LLM_PATH}" \
+  --data-root "${DATA_ROOT}/libritts_r" \
+  --train-splits train-clean-100,train-clean-360,train-other-500 \
+  --vocos-dir "${DATA_ROOT}/vocos_24khz" \
+  --whisper-dir "${MODEL_ROOT}/whisper-large-v3" \
+  --head-type melle --patch-frames 4 --sys-proj-type mlp2 \
+  --lora-rank 128 --lora-alpha 256 --grad-checkpointing \
+  --prompt-order melle_icl --use-g2p --ar-input-mode haar_coarse \
+  --stop-tail-ticks 2 --sched-samp-prob 0.25 --sched-samp-start-frac 0.15 \
+  --lambda-asr 0.25 --enable-ctc --ctc-upsample 2 --lambda-ctc 0.25 \
+  --init-asr-lora-ckpt runs/b0_3b_unified_vocos960_asr/best_inference.pt \
+  --epochs 12 --batch-size 8 --grad-accum 2 --lr-head 4e-4 --lr-lora 1.5e-4 \
+  --eval-samples 50 --out-dir runs/b2_3b_tts585_antidrift_nojepa
+
+# [T3 ★: 核心方案] T2 + Training-Only Clean-Target Causal JEPA（推理期 0 额外参数 / 0 额外延迟）
+PYTHONPATH=src torchrun --nproc_per_node=8 --master_port=29502 scripts/run_p0_2_qwen_tts.py \
+  --model-path "${LLM_PATH}" \
+  --data-root "${DATA_ROOT}/libritts_r" \
+  --train-splits train-clean-100,train-clean-360,train-other-500 \
+  --vocos-dir "${DATA_ROOT}/vocos_24khz" \
+  --whisper-dir "${MODEL_ROOT}/whisper-large-v3" \
+  --head-type melle --patch-frames 4 --sys-proj-type mlp2 \
+  --lora-rank 128 --lora-alpha 256 --grad-checkpointing \
+  --prompt-order melle_icl --use-g2p --ar-input-mode haar_coarse \
+  --stop-tail-ticks 2 --sched-samp-prob 0.25 --sched-samp-start-frac 0.15 \
+  --lambda-asr 0.25 --enable-ctc --ctc-upsample 2 --lambda-ctc 0.25 \
+  --init-asr-lora-ckpt runs/b0_3b_unified_vocos960_asr/best_inference.pt \
+  --enable-jepa --jepa-predictor-mode mid_linear --jepa-horizons 0,1,2,4,8 \
+  --jepa-ema-decay 0.998 --lambda-jepa 0.20 --jepa-warmup-steps 400 --jepa-cosine-decay \
+  --epochs 12 --batch-size 8 --grad-accum 2 --lr-head 4e-4 --lr-lora 1.5e-4 \
+  --eval-samples 50 --out-dir runs/b3_3b_tts585_antidrift_jepa
+```
+
+#### Step T-Diag — 零训练成本 TTS 四维深度诊断（Exp A 文本依赖度 `R_text` / Exp B 自回归累积漂移 / Exp C 0–30s 分段 WER & Speaker SIM）
+
+```bash
+PYTHONPATH=src python3 scripts/eval_p0_2_diagnostics.py \
+  --model-path "${LLM_PATH}" \
+  --data-root "${DATA_ROOT}/libritts_r" \
+  --vocos-dir "${DATA_ROOT}/vocos_24khz" \
+  --whisper-dir "${MODEL_ROOT}/whisper-large-v3" \
+  --head-type melle --patch-frames 4 --sys-proj-type mlp2 \
+  --lora-rank 128 --lora-alpha 256 --prompt-order melle_icl \
+  --use-g2p --ar-input-mode haar_coarse \
+  --ckpt runs/b3_3b_tts585_antidrift_jepa/best_tts.pt \
+  --out-json runs/b3_3b_tts585_antidrift_jepa/diagnostics.json
+```
+
+---
+
+## 三、训练监控、断点与产出文件说明
+
+每个实验输出目录 `runs/<exp_name>/` 自动生成统一结构：
+
+- `config.json`：完整命令行超参数与 `world_size` 快照；
+- `metrics.jsonl`：实时逐行 JSON 日志（直接 `tail -f runs/<exp_name>/metrics.jsonl` 即可监控）：
+  - `type="train"`：每 50 步记录 `loss_text / loss_speech`、`loss_aux`、`loss_unlab`、`unlab_cos`、`unlab_std`（防坍缩指标，正常 `> 0.35`）、学习率与 `peak_vram_gb`；
+  - `type="grad_diag"`：ASR 在线分层梯度比 $R$ 与梯度余弦相似度 $C$（`proj_ln`, `shallow_lora`, `upper_lora`）；
+  - `type="dev_eval"`：每轮验证集 WER（TTS 含 `whisper_wer`、`hit_max_ticks_rate` 永不停止率、`rep_4gram_rate` 复读率及 `0_5s / 5_10s / 10_20s` 分段 WER）；
+- `resume_state.pt`：ASR 每轮自动原子更新的无损完整训练状态（模型 + EMA + AdamW 动量 + LR 步数 + RNG），中断后传入 `--resume-ckpt runs/<exp_name>/resume_state.pt` 即可零误差续训；
+- `best_inference.pt` / `best_tts.pt`：**100% 剥离辅助模块后的纯推理权重**；
+- `eval_summary.json`：训练结束后自动在完整测试集（ASR：`test-clean` + `test-other` + `SNR=5dB` + `SNR=0dB` + `VoiceBench`；TTS：`test-clean` + 生成 `.wav` 试听样本 `samples/test_final/`）上产出的最终成绩表。
+
+---
+
+## 四、仓库核心目录结构
 
 ```text
 .
-├── index.html                           # 个人研读版（从零精读 + PyTorch 伪代码 + 模块拆解图）
-├── expert.html                          # 专家汇报版（设计原理深挖 + 内置 PPT 翻页模式）
-├── requirements.txt                     # Python / PyTorch 依赖清单
-├── README.md
+├── README.md                            # 新服务器环境搭建、数据集准备与大规模双线实验完整手册（本文件）
+├── requirements.txt                     # 完整 Python / PyTorch 依赖清单
 ├── docs/
-│   ├── jepa_mel_llm_plan.html           # 论文级三方案交互式矢量图谱（Figures 1–3 + 一键导出 SVG）
-│   ├── jepa_mel_llm_design.md           # 三方案完整技术方案、数学目标与 10 卡复现命令
-│   └── p0_2_tts_design.md               # Codec-Free TTS 架构与 Exp A/B/C/D 诊断说明
-├── src/jepa_duplex/                     # 核心 PyTorch 模型与数据模块
-│   ├── qwen_p0_asr.py                   # Qwen2.5/Qwen3 纯无编码器 ASR/QA（None / External-MLP / Upper-LLM LinearJEPAReadout）
-│   ├── qwen_p0_tts.py                   # 原版 Mel-LLM/MELLE r=2 Latent Sampling + Post-Net + 0.5 PreNet + Joint ASR + JEPA (MLP/Upper-LLM)
-│   ├── data_p0.py / data_p0_tts.py      # LibriSpeech / MUSAN / VoiceBench / LibriTTS-R 完整短句对齐数据管线
-│   ├── config.py / causal_mel.py        # 因果 Mel 与全局 Per-Bin MVN
-│   ├── causal_vocoder.py / meanflow.py  # 因果声码器与 MeanFlow 探索模块
-│   └── frontend.py / backbone_jepa.py / heads.py / playback.py / model.py
-├── scripts/                             # 真实 Qwen2.5/Qwen3 训练与自动化评测入口
-│   ├── run_p0_3_qwen_jepa.py            # ASR + 5dB/0dB 抗噪 + VoiceBench QA 三方案受控训练与评测
-│   ├── run_p0_2_qwen_tts.py             # Zero-Shot Mel-LLM TTS 三方案受控训练与 Whisper WER 评测
-│   ├── eval_p0_2_diagnostics.py         # 零训练成本 Exp A/B/C/D（拆开 Pre-PostNet 因果误差与自由生成 WER）
-│   ├── eval_jepa_grad_cosine.py         # 每层梯度余弦相似度 cos(theta_l) 探针（定量检验协同 vs 冲突）
-│   └── train_p0_*.py / train_full_duplex.py
-├── tests/                               # 自动化验证套件
-│   ├── check_upper_jepa.py              # 2x2 矩阵（mlp/upper_llm/mid_linear/upper_mlp）梯度流向、EMA 确定性与零导出校验
-│   ├── test_causal_mel_and_playback.py  # 纯 NumPy 严格因果零前瞻、流式等价、MVN 与 PlaybackController 测试
-│   └── test_torch_pipeline.py           # PyTorch 全链路单元测试（Vocoder/JEPA/MeanFlow JVP/Stage 冻结/流式推理）
-└── assets/
-    ├── style.css / app.js               # 个人版样式与交互
-    ├── expert.css / expert.js           # 专家版样式与 PPT 演讲翻页引擎
-    ├── figures/                         # 13 张官方论文原图（含 Haru-4B 动态架构 SVG）
-    └── diagrams/                        # 原创高清原理与架构蓝图矢量 SVG
+│   ├── jepa_mel_llm_design.md           # 详细数学目标、前期 100h/460h/半监督实证总表与审计记录
+│   ├── jepa_mel_llm_plan.html           # 论文级矢量架构图谱（含可导出 SVG）
+│   └── p0_2_tts_design.md               # Codec-Free 流式 TTS 机制与四维诊断协议
+├── src/jepa_duplex/
+│   ├── config.py                        # 多规格声学前端预设 (24k_80ms / 16k_40ms / 16k_20ms / vocos24k_43ms)
+│   ├── dist_utils.py                    # torchrun 多卡平坦梯度 All-Reduce、权重/EMA 广播与分片并行评测
+│   ├── data_p0.py                       # LibriSpeech / 零拷贝 Seek JSONL / 文件级隔离 MUSAN / VoiceBench 数据流
+│   ├── data_p0_tts.py                   # LibriTTS-R (53h~585h 多 split) + Vocos-24kHz 数据流
+│   ├── qwen_p0_asr.py                   # Encoder-Free Speech-LLM + 有监督/无标注纯音频 Clean-Target JEPA
+│   └── qwen_p0_tts.py                   # MELLE / Temporal-MeanFlow TTS + 统一热启动 + G2P + Scheduled Sampling + JEPA
+├── scripts/
+│   ├── download_models.py               # 一键预下载 Qwen 底座、Vocos-24kHz、Whisper-large-v3 与 VoiceBench
+│   ├── download_large_scale_datasets.sh # 一键多进程断点续传下载全套数据集并生成 Libri-Light 切片清单
+│   ├── build_large_scale_manifests.py   # Libri-Light (含官方 VAD JSON) 与 GigaSpeech 零拷贝 JSONL 生成器
+│   ├── run_p0_3_qwen_jepa.py            # 主线 A 多卡分布式训练与全集自动化评测入口
+│   ├── run_p0_2_qwen_tts.py             # 主线 B 多卡分布式训练与分段 Whisper WER 评测入口
+│   └── eval_p0_2_diagnostics.py         # TTS Exp A/B/C/D 零训练成本诊断工具
+└── tests/
+    ├── test_large_scale_upgrades.py     # 放量前全链路自动化单测（P0-1/P0-2/前端/零拷贝/激活检查点/双进程 DDP）
+    ├── check_upper_jepa.py              # 2x2 JEPA 梯度流向、因果性与零开销导出校验
+    └── test_causal_mel_and_playback.py  # 因果 STFT/Mel 流式等价性测试
 ```

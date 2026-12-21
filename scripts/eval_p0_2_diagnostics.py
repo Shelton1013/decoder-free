@@ -681,6 +681,10 @@ def main() -> None:
     parser.add_argument("--whisper-dir", type=str, default="/home/pxieaf/home2/hf_cache/hub/models--openai--whisper-large-v3/snapshots")
     parser.add_argument("--head-type", choices=["vae", "melle", "mlp_mf", "temporal_mf"], required=True)
     parser.add_argument("--patch-frames", type=int, default=8)
+    parser.add_argument("--lora-rank", type=int, default=64)
+    parser.add_argument("--lora-alpha", type=int, default=128)
+    parser.add_argument("--sys-proj-type", choices=["auto", "mlp2", "prenet"], default="auto")
+    parser.add_argument("--use-g2p", action="store_true")
     parser.add_argument("--prenet-dropout", type=float, default=0.0)
     parser.add_argument("--prompt-order", choices=["text_first", "ref_first", "melle_icl"], default="ref_first")
     parser.add_argument("--ar-input-mode", choices=["full", "haar_coarse"], default="full")
@@ -710,6 +714,10 @@ def main() -> None:
         model_path=args.model_path,
         patch_frames=args.patch_frames,
         head_type=args.head_type,
+        lora_rank=args.lora_rank,
+        lora_alpha=args.lora_alpha,
+        sys_proj_type=args.sys_proj_type,
+        use_g2p=args.use_g2p,
         prompt_order=args.prompt_order,
         prenet_layers=3 if args.head_type == "melle" else 2,
         prenet_dropout=args.prenet_dropout,
