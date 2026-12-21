@@ -11,9 +11,20 @@ from dataclasses import dataclass, field
 from typing import Literal, Tuple
 
 
+AUDIO_PRESETS = ("24k_80ms", "16k_40ms", "16k_20ms", "vocos24k_43ms", "vocos24k_21ms")
+
+
 @dataclass
 class AudioConfig:
-    """Unified 24 kHz / 12.5 Hz (80 ms tick) causal Mel configuration."""
+    """Unified causal/streaming Mel configuration supporting multi-scale presets.
+
+    Presets:
+      - `24k_80ms` (default): 24 kHz, 80-bin (0-12 kHz), 10 ms hop, pf=8 -> 80.0 ms (12.5 Hz)
+      - `16k_40ms` (scaled ASR): 16 kHz native, 80-bin (0-8 kHz full speech band), 10 ms hop, pf=4 -> 40.0 ms (25.0 Hz)
+      - `16k_20ms` (high-res ASR): 16 kHz native, 80-bin (0-8 kHz), 10 ms hop, pf=2 -> 20.0 ms (50.0 Hz)
+      - `vocos24k_43ms` (unified ASR<->TTS): 24 kHz Vocos 100-bin, hop=256 (10.67 ms), pf=4 -> 42.67 ms (23.44 Hz)
+      - `vocos24k_21ms` (MELLE-rate unified): 24 kHz Vocos 100-bin, hop=256 (10.67 ms), pf=2 -> 21.33 ms (46.88 Hz)
+    """
 
     sample_rate: int = 24_000
     n_fft: int = 512
@@ -24,6 +35,53 @@ class AudioConfig:
     f_max: float = 12_000.0
     patch_frames: int = 8          # 8 frames * 10 ms = 80 ms per tick (12.5 Hz)
     log_eps: float = 1e-5
+    preset_name: str = "24k_80ms"
+    use_vocos_extractor: bool = False
+
+    @classmethod
+    def from_preset(cls, preset: str) -> "AudioConfig":
+        if preset == "24k_80ms":
+            return cls(preset_name="24k_80ms")
+        if preset == "16k_40ms":
+            return cls(
+                sample_rate=16_000,
+                n_fft=400,
+                win_length=320,    # 20 ms at 16 kHz
+                hop_length=160,    # 10 ms at 16 kHz -> 100 Hz
+                n_mels=80,
+                f_min=0.0,
+                f_max=8_000.0,
+                patch_frames=4,    # 40 ms per tick (25.0 Hz)
+                preset_name="16k_40ms",
+            )
+        if preset == "16k_20ms":
+            return cls(
+                sample_rate=16_000,
+                n_fft=400,
+                win_length=320,
+                hop_length=160,
+                n_mels=80,
+                f_min=0.0,
+                f_max=8_000.0,
+                patch_frames=2,    # 20 ms per tick (50.0 Hz)
+                preset_name="16k_20ms",
+            )
+        if preset in ("vocos24k_43ms", "vocos24k_21ms"):
+            pf = 4 if preset == "vocos24k_43ms" else 2
+            return cls(
+                sample_rate=24_000,
+                n_fft=1024,
+                win_length=1024,
+                hop_length=256,
+                n_mels=100,
+                f_min=0.0,
+                f_max=12_000.0,
+                patch_frames=pf,
+                log_eps=1e-7,
+                preset_name=preset,
+                use_vocos_extractor=True,
+            )
+        raise ValueError(f"Unknown audio preset '{preset}'. Choices: {AUDIO_PRESETS}")
 
     @property
     def tick_samples(self) -> int:

@@ -50,6 +50,7 @@ class QwenP0Config:
     jepa_ema_decay: float = 0.996
     lambda_aux: float = 0.5
     aux_warmup_steps: int = 200
+    grad_checkpointing: bool = False
     dtype: str = "bfloat16"
 
 
@@ -170,6 +171,9 @@ class QwenEncoderFreeModel(nn.Module):
             layers_to_transform=list(range(self.lora_end_layer)),
         )
         self.llm = get_peft_model(base_llm, lora_cfg)
+        if cfg.grad_checkpointing:
+            self.llm.enable_input_require_grads()
+            self.llm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
         inner_model = self._inner_transformer()
         for deep_idx in range(self.lora_end_layer, self.num_layers):
@@ -209,9 +213,11 @@ class QwenEncoderFreeModel(nn.Module):
                 cfg, self.hidden_dim, self.jepa_layer, self.num_layers
             )
             self._jepa_uses_top = use_top
+            # IMPORTANT (P0-1): Deepcopy shallow layers BEFORE registering forward hook so
+            # copy.deepcopy(inner.layers[jepa_layer-1]) never clones `self` via bound hook!
+            self._init_jepa_ema_teacher()
             tap = inner_model.norm if use_top else inner_model.layers[self.jepa_layer - 1]
             tap.register_forward_hook(self._hook_h_mid)
-            self._init_jepa_ema_teacher()
         elif cfg.aux_mode == "vap":
             inner_model.layers[self.jepa_layer - 1].register_forward_hook(self._hook_h_mid)
             self.vap_head = VAPAuxiliaryHead(self.hidden_dim, len(cfg.jepa_horizons))
@@ -430,9 +436,18 @@ class QwenEncoderFreeModel(nn.Module):
         pos_emb = inner.rotary_emb(x, pos_ids)
 
         n_run = self.num_layers if self._jepa_uses_top else self.jepa_layer
+        use_ckpt = bool(self.cfg.grad_checkpointing and self.training)
         for idx in range(n_run):
-            out = inner.layers[idx](x, attention_mask=None, position_ids=pos_ids, position_embeddings=pos_emb)
-            x = out[0] if isinstance(out, tuple) else out
+            layer_mod = inner.layers[idx]
+            if use_ckpt:
+                def _run_layer(h_in: torch.Tensor, _l: nn.Module = layer_mod) -> torch.Tensor:
+                    o = _l(h_in, attention_mask=None, position_ids=pos_ids, position_embeddings=pos_emb)
+                    return o[0] if isinstance(o, tuple) else o
+
+                x = torch.utils.checkpoint.checkpoint(_run_layer, x, use_reentrant=False)
+            else:
+                out = layer_mod(x, attention_mask=None, position_ids=pos_ids, position_embeddings=pos_emb)
+                x = out[0] if isinstance(out, tuple) else out
         if self._jepa_uses_top:
             x = inner.norm(x)
 

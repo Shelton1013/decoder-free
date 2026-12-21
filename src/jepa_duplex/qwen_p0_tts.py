@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import math
 import random
+import re
 from dataclasses import dataclass
 from typing import Dict, List, Literal, Optional, Tuple
 
@@ -37,17 +38,85 @@ def encode_ctc_chars(text: str) -> List[int]:
 
 
 def haar_coarse_mel(mel: torch.Tensor, kt: int = 2, kf: int = 4) -> torch.Tensor:
-    """Zero-parameter 2D Haar wavelet LL-subband projection on [..., 8, 100] Mel patches.
+    """Zero-parameter 2D Haar wavelet LL-subband projection on [..., pf, 100] Mel patches.
 
-    Strips 700/800 high-frequency & fine-temporal detail coefficients from autoregressive
+    Strips high-frequency & fine-temporal detail coefficients from autoregressive
     history feedback (VoxMel principle) while preserving coarse prosody/formant envelope.
     """
     orig_shape = mel.shape
     pf, nm = orig_shape[-2], orig_shape[-1]
+    kt_eff = kt if (pf >= kt and pf % kt == 0) else 1
+    kf_eff = kf if (nm >= kf and nm % kf == 0) else 1
+    if kt_eff == 1 and kf_eff == 1:
+        return mel
     x = mel.reshape(-1, 1, pf, nm)
-    coarse = F.avg_pool2d(x, kernel_size=(kt, kf), stride=(kt, kf))
-    recon = coarse.repeat_interleave(kt, dim=-2).repeat_interleave(kf, dim=-1)
+    coarse = F.avg_pool2d(x, kernel_size=(kt_eff, kf_eff), stride=(kt_eff, kf_eff))
+    recon = coarse.repeat_interleave(kt_eff, dim=-2).repeat_interleave(kf_eff, dim=-1)
     return recon.reshape(orig_shape)
+
+
+_G2P_WORD_RE = re.compile(r"[a-zA-Z']+|[.,!?;:-]")
+
+
+class EnglishG2PConverter:
+    """Cached English grapheme-to-phoneme front-end (`g2p_en` or `nltk` CMUdict fallback).
+
+    Eliminates English spelling-to-pronunciation ambiguity (matching MELLE Sec 4.1) with
+    O(1) dictionary lookup after first-seen word conversion.
+    """
+
+    def __init__(self) -> None:
+        self._cache: Dict[str, str] = {}
+        self._backend = "none"
+        self._g2p_obj = None
+        self._cmudict: Optional[Dict[str, List[List[str]]]] = None
+        try:
+            from g2p_en import G2p  # type: ignore[import-not-found]
+
+            self._g2p_obj = G2p()
+            self._backend = "g2p_en"
+        except Exception:
+            try:
+                from nltk.corpus import cmudict  # type: ignore[import-not-found]
+
+                self._cmudict = cmudict.dict()
+                self._backend = "cmudict"
+            except Exception:
+                self._backend = "char_fallback"
+
+    @property
+    def backend(self) -> str:
+        return self._backend
+
+    def _word_to_arpabet(self, tok: str) -> str:
+        if not tok or not tok[0].isalpha():
+            return tok
+        key = tok.lower()
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        if self._backend == "g2p_en" and self._g2p_obj is not None:
+            phs = [p for p in self._g2p_obj(key) if p.strip()]
+            out = " ".join(phs) if phs else key
+        elif self._backend == "cmudict" and self._cmudict is not None:
+            cand = self._cmudict.get(key)
+            if cand:
+                out = " ".join(cand[0])
+            else:
+                out = " ".join(list(key.upper()))
+        else:
+            out = " ".join(list(key.upper()))
+        if len(self._cache) < 200_000:
+            self._cache[key] = out
+        return out
+
+    def __call__(self, text: str) -> str:
+        if not text.strip():
+            return ""
+        tokens = _G2P_WORD_RE.findall(text.strip())
+        if not tokens:
+            return text.strip()
+        return " | ".join(self._word_to_arpabet(tok) for tok in tokens)
 
 
 @dataclass
@@ -86,6 +155,11 @@ class QwenTTSConfig:
     lambda_asr: float = 0.0          # Joint Speech->Text alignment weight (replaces Phi-4-MM pre-init)
     # Autoregressive exposure-bias & anti-shortcut regularization
     prompt_order: Literal["text_first", "ref_first", "melle_icl"] = "text_first"
+    sys_proj_type: Literal["auto", "mlp2", "prenet"] = "auto"
+    use_g2p: bool = False
+    stop_tail_ticks: int = 1
+    sched_samp_prob: float = 0.0
+    grad_checkpointing: bool = False
     ar_input_mode: Literal["full", "haar_coarse"] = "full"
     history_noise_std: float = 0.08
     history_span_mask_prob: float = 0.0
@@ -618,13 +692,25 @@ class QwenCodecFreeTTSModel(nn.Module):
             target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
         )
         self.llm = get_peft_model(base_llm, lora_cfg)
+        if cfg.grad_checkpointing:
+            self.llm.enable_input_require_grads()
+            self.llm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        self._g2p: Optional[EnglishG2PConverter] = EnglishG2PConverter() if cfg.use_g2p else None
 
         inner = self._inner_transformer()
         embed_rms = float(inner.embed_tokens.weight.detach().float().pow(2).mean().sqrt().item())
         self.min_audio_scale = max(embed_rms, 0.03)
 
-        # Strictly frame-wise MLP acoustic input Pre-Net (3-layer 0.5-dropout Pre-Net for MELLE/Mel-LLM)
-        if cfg.head_type == "melle" or cfg.prenet_dropout > 0.0 or cfg.prenet_layers > 2:
+        # Strictly frame-wise MLP acoustic input Pre-Net:
+        # `mlp2` matches `QwenEncoderFreeModel.audio_proj` 1:1 for zero-mismatch unified ASR->TTS transfer!
+        use_prenet = (
+            cfg.sys_proj_type == "prenet"
+            or (
+                cfg.sys_proj_type == "auto"
+                and (cfg.head_type == "melle" or cfg.prenet_dropout > 0.0 or cfg.prenet_layers > 2)
+            )
+        )
+        if use_prenet:
             self.sys_proj: nn.Module = MelPreNet(
                 in_dim=cfg.patch_dim,
                 hid_dim=cfg.prenet_dim,
@@ -703,9 +789,11 @@ class QwenCodecFreeTTSModel(nn.Module):
             self._jepa_from_top, self.jepa_predictor = build_jepa_probe(
                 cfg, self.hidden_dim, self.jepa_layer, self.num_layers
             )
+            # IMPORTANT (P0-1): Deepcopy shallow layers BEFORE registering forward hook so
+            # copy.deepcopy(inner.layers[jepa_layer-1]) never clones `self` via bound hook!
+            self._init_jepa_ema_teacher()
             if not self._jepa_from_top:
                 inner.layers[self.jepa_layer - 1].register_forward_hook(self._hook_h_mid)
-            self._init_jepa_ema_teacher()
 
     def _hook_h_mid(self, _module: nn.Module, _inp: tuple, out: object) -> None:
         if self._capture_mid:
@@ -790,8 +878,15 @@ class QwenCodecFreeTTSModel(nn.Module):
         ids = torch.tensor(self.tokenizer.encode(s, add_special_tokens=False), device=device, dtype=torch.long)
         return self._inner_transformer().embed_tokens(ids)
 
+    def _format_tts_text(self, text: str) -> str:
+        if self._g2p is not None and text.strip():
+            return self._g2p(text)
+        return text
+
     def _encode_text_prompt(self, text: str, device: torch.device) -> torch.Tensor:
-        s = f"<|im_start|>user\nSpeak the following text clearly:\n{text}<|im_end|>\n<|im_start|>assistant\n"
+        body = self._format_tts_text(text)
+        label = "Speak the following phoneme sequence clearly:" if self._g2p is not None else "Speak the following text clearly:"
+        s = f"<|im_start|>user\n{label}\n{body}<|im_end|>\n<|im_start|>assistant\n"
         return self._embed_str(s, device)
 
     def _build_prefix_with_bos(
@@ -816,9 +911,11 @@ class QwenCodecFreeTTSModel(nn.Module):
             t_emb = self._encode_text_prompt(comb, device)
             return torch.cat([t_emb, bos_emb, ref_emb_1d], dim=0)
         if self.cfg.prompt_order == "ref_first":
+            body = self._format_tts_text(text)
+            label = "Speak the following phoneme sequence clearly:" if self._g2p is not None else "Speak the following text clearly:"
             p1 = self._embed_str("<|im_start|>user\nVoice reference: ", device)
             p2 = self._embed_str(
-                f"\nSpeak the following text clearly:\n{text}<|im_end|>\n<|im_start|>assistant\n",
+                f"\n{label}\n{body}<|im_end|>\n<|im_start|>assistant\n",
                 device,
             )
             return torch.cat([p1, ref_emb_1d, p2, bos_emb], dim=0)
@@ -877,6 +974,7 @@ class QwenCodecFreeTTSModel(nn.Module):
         ref_truncated: Optional[torch.Tensor] = None,
         jepa_weight_scale: float = 1.0,
         kl_scale: float = 1.0,
+        sched_samp_prob_eff: float = 0.0,
     ) -> Dict[str, torch.Tensor]:
         device = target_mel.device
         inner = self._inner_transformer()
@@ -900,6 +998,78 @@ class QwenCodecFreeTTSModel(nn.Module):
                 active_texts.append(t)
                 is_text_dropped.append(False)
 
+        use_ref_flags: List[bool] = []
+        for i in range(bsz):
+            r_txt_i = ref_texts[i] if (ref_texts is not None and i < len(ref_texts)) else ""
+            r_trunc_i = bool(ref_truncated[i].item()) if ref_truncated is not None else False
+            if self.cfg.prompt_order == "melle_icl":
+                u_flag = (not r_trunc_i) and bool(r_txt_i.strip()) and (
+                    (not self.training) or (random.random() < self.cfg.melle_icl_prob)
+                )
+            else:
+                u_flag = True
+            use_ref_flags.append(u_flag)
+
+        bos_emb = self.bos_audio_embed.to(llm_dtype)  # [1, d]
+        pad_emb = inner.embed_tokens(
+            torch.tensor([self.tokenizer.pad_token_id], device=device, dtype=torch.long)
+        )[0]
+
+        # Optional 1-pass detached Scheduled Sampling: mix model's own predicted Mel into AR history
+        # so the LLM learns to stay aligned to text & trigger stop_head despite continuous Mel drift!
+        if self.training and sched_samp_prob_eff > 0.0 and max_k > 1:
+            with torch.no_grad():
+                ref_emb_ss = self.project_mel(ref_mel)
+                ar_emb_ss = self.project_mel(ar_mel_in)
+                ss_seqs: List[torch.Tensor] = []
+                ss_starts: List[int] = []
+                for i in range(bsz):
+                    r_len = int(ref_lens[i].item())
+                    k_len = int(target_lens[i].item())
+                    r_txt_i = ref_texts[i] if (ref_texts is not None and i < len(ref_texts)) else ""
+                    if self.cfg.prompt_order == "melle_icl":
+                        ref_sl = ref_emb_ss[i, :r_len] if use_ref_flags[i] else ref_emb_ss[i, :0]
+                        pref_ss = self._build_prefix_with_bos(
+                            active_texts[i], ref_sl, bos_emb, device, ref_text=r_txt_i if use_ref_flags[i] else ""
+                        )
+                    else:
+                        pref_ss = self._build_prefix_with_bos(active_texts[i], ref_emb_ss[i, :r_len], bos_emb, device)
+                    s_i = torch.cat([pref_ss, ar_emb_ss[i, : max(k_len - 1, 0)]], dim=0)
+                    ss_starts.append(pref_ss.size(0) - 1)
+                    ss_seqs.append(s_i)
+                max_ss = max(s.size(0) for s in ss_seqs)
+                inp_ss = pad_emb[None, None, :].expand(bsz, max_ss, -1).clone().to(llm_dtype)
+                mask_ss = torch.zeros((bsz, max_ss), device=device, dtype=torch.long)
+                for i, s in enumerate(ss_seqs):
+                    L = s.size(0)
+                    inp_ss[i, :L] = s
+                    mask_ss[i, :L] = 1
+                prev_cap = self._capture_mid
+                self._capture_mid = False
+                try:
+                    out_ss = inner(inputs_embeds=inp_ss, attention_mask=mask_ss, use_cache=False)
+                finally:
+                    self._capture_mid = prev_cap
+                hid_ss = out_ss.last_hidden_state
+                ar_mel_mixed = ar_mel_in.clone()
+                for i in range(bsz):
+                    k_len = int(target_lens[i].item())
+                    if k_len <= 1:
+                        continue
+                    h_i = hid_ss[i, ss_starts[i] : ss_starts[i] + k_len - 1].float()
+                    if self.cfg.head_type == "melle":
+                        assert isinstance(self.speech_head, TrueMELLEHead)
+                        m_self = self.speech_head.sample_step(h_i, temp=0.8)
+                    else:
+                        lb_ss = torch.zeros((k_len - 1, self.cfg.lookback_frames, self.cfg.n_mels), device=device)
+                        if k_len > 2:
+                            lb_ss[1:] = ar_mel_in[i, : k_len - 2, -self.cfg.lookback_frames :, :].float()
+                        m_self = self.speech_head.sample(h_i, lookback_mel=lb_ss, n_steps=1, temp=0.8)
+                    m_self = self._prepare_ar_feedback_mel(m_self.clamp(-5.0, 5.0)).to(ar_mel_in.dtype)
+                    ss_sel = torch.rand((k_len - 1, 1, 1), device=device) < sched_samp_prob_eff
+                    ar_mel_mixed[i, : k_len - 1] = torch.where(ss_sel, m_self, ar_mel_in[i, : k_len - 1])
+                ar_mel_in = ar_mel_mixed
+
         ref_emb = self.project_mel(ref_mel)        # [B, max_R, d]
         if hist_mask.any() and self.mask_audio_embed is None:
             ar_mel_in = ar_mel_in.masked_fill(hist_mask[:, :, None, None], 0.0)
@@ -909,10 +1079,6 @@ class QwenCodecFreeTTSModel(nn.Module):
             ar_emb = torch.where(hist_mask.unsqueeze(-1), m_tok, ar_emb)
             # Still zero ar_mel_in after projection so lookback_mel never leaks masked spans!
             ar_mel_in = ar_mel_in.masked_fill(hist_mask[:, :, None, None], 0.0)
-        bos_emb = self.bos_audio_embed.to(llm_dtype)  # [1, d]
-        pad_emb = inner.embed_tokens(
-            torch.tensor([self.tokenizer.pad_token_id], device=device, dtype=torch.long)
-        )[0]
 
         seqs: List[torch.Tensor] = []
         audio_starts: List[int] = []
@@ -921,11 +1087,8 @@ class QwenCodecFreeTTSModel(nn.Module):
             r_len = int(ref_lens[i].item())
             k_len = int(target_lens[i].item())
             r_txt_i = ref_texts[i] if (ref_texts is not None and i < len(ref_texts)) else ""
-            r_trunc_i = bool(ref_truncated[i].item()) if ref_truncated is not None else False
             if self.cfg.prompt_order == "melle_icl":
-                use_ref = (not r_trunc_i) and bool(r_txt_i.strip()) and (
-                    (not self.training) or (random.random() < self.cfg.melle_icl_prob)
-                )
+                use_ref = use_ref_flags[i]
                 ref_slice = ref_emb[i, :r_len] if use_ref else ref_emb[i, :0]
                 prefix_i = self._build_prefix_with_bos(
                     active_texts[i], ref_slice, bos_emb, device, ref_text=r_txt_i if use_ref else ""
@@ -984,8 +1147,9 @@ class QwenCodecFreeTTSModel(nn.Module):
 
             stop_i = torch.zeros((k_len,), device=device, dtype=torch.float32)
             is_trunc_i = bool(target_truncated[i].item()) if target_truncated is not None else False
-            if not is_trunc_i:
-                stop_i[-1] = 1.0
+            if not is_trunc_i and k_len > 0:
+                n_tail = max(1, min(k_len, int(self.cfg.stop_tail_ticks)))
+                stop_i[-n_tail:] = 1.0
             stop_targets.append(stop_i)
 
         h_flat = torch.cat(h_list, dim=0)            # [N_act, d]
@@ -1247,7 +1411,12 @@ class QwenCodecFreeTTSModel(nn.Module):
             return None
 
         audio_emb = self.project_mel(target_mel, apply_dropout=False)  # [B, max_K, d]
-        p_emb = self._embed_str("<|im_start|>user\nTranscribe the following speech verbatim:\n", device)
+        asr_label = (
+            "Transcribe the following speech into phonemes:\n"
+            if self._g2p is not None
+            else "Transcribe the following speech verbatim:\n"
+        )
+        p_emb = self._embed_str(f"<|im_start|>user\n{asr_label}", device)
         s_emb = self._embed_str("<|im_end|>\n<|im_start|>assistant\n", device)
         p_len, s_len = p_emb.size(0), s_emb.size(0)
         eos_id = self.tokenizer.eos_token_id
@@ -1258,7 +1427,8 @@ class QwenCodecFreeTTSModel(nn.Module):
         lens: List[int] = []
         for i in valid_indices:
             k_len = int(target_lens[i].item())
-            t_ids = self.tokenizer.encode(texts[i].strip(), add_special_tokens=False) + [eos_id]
+            target_str = self._format_tts_text(texts[i].strip())
+            t_ids = self.tokenizer.encode(target_str, add_special_tokens=False) + [eos_id]
             t_t = torch.tensor(t_ids, device=device, dtype=torch.long)
             seq_i = torch.cat([p_emb, audio_emb[i, :k_len], s_emb, embed_fn(t_t)], dim=0)
             ign = torch.full((p_len + k_len + s_len,), -100, device=device, dtype=torch.long)
@@ -1410,25 +1580,44 @@ class QwenCodecFreeTTSModel(nn.Module):
             {"params": lora_p, "lr": lr_lora, "weight_decay": weight_decay},
         ]
 
-    def load_asr_lora_init(self, ckpt_path: str) -> int:
-        """Warm-start all Qwen LLM LoRA layers (L0..L_{N-1}) from a trained ASR checkpoint.
+    def load_asr_lora_init(self, ckpt_path: str, transfer_proj: bool = True) -> int:
+        """Warm-start Qwen LLM LoRA layers (and unified `audio_proj -> sys_proj` when shapes match!) from ASR ckpt.
 
-        Only loads `lora_` tensors (skipping 80-bin ASR audio_proj & EMA keys), then hard-syncs
-        TTS EMA shallow layers if JEPA is enabled.
+        When ASR was trained with `--audio-preset vocos24k_43ms` (`patch_dim=400`) and TTS uses
+        `--patch-frames 4 --sys-proj-type mlp2`, BOTH the input projector (`audio_proj/norm/scale`)
+        AND all 100% of LLM LoRA tensors transfer with zero frame-rate or feature mismatch!
         """
         raw = torch.load(ckpt_path, map_location="cpu")
         state = raw["weights"] if isinstance(raw, dict) and "weights" in raw else raw
-        lora_state = {
+        load_map: Dict[str, torch.Tensor] = {
             k: v for k, v in state.items() if ("lora_" in k) and (not k.startswith("ema_"))
         }
-        if not lora_state:
+        if not load_map:
             raise RuntimeError(f"No LoRA keys found in ASR checkpoint: {ckpt_path}")
-        _, unexpected = self.load_state_dict(lora_state, strict=False)
+
+        n_proj = 0
+        if transfer_proj:
+            own_sd = self.state_dict()
+            key_pairs = []
+            for k in state.keys():
+                if k.startswith("audio_proj."):
+                    key_pairs.append((k, "sys_proj." + k[len("audio_proj.") :]))
+                elif k.startswith("audio_norm."):
+                    key_pairs.append((k, "sys_norm." + k[len("audio_norm.") :]))
+                elif k == "audio_scale":
+                    key_pairs.append((k, "sys_scale"))
+            if key_pairs and all((dst in own_sd and own_sd[dst].shape == state[src].shape) for src, dst in key_pairs):
+                for src, dst in key_pairs:
+                    load_map[dst] = state[src]
+                n_proj = len(key_pairs)
+
+        _, unexpected = self.load_state_dict(load_map, strict=False)
         if unexpected:
-            raise RuntimeError(f"Unexpected LoRA keys when loading ASR init into TTS: {unexpected[:10]}")
+            raise RuntimeError(f"Unexpected keys when loading ASR init into TTS: {unexpected[:10]}")
         if self.cfg.enable_jepa:
             self.update_jepa_ema(decay=0.0)
-        return len(lora_state)
+        self._last_asr_init_proj_tensors = n_proj
+        return len(load_map)
 
     def export_state_dict(self) -> Dict[str, torch.Tensor]:
         """Export strictly inference-needed weights (drops CTC, MelCTCEar, JEPA Predictor & EMA Teacher -> 0 overhead)."""

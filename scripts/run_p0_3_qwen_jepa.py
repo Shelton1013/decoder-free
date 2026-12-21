@@ -28,7 +28,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from jepa_duplex.config import AudioConfig
+from jepa_duplex.config import AUDIO_PRESETS, AudioConfig
 from jepa_duplex.data_p0 import (
     LengthBucketBatchSampler,
     MusanNoisePool,
@@ -36,10 +36,21 @@ from jepa_duplex.data_p0 import (
     UtteranceItem,
     collate_p0_asr,
     fit_or_load_librispeech_mvn,
+    load_jsonl_manifest,
+    load_jsonl_manifests,
     load_librispeech_manifest,
     load_librispeech_splits,
     load_voicebench_subset,
     normalize_english_text,
+)
+from jepa_duplex.dist_utils import (
+    DistInfo,
+    allreduce_trainable_grads,
+    broadcast_trainable_and_ema,
+    cleanup_distributed,
+    dist_barrier,
+    gather_list_across_ranks,
+    init_distributed,
 )
 from jepa_duplex.qwen_p0_asr import ASR_PROMPT, SPOKEN_QA_PROMPT, QwenEncoderFreeModel, QwenP0Config
 
@@ -84,11 +95,15 @@ def evaluate_asr_split(
     device: torch.device,
     max_samples: Optional[int] = None,
     num_workers: int = 4,
+    dist_info: Optional[DistInfo] = None,
 ) -> Dict[str, object]:
     model.eval()
-    sub_ds = dataset
-    if max_samples is not None and max_samples < len(dataset):
-        sub_ds = torch.utils.data.Subset(dataset, list(range(max_samples)))
+    total_n = min(len(dataset), max_samples) if max_samples is not None else len(dataset)
+    if dist_info is not None and dist_info.distributed:
+        local_indices = list(range(dist_info.rank, total_n, dist_info.world_size))
+    else:
+        local_indices = list(range(total_n))
+    sub_ds = torch.utils.data.Subset(dataset, local_indices)
 
     loader = DataLoader(
         sub_ds,
@@ -98,15 +113,27 @@ def evaluate_asr_split(
         collate_fn=collate_p0_asr,
         pin_memory=True,
     )
-    refs: List[str] = []
-    hyps: List[str] = []
+    local_triples: List[tuple] = []
     t0 = time.perf_counter()
+    offset = 0
     for batch in loader:
         user_mel = batch["user_mel"].to(device, non_blocking=True)
         audio_lens = batch["audio_lens"].to(device, non_blocking=True)
         preds = model.generate_text(user_mel, audio_lens, prompt_text=ASR_PROMPT, max_new_tokens=96)
-        refs.extend(batch["texts"])
-        hyps.extend(preds)
+        b_refs = batch["texts"]
+        for j in range(len(preds)):
+            g_idx = local_indices[offset + j]
+            local_triples.append((g_idx, b_refs[j], preds[j]))
+        offset += len(preds)
+
+    if dist_info is not None and dist_info.distributed:
+        all_triples = gather_list_across_ranks(local_triples, dist_info)
+        all_triples.sort(key=lambda x: x[0])
+    else:
+        all_triples = local_triples
+
+    refs = [t[1] for t in all_triples]
+    hyps = [t[2] for t in all_triples]
     elapsed = time.perf_counter() - t0
     wer = compute_wer_list(refs, hyps)
     samples = [{"ref": refs[i], "hyp": normalize_english_text(hyps[i])} for i in range(min(5, len(refs)))]
@@ -121,22 +148,32 @@ def evaluate_voicebench_openbookqa(
     audio_cfg: AudioConfig,
     device: torch.device,
     max_samples: int = 455,
+    vocos_dir: Optional[str] = None,
+    dist_info: Optional[DistInfo] = None,
 ) -> Optional[Dict[str, object]]:
-    rows = load_voicebench_subset(voicebench_dir, "openbookqa", mvn=mvn, cfg=audio_cfg, max_items=max_samples)
+    rows = load_voicebench_subset(
+        voicebench_dir, "openbookqa", mvn=mvn, cfg=audio_cfg, max_items=max_samples, vocos_dir=vocos_dir
+    )
     if not rows:
         return None
     model.eval()
-    correct = 0
-    for r in rows:
+    if dist_info is not None and dist_info.distributed:
+        local_idx = list(range(dist_info.rank, len(rows), dist_info.world_size))
+    else:
+        local_idx = list(range(len(rows)))
+    local_hits: List[int] = []
+    for i in local_idx:
+        r = rows[i]
         mel = r["user_mel"].unsqueeze(0).to(device)
         alen = torch.tensor([mel.size(1)], device=device, dtype=torch.long)
         pred = model.generate_text(mel, alen, prompt_text=SPOKEN_QA_PROMPT, max_new_tokens=24)[0]
         m = re.search(r"\b([A-D])\b", pred.upper())
         ans = m.group(1) if m else ""
         ref = str(r["reference"]).strip().upper()[:1]
-        if ans == ref:
-            correct += 1
-    return {"openbookqa_acc": round(100.0 * correct / len(rows), 2), "n": len(rows)}
+        local_hits.append(1 if ans == ref else 0)
+    all_hits = gather_list_across_ranks(local_hits, dist_info) if (dist_info and dist_info.distributed) else local_hits
+    correct = sum(all_hits)
+    return {"openbookqa_acc": round(100.0 * correct / max(1, len(all_hits)), 2), "n": len(all_hits)}
 
 
 def main() -> None:
@@ -147,11 +184,36 @@ def main() -> None:
         default="/home/pxieaf/home2/hf_cache/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775",
     )
     parser.add_argument("--data-root", type=str, default="/home/pxieaf/home2/jepa_duplex_data")
+    parser.add_argument("--vocos-dir", type=str, default="/home/pxieaf/home2/jepa_duplex_data/vocos_24khz")
+    parser.add_argument(
+        "--audio-preset",
+        choices=list(AUDIO_PRESETS),
+        default="24k_80ms",
+        help="24k_80ms (legacy 12.5Hz), 16k_40ms (scaled 25Hz native 16kHz), vocos24k_43ms (unified ASR<->TTS)",
+    )
+    parser.add_argument(
+        "--musan-split-mode",
+        choices=["disjoint", "shared_legacy"],
+        default="disjoint",
+        help="disjoint = strictly separate file-level MUSAN pools for train (85%) vs eval (15%)",
+    )
     parser.add_argument(
         "--train-splits",
         type=str,
         default="train-clean-100",
-        help="Comma-separated LibriSpeech splits (e.g. train-clean-100 or train-clean-100,train-clean-360)",
+        help="Comma-separated LibriSpeech splits (e.g. train-clean-100,train-clean-360,train-other-500)",
+    )
+    parser.add_argument(
+        "--train-manifest",
+        type=str,
+        default="",
+        help="Optional comma-separated JSONL manifests for labeled training (e.g. GigaSpeech-M/XL)",
+    )
+    parser.add_argument(
+        "--extra-test-manifests",
+        type=str,
+        default="",
+        help="Optional comma-separated name=path.jsonl pairs for extra out-of-domain evaluation (e.g. gigaspeech_test=/path/gs_test.jsonl)",
     )
     parser.add_argument("--train-subset-frac", type=float, default=1.0, help="Deterministic labeled subset fraction (e.g. 0.2 = 20h of train-clean-100)")
     parser.add_argument("--train-subset-seed", type=int, default=2026, help="Fixed seed for deterministic labeled/unlabeled split")
@@ -209,6 +271,7 @@ def main() -> None:
     parser.add_argument("--audio-mask-ratio", type=float, default=0.0, help="Deterministic temporal tick mask ratio (e.g. 0.20 for P1)")
     parser.add_argument("--audio-mask-max-span", type=int, default=3, help="Max contiguous masked ticks per span (1..max_span)")
     parser.add_argument("--unlabeled-splits", type=str, default="", help="Comma-separated LibriSpeech splits used STRICTLY as unlabeled audio-only JEPA data (transcripts stripped)")
+    parser.add_argument("--unlabeled-manifest", type=str, default="", help="Comma-separated JSONL manifests (e.g. Libri-Light 5k/50k h, GigaSpeech XL) used STRICTLY as unlabeled audio-only JEPA data (transcripts stripped)")
     parser.add_argument("--lambda-unlab", type=float, default=0.0, help="Weight of unlabeled audio-only JEPA loss during joint semi-supervised training")
     parser.add_argument("--unlab-steps-per-opt", type=int, default=1, help="Number of unlabeled micro-batches per labeled micro-batch in joint training")
     parser.add_argument("--unlab-p-noise", type=float, default=0.5, help="MUSAN noise probability on unlabeled JEPA audio")
@@ -240,6 +303,7 @@ def main() -> None:
     parser.add_argument("--lr-lora", type=float, default=3e-4)
     parser.add_argument("--num-workers", type=int, default=6)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--grad-checkpointing", action="store_true", help="Enable activation checkpointing for 3B/4B/7B/8B models")
     parser.add_argument("--grad-diag-every", type=int, default=250, help="Log exact in-training (R, C, clip) every N opt steps (0=off)")
     parser.add_argument("--eval-only", action="store_true")
     parser.add_argument("--ckpt", type=str, default=None, help="Inference checkpoint to load (for eval-only or weights-only warm-start)")
@@ -257,21 +321,39 @@ def main() -> None:
     )
     parser.add_argument("--skip-final-test", action="store_true", help="Skip 5-benchmark final test (useful when building a shared warm-start ckpt)")
     args = parser.parse_args()
+    dist_info = init_distributed()
+    try:
+        _run_main(args, dist_info)
+    finally:
+        cleanup_distributed()
 
+
+def _run_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
     set_seed(args.seed)
-    os.makedirs(args.out_dir, exist_ok=True)
-    if not args.eval_only:
-        with open(os.path.join(args.out_dir, "config.json"), "w", encoding="utf-8") as cf:
-            json.dump(vars(args), cf, indent=2)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if dist_info.is_main:
+        os.makedirs(args.out_dir, exist_ok=True)
+        if not args.eval_only:
+            with open(os.path.join(args.out_dir, "config.json"), "w", encoding="utf-8") as cf:
+                json.dump({**vars(args), "world_size": dist_info.world_size}, cf, indent=2)
+    dist_barrier(dist_info)
+    device = dist_info.device
 
-    audio_cfg = AudioConfig()
+    audio_cfg = AudioConfig.from_preset(args.audio_preset)
+    vocos_dir_opt = args.vocos_dir if audio_cfg.use_vocos_extractor else None
     libri_root = os.path.join(args.data_root, "librispeech")
     musan_root = os.path.join(args.data_root, "musan")
     vb_root = os.path.join(args.data_root, "voicebench")
 
     splits = [s.strip() for s in args.train_splits.split(",") if s.strip()]
-    all_train_items = load_librispeech_splits(libri_root, splits)
+    train_manifests = [m.strip() for m in args.train_manifest.split(",") if m.strip()]
+    all_train_items: List[UtteranceItem] = []
+    if splits:
+        all_train_items.extend(load_librispeech_splits(libri_root, splits))
+    if train_manifests:
+        all_train_items.extend(load_jsonl_manifests(train_manifests, strip_text=False))
+    if not all_train_items:
+        raise RuntimeError("No labeled training items found: set --train-splits and/or --train-manifest")
+
     remainder_items: List[UtteranceItem] = []
     if 0.0 < args.train_subset_frac < 1.0:
         idx_order = list(range(len(all_train_items)))
@@ -283,40 +365,83 @@ def main() -> None:
         train_items = all_train_items
 
     unlab_splits = [s.strip() for s in args.unlabeled_splits.split(",") if s.strip()]
+    unlab_manifests = [m.strip() for m in args.unlabeled_manifest.split(",") if m.strip()]
     unlab_items: List[UtteranceItem] = []
     if unlab_splits:
         raw_unlab = load_librispeech_splits(libri_root, unlab_splits)
         unlab_items.extend(
-            UtteranceItem(audio_path=it.audio_path, text="", utt_id=it.utt_id, byte_size=it.byte_size)
+            UtteranceItem(
+                audio_path=it.audio_path,
+                text="",
+                utt_id=it.utt_id,
+                byte_size=it.byte_size,
+                start_sec=it.start_sec,
+                dur_sec=it.dur_sec,
+            )
             for it in raw_unlab
         )
+    if unlab_manifests:
+        unlab_items.extend(load_jsonl_manifests(unlab_manifests, strip_text=True))
     if args.unlabeled_include_remainder and remainder_items:
         unlab_items.extend(
-            UtteranceItem(audio_path=it.audio_path, text="", utt_id=it.utt_id, byte_size=it.byte_size)
+            UtteranceItem(
+                audio_path=it.audio_path,
+                text="",
+                utt_id=it.utt_id,
+                byte_size=it.byte_size,
+                start_sec=it.start_sec,
+                dur_sec=it.dur_sec,
+            )
             for it in remainder_items
         )
     if unlab_items:
+        assert all(it.text == "" for it in unlab_items), "Unlabeled items MUST have strictly empty text=''!"
         lab_ids = {it.utt_id for it in train_items}
         unlab_ids = {it.utt_id for it in unlab_items}
         assert lab_ids.isdisjoint(unlab_ids), f"Overlap between labeled and unlabeled sets: {len(lab_ids & unlab_ids)}"
+
     dev_clean_items = load_librispeech_manifest(libri_root, "dev-clean")
     dev_other_items = []
     if args.dev_other_max_samples > 0:
         try:
             dev_other_items = load_librispeech_manifest(libri_root, "dev-other")
         except Exception as exc:
-            print(f"[WARN] dev-other unavailable ({exc}); falling back to dev-clean only.", flush=True)
+            if dist_info.is_main:
+                print(f"[WARN] dev-other unavailable ({exc}); falling back to dev-clean only.", flush=True)
     test_clean_items = load_librispeech_manifest(libri_root, "test-clean")
     test_other_items = load_librispeech_manifest(libri_root, "test-other")
 
-    mvn_path = os.path.join(args.data_root, "mvn_librispeech_100.npz")
-    mvn = fit_or_load_librispeech_mvn(mvn_path, train_items, cfg=audio_cfg, min_std=0.5)
-    noise_pool = MusanNoisePool(musan_root, target_sr=audio_cfg.sample_rate)
-    print(
-        f"[P0-3-V2:{args.aux_mode}] splits={splits} train={len(train_items)} unlab={len(unlab_items)} ({unlab_splits}) "
-        f"dev={len(dev_clean_items)} test_clean={len(test_clean_items)} test_other={len(test_other_items)} | musan_files={len(noise_pool)}",
-        flush=True,
-    )
+    mvn_fname = "mvn_librispeech_100.npz" if args.audio_preset == "24k_80ms" else f"mvn_librispeech_{args.audio_preset}.npz"
+    mvn_path = os.path.join(args.data_root, mvn_fname)
+    min_std_val = 0.25 if audio_cfg.use_vocos_extractor else 0.5
+    if dist_info.is_main:
+        mvn = fit_or_load_librispeech_mvn(
+            mvn_path, train_items, cfg=audio_cfg, min_std=min_std_val, vocos_dir=vocos_dir_opt
+        )
+    dist_barrier(dist_info)
+    if not dist_info.is_main:
+        mvn = fit_or_load_librispeech_mvn(
+            mvn_path, train_items, cfg=audio_cfg, min_std=min_std_val, vocos_dir=vocos_dir_opt
+        )
+
+    if args.musan_split_mode == "disjoint":
+        train_noise_pool = MusanNoisePool(musan_root, target_sr=audio_cfg.sample_rate, split="train")
+        eval_noise_pool = MusanNoisePool(musan_root, target_sr=audio_cfg.sample_rate, split="eval")
+        if len(train_noise_pool) > 1 and len(eval_noise_pool) > 1:
+            assert set(train_noise_pool.files).isdisjoint(set(eval_noise_pool.files)), "MUSAN train/eval overlap!"
+    else:
+        train_noise_pool = MusanNoisePool(musan_root, target_sr=audio_cfg.sample_rate, split="all")
+        eval_noise_pool = train_noise_pool
+
+    if dist_info.is_main:
+        print(
+            f"[P0-3-V2:{args.aux_mode}] world_size={dist_info.world_size} preset={args.audio_preset}({audio_cfg.tick_hz:.2f}Hz,{audio_cfg.n_mels}bin) "
+            f"splits={splits} manifests={len(train_manifests)} train={len(train_items)} "
+            f"unlab={len(unlab_items)} (splits={unlab_splits}, manifests={len(unlab_manifests)}) "
+            f"dev={len(dev_clean_items)} test_clean={len(test_clean_items)} test_other={len(test_other_items)} | "
+            f"musan(mode={args.musan_split_mode}, train={len(train_noise_pool)}, eval={len(eval_noise_pool)})",
+            flush=True,
+        )
 
     horizons_tuple = tuple(int(x.strip()) for x in args.jepa_horizons.split(",") if x.strip())
     cfg = QwenP0Config(
@@ -336,6 +461,7 @@ def main() -> None:
         jepa_ema_decay=args.jepa_ema_decay,
         lambda_aux=args.lambda_aux,
         aux_warmup_steps=args.aux_warmup_steps,
+        grad_checkpointing=args.grad_checkpointing,
     )
     model = QwenEncoderFreeModel(cfg).to(device)
     resume_payload: Optional[Dict[str, object]] = None
@@ -351,27 +477,34 @@ def main() -> None:
         if args.aux_mode == "jepa":
             # Immediately align clean EMA teacher to the warm-started shallow weights!
             model.update_jepa_ema(decay=0.0)
-    # Re-seed AFTER building auxiliary modules so LoRA dropout & noise sampling are bit-for-bit identical across all arms!
-    set_seed(args.seed + 1000)
+    broadcast_trainable_and_ema(model, dist_info)
+    # Re-seed AFTER building auxiliary modules so LoRA dropout & noise sampling are deterministic!
+    set_seed(args.seed + 1000 + dist_info.rank)
 
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
     n_total = sum(p.numel() for p in model.parameters())
-    print(
-        f"[P0-3-V2:{args.aux_mode}:{args.jepa_predictor_mode}] device={device} | trainable={n_train/1e6:.2f}M / total={n_total/1e6:.2f}M "
-        f"| LoRA=L0..L{model.lora_end_layer-1} | EMA=L0..L{model.jepa_layer-1} | horizons={horizons_tuple} "
-        f"| min_audio_scale={model.min_audio_scale:.4f}",
-        flush=True,
-    )
+    if dist_info.is_main:
+        print(
+            f"[P0-3-V2:{args.aux_mode}:{args.jepa_predictor_mode}] device={device} world={dist_info.world_size} | "
+            f"trainable={n_train/1e6:.2f}M / total={n_total/1e6:.2f}M | LoRA=L0..L{model.lora_end_layer-1}(r={args.lora_rank}) | "
+            f"EMA=L0..L{model.jepa_layer-1} | horizons={horizons_tuple} | grad_ckpt={args.grad_checkpointing} | "
+            f"min_audio_scale={model.min_audio_scale:.4f}",
+            flush=True,
+        )
 
-    dev_clean_ds = P0ASRDataset(dev_clean_items, mvn=mvn, cfg=audio_cfg, p_noise=0.0)
-    dev_other_ds = P0ASRDataset(dev_other_items, mvn=mvn, cfg=audio_cfg, p_noise=0.0) if dev_other_items else None
-    test_clean_ds = P0ASRDataset(test_clean_items, mvn=mvn, cfg=audio_cfg, p_noise=0.0)
-    test_other_ds = P0ASRDataset(test_other_items, mvn=mvn, cfg=audio_cfg, p_noise=0.0)
+    dev_clean_ds = P0ASRDataset(dev_clean_items, mvn=mvn, cfg=audio_cfg, p_noise=0.0, vocos_dir=vocos_dir_opt)
+    dev_other_ds = (
+        P0ASRDataset(dev_other_items, mvn=mvn, cfg=audio_cfg, p_noise=0.0, vocos_dir=vocos_dir_opt)
+        if dev_other_items
+        else None
+    )
+    test_clean_ds = P0ASRDataset(test_clean_items, mvn=mvn, cfg=audio_cfg, p_noise=0.0, vocos_dir=vocos_dir_opt)
+    test_other_ds = P0ASRDataset(test_other_items, mvn=mvn, cfg=audio_cfg, p_noise=0.0, vocos_dir=vocos_dir_opt)
     test_noisy5_ds = P0ASRDataset(
-        test_clean_items, mvn=mvn, cfg=audio_cfg, noise_pool=noise_pool, fixed_eval_snr_db=5.0
+        test_clean_items, mvn=mvn, cfg=audio_cfg, noise_pool=eval_noise_pool, fixed_eval_snr_db=5.0, vocos_dir=vocos_dir_opt
     )
     test_noisy0_ds = P0ASRDataset(
-        test_clean_items, mvn=mvn, cfg=audio_cfg, noise_pool=noise_pool, fixed_eval_snr_db=0.0
+        test_clean_items, mvn=mvn, cfg=audio_cfg, noise_pool=eval_noise_pool, fixed_eval_snr_db=0.0, vocos_dir=vocos_dir_opt
     )
 
     metrics_file = Path(args.out_dir) / "metrics.jsonl"
@@ -385,18 +518,21 @@ def main() -> None:
                 unlab_items,
                 mvn=mvn,
                 cfg=audio_cfg,
-                noise_pool=noise_pool,
+                noise_pool=train_noise_pool,
                 p_noise=args.unlab_p_noise,
                 snr_range=(args.snr_min, args.snr_max),
                 train_seed=args.seed + 5000,
                 audio_mask_ratio=args.unlab_mask_ratio,
                 audio_mask_max_span=args.unlab_mask_max_span,
+                vocos_dir=vocos_dir_opt,
             )
             unlab_sampler = LengthBucketBatchSampler(
-                lengths=[it.byte_size for it in unlab_items],
+                lengths=[it.sort_length for it in unlab_items],
                 batch_size=args.batch_size,
                 drop_last=True,
                 seed=args.seed + 5000,
+                rank=dist_info.rank,
+                world_size=dist_info.world_size,
             )
 
         did_unlab_pretrain = False
@@ -427,12 +563,14 @@ def main() -> None:
                 return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
 
             pt_sched = torch.optim.lr_scheduler.LambdaLR(pt_opt, pt_lr_lambda)
-            print(
-                f"[UNLAB-PRETRAIN] Starting {args.unlab_pretrain_epochs} ep ({pt_total_steps} opt steps) on {unlab_splits} "
-                f"| p_noise={args.unlab_p_noise} mask={args.unlab_mask_ratio} var_reg={args.unlab_var_reg} "
-                f"| frozen_upper={len(frozen_upper_params)} tensors",
-                flush=True,
-            )
+            pt_trainable = [p for p in model.parameters() if p.requires_grad]
+            if dist_info.is_main:
+                print(
+                    f"[UNLAB-PRETRAIN] Starting {args.unlab_pretrain_epochs} ep ({pt_total_steps} opt steps, world={dist_info.world_size}) "
+                    f"on splits={unlab_splits} manifests={len(unlab_manifests)} | p_noise={args.unlab_p_noise} "
+                    f"mask={args.unlab_mask_ratio} var_reg={args.unlab_var_reg} | frozen_upper={len(frozen_upper_params)} tensors",
+                    flush=True,
+                )
             pt_step = 0
             pt_ep = 0
             t_pt = time.perf_counter()
@@ -468,15 +606,14 @@ def main() -> None:
                     acc_ts += float(uout["jepa_target_std"].item())
                     mc += 1
                     if mc == args.grad_accum:
-                        torch.nn.utils.clip_grad_norm_(
-                            [p for p in model.parameters() if p.requires_grad], max_norm=1.0
-                        )
+                        allreduce_trainable_grads(pt_trainable, dist_info)
+                        torch.nn.utils.clip_grad_norm_(pt_trainable, max_norm=1.0)
                         pt_opt.step()
                         pt_sched.step()
                         pt_opt.zero_grad(set_to_none=True)
                         model.update_jepa_ema()
                         pt_step += 1
-                        if pt_step == 1 or pt_step % 50 == 0 or pt_step == pt_total_steps:
+                        if dist_info.is_main and (pt_step == 1 or pt_step % 50 == 0 or pt_step == pt_total_steps):
                             vram_gb = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
                             prec = {
                                 "type": "unlab_pretrain",
@@ -501,26 +638,31 @@ def main() -> None:
                             break
             for p in frozen_upper_params:
                 p.requires_grad = True
-            torch.save(model.export_inference_state_dict(), os.path.join(args.out_dir, "after_unlab_pretrain.pt"))
+            if dist_info.is_main:
+                torch.save(model.export_inference_state_dict(), os.path.join(args.out_dir, "after_unlab_pretrain.pt"))
+                print(f"[UNLAB-PRETRAIN] Completed {pt_step} steps in {time.perf_counter()-t_pt:.1f}s -> entering labeled ASR!", flush=True)
+            dist_barrier(dist_info)
             did_unlab_pretrain = True
-            print(f"[UNLAB-PRETRAIN] Completed {pt_step} steps in {time.perf_counter()-t_pt:.1f}s -> entering labeled ASR!", flush=True)
 
         train_ds = P0ASRDataset(
             train_items,
             mvn=mvn,
             cfg=audio_cfg,
-            noise_pool=noise_pool,
+            noise_pool=train_noise_pool,
             p_noise=0.0,
             snr_range=(args.snr_min, args.snr_max),
             train_seed=args.seed,
             audio_mask_ratio=args.audio_mask_ratio,
             audio_mask_max_span=args.audio_mask_max_span,
+            vocos_dir=vocos_dir_opt,
         )
         sampler = LengthBucketBatchSampler(
-            lengths=[it.byte_size for it in train_items],
+            lengths=[it.sort_length for it in train_items],
             batch_size=args.batch_size,
             drop_last=True,
             seed=args.seed,
+            rank=dist_info.rank,
+            world_size=dist_info.world_size,
         )
         steps_per_epoch = max(1, len(sampler) // args.grad_accum)
         total_opt_steps = args.max_steps if args.max_steps > 0 else steps_per_epoch * args.epochs
@@ -575,27 +717,29 @@ def main() -> None:
             for grp, rlr in zip(opt.param_groups, resumed_lrs):
                 grp["lr"] = rlr
             sched._last_lr = resumed_lrs
-            if not os.path.exists(os.path.join(args.out_dir, "best_inference.pt")):
+            if dist_info.is_main and not os.path.exists(os.path.join(args.out_dir, "best_inference.pt")):
                 torch.save(model.export_inference_state_dict(), os.path.join(args.out_dir, "best_inference.pt"))
-                if dev_other_ds is not None:
-                    # Reset best_dev_wer when switching to combined (dev-clean + dev-other) selection metric
-                    best_dev_wer = 999.0
-            # Restore exact Stage-1 end-of-epoch CPU & CUDA RNG states AFTER building auxiliary modules
-            if "rng_cpu" in resume_payload and resume_payload["rng_cpu"] is not None:
-                torch.set_rng_state(resume_payload["rng_cpu"])
-            if (
-                torch.cuda.is_available()
-                and "rng_cuda" in resume_payload
-                and resume_payload["rng_cuda"] is not None
-            ):
-                torch.cuda.set_rng_state(resume_payload["rng_cuda"])
-            print(
-                f"[P0-3-V2:{args.aux_mode}:{args.jepa_predictor_mode}] RESUMED from {args.resume_ckpt} | "
-                f"start_epoch={start_epoch} opt_step={opt_step}/{total_opt_steps} "
-                f"jepa_active_steps={jepa_active_steps} lr_proj={resumed_lrs[0]:.6f} lr_lora={resumed_lrs[1]:.6f} "
-                f"best_dev_wer={best_dev_wer:.2f} has_ema={resume_has_ema}",
-                flush=True,
-            )
+            if dev_other_ds is not None and not os.path.exists(os.path.join(args.out_dir, "best_inference.pt")):
+                best_dev_wer = 999.0
+            # Restore exact Stage-1 end-of-epoch CPU & CUDA RNG states on single-GPU; offset per-rank in DDP
+            if not dist_info.distributed:
+                if "rng_cpu" in resume_payload and resume_payload["rng_cpu"] is not None:
+                    torch.set_rng_state(resume_payload["rng_cpu"])
+                if (
+                    torch.cuda.is_available()
+                    and "rng_cuda" in resume_payload
+                    and resume_payload["rng_cuda"] is not None
+                ):
+                    torch.cuda.set_rng_state(resume_payload["rng_cuda"])
+            if dist_info.is_main:
+                print(
+                    f"[P0-3-V2:{args.aux_mode}:{args.jepa_predictor_mode}] RESUMED from {args.resume_ckpt} | "
+                    f"start_epoch={start_epoch} opt_step={opt_step}/{total_opt_steps} "
+                    f"jepa_active_steps={jepa_active_steps} lr_proj={resumed_lrs[0]:.6f} lr_lora={resumed_lrs[1]:.6f} "
+                    f"best_dev_wer={best_dev_wer:.2f} has_ema={resume_has_ema}",
+                    flush=True,
+                )
+        all_trainable_params = [p for p in model.parameters() if p.requires_grad]
         resume_start_step = opt_step
         end_epoch = min(args.epochs, args.stop_after_epoch) if args.stop_after_epoch > 0 else args.epochs
         t_start = time.perf_counter()
@@ -621,7 +765,7 @@ def main() -> None:
 
         pred_cache: Dict[str, torch.Tensor] = {}
         pred_hook_handle = None
-        if args.aux_mode == "jepa" and model.jepa_predictor is not None and args.grad_diag_every > 0:
+        if dist_info.is_main and args.aux_mode == "jepa" and model.jepa_predictor is not None and args.grad_diag_every > 0:
             def _cap_pred(_m: torch.nn.Module, _inp: tuple, out_p: torch.Tensor) -> None:
                 pred_cache["pred"] = out_p
             pred_hook_handle = model.jepa_predictor.register_forward_hook(_cap_pred)
@@ -663,11 +807,12 @@ def main() -> None:
                 # Snap EMA teacher cleanly onto the phonetically-aligned Epoch-(start-1) shallow layers
                 model.update_jepa_ema(decay=0.0)
                 jepa_ema_snapped = True
-                print(
-                    f"[P0-3-V2:{args.aux_mode}:{args.jepa_predictor_mode}] Epoch {epoch} step {opt_step}: "
-                    f"Hard-synced clean EMA teacher onto aligned L0..L{model.jepa_layer-1} and activated JEPA!",
-                    flush=True,
-                )
+                if dist_info.is_main:
+                    print(
+                        f"[P0-3-V2:{args.aux_mode}:{args.jepa_predictor_mode}] Epoch {epoch} step {opt_step}: "
+                        f"Hard-synced clean EMA teacher onto aligned L0..L{model.jepa_layer-1} and activated JEPA!",
+                        flush=True,
+                    )
 
             train_loader = DataLoader(
                 train_ds,
@@ -812,7 +957,7 @@ def main() -> None:
 
                 if micro_count == args.grad_accum:
                     grad_diag_rec: Optional[Dict[str, object]] = None
-                    if acc_gj_vecs is not None:
+                    if acc_gj_vecs is not None and dist_info.is_main:
                         gd: Dict[str, object] = {}
                         for gname, plist in diag_groups.items():
                             if not plist:
@@ -838,12 +983,11 @@ def main() -> None:
                         grad_diag_rec = gd
                         acc_gj_vecs = None
 
+                    allreduce_trainable_grads(all_trainable_params, dist_info)
                     raw_gnorm = float(
-                        torch.nn.utils.clip_grad_norm_(
-                            [p for p in model.parameters() if p.requires_grad], max_norm=1.0
-                        ).item()
+                        torch.nn.utils.clip_grad_norm_(all_trainable_params, max_norm=1.0).item()
                     )
-                    if grad_diag_rec is not None:
+                    if grad_diag_rec is not None and dist_info.is_main:
                         diag_out = {
                             "type": "grad_diag",
                             "aux_mode": args.aux_mode,
@@ -867,7 +1011,7 @@ def main() -> None:
                         jepa_active_steps += 1
                     opt_step += 1
 
-                    if (
+                    if dist_info.is_main and (
                         opt_step == 1
                         or opt_step == resume_start_step + 1
                         or opt_step % 50 == 0
@@ -913,6 +1057,7 @@ def main() -> None:
                 device=device,
                 max_samples=args.dev_max_samples if args.max_steps == 0 else min(32, args.dev_max_samples),
                 num_workers=args.num_workers,
+                dist_info=dist_info,
             )
             sel_wer = float(dev_res["wer"])
             extra_dev: Dict[str, object] = {}
@@ -924,48 +1069,56 @@ def main() -> None:
                     device=device,
                     max_samples=args.dev_other_max_samples if args.max_steps == 0 else min(32, args.dev_other_max_samples),
                     num_workers=args.num_workers,
+                    dist_info=dist_info,
                 )
                 sel_wer = 0.5 * (float(dev_res["wer"]) + float(dev_o_res["wer"]))
                 extra_dev = {"dev_other_wer": float(dev_o_res["wer"]), "dev_avg_wer": round(sel_wer, 2)}
-            layer_stats = model.layer_lora_norm_summary()
-            dev_rec = {
-                "type": "dev_eval",
-                "aux_mode": args.aux_mode,
-                "jepa_predictor_mode": args.jepa_predictor_mode,
-                "epoch": epoch,
-                "step": opt_step,
-                **layer_stats,
-                **dev_res,
-                **extra_dev,
-            }
-            print(json.dumps(dev_rec), flush=True)
-            with metrics_file.open("a", encoding="utf-8") as mf:
-                mf.write(json.dumps(dev_rec) + "\n")
-
-            if sel_wer < best_dev_wer:
+            is_new_best = sel_wer < best_dev_wer
+            if is_new_best:
                 best_dev_wer = sel_wer
-                torch.save(model.export_inference_state_dict(), os.path.join(args.out_dir, "best_inference.pt"))
-            torch.save(model.export_inference_state_dict(), os.path.join(args.out_dir, "last_inference.pt"))
 
-            # Save lossless full training-state checkpoint (weights + AdamW + LR step + RNG) for exact branching/resumption
-            resume_out = {
-                "weights": model.export_resume_weights(),
-                "optimizer": opt.state_dict(),
-                "epoch": epoch,
-                "opt_step": opt_step,
-                "jepa_active_steps": jepa_active_steps,
-                "best_dev_wer": best_dev_wer,
-                "total_opt_steps": total_opt_steps,
-                "warmup_steps": warmup_steps,
-                "aux_mode": args.aux_mode,
-                "jepa_predictor_mode": args.jepa_predictor_mode,
-                "rng_cpu": torch.get_rng_state(),
-                "rng_cuda": torch.cuda.get_rng_state().cpu() if torch.cuda.is_available() else None,
-            }
-            resume_tmp = os.path.join(args.out_dir, "resume_state.pt.tmp")
-            resume_dst = os.path.join(args.out_dir, "resume_state.pt")
-            torch.save(resume_out, resume_tmp)
-            os.replace(resume_tmp, resume_dst)
+            if dist_info.is_main:
+                layer_stats = model.layer_lora_norm_summary()
+                dev_rec = {
+                    "type": "dev_eval",
+                    "aux_mode": args.aux_mode,
+                    "jepa_predictor_mode": args.jepa_predictor_mode,
+                    "epoch": epoch,
+                    "step": opt_step,
+                    **layer_stats,
+                    **dev_res,
+                    **extra_dev,
+                }
+                print(json.dumps(dev_rec), flush=True)
+                with metrics_file.open("a", encoding="utf-8") as mf:
+                    mf.write(json.dumps(dev_rec) + "\n")
+
+                if is_new_best:
+                    torch.save(model.export_inference_state_dict(), os.path.join(args.out_dir, "best_inference.pt"))
+                torch.save(model.export_inference_state_dict(), os.path.join(args.out_dir, "last_inference.pt"))
+
+                # Save lossless full training-state checkpoint (weights + AdamW + LR step + RNG) for exact branching/resumption
+                resume_out = {
+                    "weights": model.export_resume_weights(),
+                    "optimizer": opt.state_dict(),
+                    "epoch": epoch,
+                    "opt_step": opt_step,
+                    "jepa_active_steps": jepa_active_steps,
+                    "best_dev_wer": best_dev_wer,
+                    "total_opt_steps": total_opt_steps,
+                    "warmup_steps": warmup_steps,
+                    "aux_mode": args.aux_mode,
+                    "jepa_predictor_mode": args.jepa_predictor_mode,
+                    "audio_preset": args.audio_preset,
+                    "world_size": dist_info.world_size,
+                    "rng_cpu": torch.get_rng_state(),
+                    "rng_cuda": torch.cuda.get_rng_state().cpu() if torch.cuda.is_available() else None,
+                }
+                resume_tmp = os.path.join(args.out_dir, "resume_state.pt.tmp")
+                resume_dst = os.path.join(args.out_dir, "resume_state.pt")
+                torch.save(resume_out, resume_tmp)
+                os.replace(resume_tmp, resume_dst)
+            dist_barrier(dist_info)
 
             if args.max_steps > 0 and opt_step >= args.max_steps:
                 break
@@ -975,46 +1128,73 @@ def main() -> None:
 
     stopped_early = (not args.eval_only) and args.stop_after_epoch > 0 and args.stop_after_epoch < args.epochs
     if (args.skip_final_test or stopped_early) and not args.eval_only:
-        print(
-            f"[P0-3-V2:{args.aux_mode}] Checkpoint ready at {os.path.join(args.out_dir, 'resume_state.pt')} "
-            f"(stopped_early={stopped_early}); skipping final test.",
-            flush=True,
-        )
+        if dist_info.is_main:
+            print(
+                f"[P0-3-V2:{args.aux_mode}] Checkpoint ready at {os.path.join(args.out_dir, 'resume_state.pt')} "
+                f"(stopped_early={stopped_early}); skipping final test.",
+                flush=True,
+            )
         return
 
     best_ckpt = os.path.join(args.out_dir, "best_inference.pt")
     if not args.eval_only and os.path.exists(best_ckpt):
         model.load_inference_state_dict(torch.load(best_ckpt, map_location=device))
+    dist_barrier(dist_info)
 
     eval_cap = 64 if args.max_steps > 0 else None
     summary: Dict[str, object] = {
         "aux_mode": args.aux_mode,
         "jepa_predictor_mode": args.jepa_predictor_mode,
+        "audio_preset": args.audio_preset,
+        "musan_split_mode": args.musan_split_mode,
+        "world_size": dist_info.world_size,
         "model_path": args.model_path,
         "splits": splits,
+        "train_manifests": train_manifests,
+        "unlab_splits": unlab_splits,
+        "unlab_manifests": unlab_manifests,
     }
     summary["test_clean"] = evaluate_asr_split(
-        model, test_clean_ds, batch_size=args.eval_batch_size, device=device, max_samples=eval_cap, num_workers=args.num_workers
+        model, test_clean_ds, batch_size=args.eval_batch_size, device=device, max_samples=eval_cap, num_workers=args.num_workers, dist_info=dist_info
     )
     summary["test_other"] = evaluate_asr_split(
-        model, test_other_ds, batch_size=args.eval_batch_size, device=device, max_samples=eval_cap, num_workers=args.num_workers
+        model, test_other_ds, batch_size=args.eval_batch_size, device=device, max_samples=eval_cap, num_workers=args.num_workers, dist_info=dist_info
     )
     summary["test_clean_snr5"] = evaluate_asr_split(
-        model, test_noisy5_ds, batch_size=args.eval_batch_size, device=device, max_samples=eval_cap, num_workers=args.num_workers
+        model, test_noisy5_ds, batch_size=args.eval_batch_size, device=device, max_samples=eval_cap, num_workers=args.num_workers, dist_info=dist_info
     )
     summary["test_clean_snr0"] = evaluate_asr_split(
-        model, test_noisy0_ds, batch_size=args.eval_batch_size, device=device, max_samples=eval_cap, num_workers=args.num_workers
+        model, test_noisy0_ds, batch_size=args.eval_batch_size, device=device, max_samples=eval_cap, num_workers=args.num_workers, dist_info=dist_info
     )
+    if args.extra_test_manifests.strip():
+        for spec in args.extra_test_manifests.split(","):
+            spec = spec.strip()
+            if "=" not in spec:
+                continue
+            ename, epath = spec.split("=", 1)
+            eitems = load_jsonl_manifest(epath.strip(), strip_text=False)
+            eds = P0ASRDataset(eitems, mvn=mvn, cfg=audio_cfg, p_noise=0.0, vocos_dir=vocos_dir_opt)
+            summary[ename.strip()] = evaluate_asr_split(
+                model, eds, batch_size=args.eval_batch_size, device=device, max_samples=eval_cap, num_workers=args.num_workers, dist_info=dist_info
+            )
     vb_res = evaluate_voicebench_openbookqa(
-        model, vb_root, mvn=mvn, audio_cfg=audio_cfg, device=device, max_samples=64 if args.max_steps > 0 else 455
+        model,
+        vb_root,
+        mvn=mvn,
+        audio_cfg=audio_cfg,
+        device=device,
+        max_samples=64 if args.max_steps > 0 else 455,
+        vocos_dir=vocos_dir_opt,
+        dist_info=dist_info,
     )
     if vb_res is not None:
         summary["voicebench"] = vb_res
 
-    summary_path = os.path.join(args.out_dir, "eval_summary.json")
-    with open(summary_path, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
-    print(f"[P0-3-V2:{args.aux_mode}] FINAL SUMMARY -> {summary_path}\n{json.dumps(summary, indent=2)}", flush=True)
+    if dist_info.is_main:
+        summary_path = os.path.join(args.out_dir, "eval_summary.json")
+        with open(summary_path, "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2)
+        print(f"[P0-3-V2:{args.aux_mode}] FINAL SUMMARY -> {summary_path}\n{json.dumps(summary, indent=2)}", flush=True)
 
 
 if __name__ == "__main__":

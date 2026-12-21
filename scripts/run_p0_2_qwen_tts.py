@@ -36,6 +36,15 @@ from jepa_duplex.data_p0_tts import (
     collate_p0_tts,
     fit_or_load_vocos_mvn,
     load_libritts_r_manifest,
+    load_libritts_r_splits,
+)
+from jepa_duplex.dist_utils import (
+    DistInfo,
+    allreduce_trainable_grads,
+    broadcast_trainable_and_ema,
+    cleanup_distributed,
+    dist_barrier,
+    init_distributed,
 )
 from jepa_duplex.qwen_p0_tts import QwenCodecFreeTTSModel, QwenTTSConfig
 
@@ -103,6 +112,20 @@ class WhisperEvaluator:
         return outs
 
 
+def compute_4gram_rep_rate(hyps: List[str]) -> float:
+    rep_utts = 0
+    valid = 0
+    for h in hyps:
+        words = normalize_english_text(h).split()
+        if len(words) < 4:
+            continue
+        valid += 1
+        ngrams = [tuple(words[i : i + 4]) for i in range(len(words) - 3)]
+        if len(set(ngrams)) < len(ngrams):
+            rep_utts += 1
+    return round(100.0 * rep_utts / max(1, valid), 2)
+
+
 @torch.no_grad()
 def evaluate_tts(
     model: QwenCodecFreeTTSModel,
@@ -114,6 +137,7 @@ def evaluate_tts(
     n_samples: int = 24,
     step_list: Tuple[int, ...] = (1, 2),
     cfg_scale: float = 1.0,
+    stop_threshold: float = 0.5,
     whisper_eval: Optional[WhisperEvaluator] = None,
 ) -> Dict[str, object]:
     model.eval()
@@ -123,6 +147,7 @@ def evaluate_tts(
 
     indices = list(range(min(n_samples, len(eval_ds))))
     pf = model.cfg.patch_frames
+    tick_sec = (pf * 256.0) / 24_000.0
     scale = 8.0 / float(pf)
     min_t = max(5, int(round(5 * scale)))
     if model.cfg.head_type == "vae":
@@ -140,10 +165,11 @@ def evaluate_tts(
     results: Dict[str, object] = {}
 
     for mode_key, ns, cs, smp_temp in eval_modes:
-        refs, wavs_np, jump_ratios, tick_ms, gen_ticks = [], [], [], [], []
+        refs, wavs_np, jump_ratios, tick_ms, gen_ticks, gt_secs, hit_max_flags = [], [], [], [], [], [], []
         for rank_i, idx in enumerate(indices):
             sample = eval_ds[idx]
             ref_mel = sample["ref_mel"].to(device)
+            gt_sec = float(sample["target_mel"].shape[0]) * tick_sec
             norm_t = str(sample["norm_text"])
             max_t = min(int(round(220 * scale)), max(int(round(35 * scale)), len(norm_t) * int(round(4 * scale))))
             mel_norm, st = model.synthesize_mel(
@@ -152,6 +178,7 @@ def evaluate_tts(
                 n_steps=ns,
                 max_ticks=max_t,
                 min_ticks=min_t,
+                stop_threshold=stop_threshold,
                 temp=smp_temp,
                 cfg_scale=cs,
                 ref_text=str(sample.get("ref_text", "")),
@@ -165,14 +192,27 @@ def evaluate_tts(
             jump_ratios.append(st["seam_jump_ratio"])
             tick_ms.append(st["median_tick_ms"])
             gen_ticks.append(st["gen_ticks"])
+            gt_secs.append(gt_sec)
+            hit_max_flags.append(1 if int(st["gen_ticks"]) >= max_t else 0)
 
             if rank_i < 6:
                 sf.write(os.path.join(out_wav_dir, f"sample{rank_i:02d}_{mode_key}_{sample['utt_id']}.wav"), wav_t, 24_000)
 
         hyps = whisper_eval.transcribe_batch(wavs_np) if whisper_eval is not None else []
         wer = round(compute_wer_list(refs, hyps) * 100.0, 2) if hyps and any(hyps) else -1.0
+        buckets: Dict[str, Dict[str, object]] = {}
+        if hyps and any(hyps):
+            for bname, lo_s, hi_s in (("0_5s", 0.0, 5.0), ("5_10s", 5.0, 10.0), ("10_20s", 10.0, 999.0)):
+                b_idx = [i for i, gs in enumerate(gt_secs) if lo_s <= gs < hi_s]
+                if b_idx:
+                    b_refs = [refs[i] for i in b_idx]
+                    b_hyps = [hyps[i] for i in b_idx]
+                    buckets[bname] = {"wer": round(compute_wer_list(b_refs, b_hyps) * 100.0, 2), "n": len(b_idx)}
         results[mode_key] = {
             "whisper_wer": wer,
+            "hit_max_ticks_rate": round(100.0 * sum(hit_max_flags) / max(1, len(hit_max_flags)), 2),
+            "rep_4gram_rate": compute_4gram_rep_rate(hyps) if hyps else 0.0,
+            "length_buckets": buckets,
             "mean_seam_jump_ratio": round(float(np.mean(jump_ratios)), 3),
             "median_tick_ms": round(float(np.median(tick_ms)), 2),
             "mean_gen_ticks": round(float(np.mean(gen_ticks)), 1),
@@ -189,11 +229,26 @@ def main() -> None:
         default="/home/pxieaf/home2/hf_cache/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775",
     )
     parser.add_argument("--data-root", type=str, default="/home/pxieaf/home2/jepa_duplex_data/libritts_r")
+    parser.add_argument(
+        "--train-splits",
+        type=str,
+        default="train-clean-100",
+        help="Comma-separated LibriTTS-R splits (use train-clean-100,train-clean-360,train-other-500 for full 585h)",
+    )
     parser.add_argument("--vocos-dir", type=str, default="/home/pxieaf/home2/jepa_duplex_data/vocos_24khz")
     parser.add_argument("--whisper-dir", type=str, default="/home/pxieaf/home2/hf_cache/hub/models--openai--whisper-large-v3/snapshots")
     parser.add_argument("--out-dir", type=str, required=True)
     parser.add_argument("--head-type", choices=["vae", "melle", "mlp_mf", "temporal_mf"], required=True)
-    parser.add_argument("--patch-frames", type=int, default=8, help="Time reduction factor r (2 for Mel-LLM/MELLE, 8 for MeanFlow)")
+    parser.add_argument("--patch-frames", type=int, default=8, help="Time reduction factor r (2 for Mel-LLM/MELLE, 4 for unified 43ms, 8 for 85ms)")
+    parser.add_argument("--lora-rank", type=int, default=64)
+    parser.add_argument("--lora-alpha", type=int, default=128)
+    parser.add_argument("--grad-checkpointing", action="store_true")
+    parser.add_argument("--sys-proj-type", choices=["auto", "mlp2", "prenet"], default="auto")
+    parser.add_argument("--use-g2p", action="store_true", help="Enable cached English G2P phoneme front-end (MELLE Sec 4.1)")
+    parser.add_argument("--stop-tail-ticks", type=int, default=1, help="Number of tail ticks marked 1.0 for stop_head (2-3 prevents AR overshoot)")
+    parser.add_argument("--stop-threshold", type=float, default=0.5)
+    parser.add_argument("--sched-samp-prob", type=float, default=0.0, help="Detached 1-pass scheduled sampling probability on AR Mel history")
+    parser.add_argument("--sched-samp-start-frac", type=float, default=0.15, help="Training progress fraction where scheduled sampling ramps in")
     parser.add_argument("--max-target-sec", type=float, default=14.0, help="Max target utterance seconds during training")
     parser.add_argument("--epochs", type=int, default=12)
     parser.add_argument("--max-steps", type=int, default=0)
@@ -245,31 +300,58 @@ def main() -> None:
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
+    dist_info = init_distributed()
+    try:
+        _run_tts_main(args, dist_info)
+    finally:
+        cleanup_distributed()
 
+
+def _run_tts_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
     set_seed(args.seed)
-    os.makedirs(args.out_dir, exist_ok=True)
-    with open(os.path.join(args.out_dir, "config.json"), "w", encoding="utf-8") as cf:
-        json.dump(vars(args), cf, indent=2)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if dist_info.is_main:
+        os.makedirs(args.out_dir, exist_ok=True)
+        with open(os.path.join(args.out_dir, "config.json"), "w", encoding="utf-8") as cf:
+            json.dump({**vars(args), "world_size": dist_info.world_size}, cf, indent=2)
+    dist_barrier(dist_info)
+    device = dist_info.device
 
-    train_items = load_libritts_r_manifest(args.data_root, "train-clean-100")
-    dev_items = load_libritts_r_manifest(args.data_root, "dev-clean")
-    test_items = load_libritts_r_manifest(args.data_root, "test-clean")
-    mvn_path = os.path.join(args.data_root, "mvn_libritts_r_vocos100.npz")
-    mvn = fit_or_load_vocos_mvn(mvn_path, train_items, args.vocos_dir)
+    splits = [s.strip() for s in args.train_splits.split(",") if s.strip()]
+    if dist_info.is_main:
+        train_items = load_libritts_r_splits(args.data_root, splits)
+        dev_items = load_libritts_r_manifest(args.data_root, "dev-clean")
+        test_items = load_libritts_r_manifest(args.data_root, "test-clean")
+        mvn_path = os.path.join(args.data_root, "mvn_libritts_r_vocos100.npz")
+        mvn = fit_or_load_vocos_mvn(mvn_path, train_items, args.vocos_dir)
+    dist_barrier(dist_info)
+    if not dist_info.is_main:
+        train_items = load_libritts_r_splits(args.data_root, splits)
+        dev_items = load_libritts_r_manifest(args.data_root, "dev-clean")
+        test_items = load_libritts_r_manifest(args.data_root, "test-clean")
+        mvn_path = os.path.join(args.data_root, "mvn_libritts_r_vocos100.npz")
+        mvn = fit_or_load_vocos_mvn(mvn_path, train_items, args.vocos_dir)
 
-    print(
-        f"[P0-2:{args.head_type}] train={len(train_items)} dev={len(dev_items)} test={len(test_items)} | "
-        f"mvn mean=[{mvn.mean.min():.2f},{mvn.mean.max():.2f}] std=[{mvn.std.min():.2f},{mvn.std.max():.2f}]",
-        flush=True,
-    )
+    if dist_info.is_main:
+        print(
+            f"[P0-2:{args.head_type}] world={dist_info.world_size} splits={splits} train={len(train_items)} "
+            f"dev={len(dev_items)} test={len(test_items)} | mvn mean=[{mvn.mean.min():.2f},{mvn.mean.max():.2f}] "
+            f"std=[{mvn.std.min():.2f},{mvn.std.max():.2f}]",
+            flush=True,
+        )
 
     horizons_tuple = tuple(int(x.strip()) for x in args.jepa_horizons.split(",") if x.strip())
     cfg = QwenTTSConfig(
         model_path=args.model_path,
         patch_frames=args.patch_frames,
         head_type=args.head_type,
+        lora_rank=args.lora_rank,
+        lora_alpha=args.lora_alpha,
         prompt_order=args.prompt_order,
+        sys_proj_type=args.sys_proj_type,
+        use_g2p=args.use_g2p,
+        stop_tail_ticks=args.stop_tail_ticks,
+        sched_samp_prob=args.sched_samp_prob,
+        grad_checkpointing=args.grad_checkpointing,
         prenet_layers=3 if args.head_type == "melle" else 2,
         prenet_dropout=args.prenet_dropout,
         melle_dropout=args.melle_dropout,
@@ -301,25 +383,32 @@ def main() -> None:
     model = QwenCodecFreeTTSModel(cfg).to(device)
     if args.init_asr_lora_ckpt:
         n_loaded = model.load_asr_lora_init(args.init_asr_lora_ckpt)
-        print(
-            f"[P0-2:{args.head_type}] Warm-started {n_loaded} Qwen LoRA tensors from ASR ckpt: {args.init_asr_lora_ckpt}",
-            flush=True,
-        )
-    vocos = VocosMelHelper(args.vocos_dir, device=device, patch_frames=args.patch_frames)
+        n_proj = getattr(model, "_last_asr_init_proj_tensors", 0)
+        if dist_info.is_main:
+            print(
+                f"[P0-2:{args.head_type}] Warm-started {n_loaded} tensors (proj_tensors={n_proj}) from ASR ckpt: {args.init_asr_lora_ckpt}",
+                flush=True,
+            )
+    broadcast_trainable_and_ema(model, dist_info)
+    set_seed(args.seed + 1000 + dist_info.rank)
+    vocos = VocosMelHelper(args.vocos_dir, device=device, patch_frames=args.patch_frames) if dist_info.is_main else None
 
     whisper_snap = None
-    if os.path.isdir(args.whisper_dir):
+    if dist_info.is_main and os.path.isdir(args.whisper_dir):
         snaps = sorted(Path(args.whisper_dir).iterdir())
         if snaps:
             whisper_snap = str(snaps[0])
-    whisper_eval = WhisperEvaluator(whisper_snap, device=device) if whisper_snap else None
+    whisper_eval = WhisperEvaluator(whisper_snap, device=device) if (dist_info.is_main and whisper_snap) else None
 
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(
-        f"[P0-2:{args.head_type}] pf={args.patch_frames} trainable={n_train/1e6:.2f}M on {device} "
-        f"| jepa={args.enable_jepa}({args.jepa_predictor_mode}, EMA=L0..L{model.jepa_layer-1}) | whisper={whisper_snap}",
-        flush=True,
-    )
+    if dist_info.is_main:
+        g2p_tag = model._g2p.backend if model._g2p is not None else "off"
+        print(
+            f"[P0-2:{args.head_type}] pf={args.patch_frames} r={args.lora_rank} g2p={g2p_tag} sys_proj={args.sys_proj_type} "
+            f"trainable={n_train/1e6:.2f}M on {device} (world={dist_info.world_size}) | "
+            f"jepa={args.enable_jepa}({args.jepa_predictor_mode}, EMA=L0..L{model.jepa_layer-1}) | whisper={whisper_snap}",
+            flush=True,
+        )
 
     max_train_ticks = max(60, int(round(args.max_target_sec * 24_000 / (256 * args.patch_frames))))
     max_eval_ticks = max(120, int(round(20.5 * 24_000 / (256 * args.patch_frames))))
@@ -357,11 +446,14 @@ def main() -> None:
         batch_size=args.batch_size,
         drop_last=True,
         seed=args.seed,
+        rank=dist_info.rank,
+        world_size=dist_info.world_size,
     )
     steps_per_epoch = max(1, len(sampler) // args.grad_accum)
     total_opt_steps = args.max_steps if args.max_steps > 0 else steps_per_epoch * args.epochs
     warmup_steps = max(50, int(0.05 * total_opt_steps))
 
+    all_trainable_params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(model.trainable_param_groups(lr_head=args.lr_head, lr_lora=args.lr_lora), betas=(0.9, 0.95))
 
     def lr_lambda(step_idx: int) -> float:
@@ -401,6 +493,12 @@ def main() -> None:
                 jepa_scale = 0.0
 
             kl_scale = min(1.0, float(opt_step) / float(max(1, args.melle_kl_warmup_steps)))
+            ss_prob_eff = 0.0
+            if args.sched_samp_prob > 0.0:
+                g_prog = float(opt_step) / float(max(1, total_opt_steps))
+                if g_prog >= args.sched_samp_start_frac:
+                    ramp = min(1.0, (g_prog - args.sched_samp_start_frac) / 0.25)
+                    ss_prob_eff = args.sched_samp_prob * ramp
             tgt_mel_d = batch["target_mel"].to(device, non_blocking=True)
             tgt_lens_d = batch["target_lens"].to(device, non_blocking=True)
             tgt_trunc_d = batch["target_truncated"].to(device, non_blocking=True)
@@ -417,6 +515,7 @@ def main() -> None:
                 ref_truncated=batch["ref_truncated"].to(device, non_blocking=True) if "ref_truncated" in batch else None,
                 jepa_weight_scale=jepa_scale,
                 kl_scale=kl_scale,
+                sched_samp_prob_eff=ss_prob_eff,
             )
             (out["loss_total"] / float(args.grad_accum)).backward()
 
@@ -449,20 +548,22 @@ def main() -> None:
             mc += 1
 
             if mc == args.grad_accum:
-                torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
+                allreduce_trainable_grads(all_trainable_params, dist_info)
+                torch.nn.utils.clip_grad_norm_(all_trainable_params, 1.0)
                 opt.step()
                 sched.step()
                 opt.zero_grad(set_to_none=True)
                 model.update_jepa_ema()
                 opt_step += 1
 
-                if opt_step == 1 or opt_step % 50 == 0 or opt_step == total_opt_steps:
+                if dist_info.is_main and (opt_step == 1 or opt_step % 50 == 0 or opt_step == total_opt_steps):
                     vram = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
                     rec = {
                         "type": "train",
                         "head_type": args.head_type,
                         "patch_frames": args.patch_frames,
                         "ar_input_mode": args.ar_input_mode,
+                        "sched_samp": round(ss_prob_eff, 3),
                         "enable_ctc": args.enable_ctc,
                         "enable_jepa": args.enable_jepa,
                         "jepa_predictor_mode": args.jepa_predictor_mode,
@@ -494,76 +595,89 @@ def main() -> None:
                 if args.max_steps > 0 and opt_step >= args.max_steps:
                     break
 
-        # Evaluate every 2 epochs (and epoch 1 / final epoch)
+        # Evaluate every 2 epochs (and epoch 1 / final epoch) on rank 0
         if epoch == 1 or epoch % 2 == 0 or epoch == args.epochs or (args.max_steps > 0 and opt_step >= args.max_steps):
-            wav_dir = os.path.join(args.out_dir, "samples", f"ep{epoch:02d}")
-            eval_res = evaluate_tts(
-                model,
-                dev_ds,
-                vocos,
-                mvn,
-                device,
-                out_wav_dir=wav_dir,
-                n_samples=min(8, args.eval_samples) if args.max_steps > 0 else args.eval_samples,
-                cfg_scale=args.eval_cfg_scale,
-                whisper_eval=whisper_eval,
-            )
-            rec = {
-                "type": "dev_eval",
-                "head_type": args.head_type,
-                "enable_jepa": args.enable_jepa,
-                "jepa_predictor_mode": args.jepa_predictor_mode,
-                "epoch": epoch,
-                "step": opt_step,
-                **eval_res,
-            }
-            print(json.dumps(rec), flush=True)
-            with metrics_file.open("a", encoding="utf-8") as mf:
-                mf.write(json.dumps(rec) + "\n")
+            if dist_info.is_main:
+                assert vocos is not None
+                wav_dir = os.path.join(args.out_dir, "samples", f"ep{epoch:02d}")
+                eval_res = evaluate_tts(
+                    model,
+                    dev_ds,
+                    vocos,
+                    mvn,
+                    device,
+                    out_wav_dir=wav_dir,
+                    n_samples=min(8, args.eval_samples) if args.max_steps > 0 else args.eval_samples,
+                    cfg_scale=args.eval_cfg_scale,
+                    stop_threshold=args.stop_threshold,
+                    whisper_eval=whisper_eval,
+                )
+                rec = {
+                    "type": "dev_eval",
+                    "head_type": args.head_type,
+                    "enable_jepa": args.enable_jepa,
+                    "jepa_predictor_mode": args.jepa_predictor_mode,
+                    "epoch": epoch,
+                    "step": opt_step,
+                    **eval_res,
+                }
+                print(json.dumps(rec), flush=True)
+                with metrics_file.open("a", encoding="utf-8") as mf:
+                    mf.write(json.dumps(rec) + "\n")
 
-            cand_wers = [
-                float(v["whisper_wer"])  # type: ignore[index]
-                for k_mode, v in eval_res.items()
-                if k_mode.startswith("steps_1") and float(v["whisper_wer"]) >= 0  # type: ignore[index]
-            ]
-            s1_wer = min(cand_wers) if cand_wers else -1.0
-            if s1_wer >= 0 and s1_wer < best_wer:
-                best_wer = s1_wer
-                torch.save(model.export_state_dict(), os.path.join(args.out_dir, "best_tts.pt"))
-        torch.save(model.export_state_dict(), os.path.join(args.out_dir, "last_tts.pt"))
+                cand_wers = [
+                    float(v["whisper_wer"])  # type: ignore[index]
+                    for k_mode, v in eval_res.items()
+                    if k_mode.startswith("steps_1") and float(v["whisper_wer"]) >= 0  # type: ignore[index]
+                ]
+                s1_wer = min(cand_wers) if cand_wers else -1.0
+                if s1_wer >= 0 and s1_wer < best_wer:
+                    best_wer = s1_wer
+                    torch.save(model.export_state_dict(), os.path.join(args.out_dir, "best_tts.pt"))
+        if dist_info.is_main:
+            torch.save(model.export_state_dict(), os.path.join(args.out_dir, "last_tts.pt"))
+        dist_barrier(dist_info)
 
         if args.max_steps > 0 and opt_step >= args.max_steps:
             break
 
-    # Final test-clean evaluation on best checkpoint
-    best_p = os.path.join(args.out_dir, "best_tts.pt")
-    if os.path.exists(best_p):
-        model.load_state_dict(torch.load(best_p, map_location=device), strict=False)
-    final_res = evaluate_tts(
-        model,
-        test_ds,
-        vocos,
-        mvn,
-        device,
-        out_wav_dir=os.path.join(args.out_dir, "samples", "test_final"),
-        n_samples=min(12, args.eval_samples) if args.max_steps > 0 else 50,
-        step_list=(1, 2, 8),
-        cfg_scale=args.eval_cfg_scale,
-        whisper_eval=whisper_eval,
-    )
-    summary_path = os.path.join(args.out_dir, "eval_summary.json")
-    with open(summary_path, "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                "head_type": args.head_type,
-                "enable_jepa": args.enable_jepa,
-                "jepa_predictor_mode": args.jepa_predictor_mode,
-                "test_clean": final_res,
-            },
-            f,
-            indent=2,
+    # Final test-clean evaluation on best checkpoint (rank 0)
+    if dist_info.is_main:
+        assert vocos is not None
+        best_p = os.path.join(args.out_dir, "best_tts.pt")
+        if os.path.exists(best_p):
+            model.load_state_dict(torch.load(best_p, map_location=device), strict=False)
+        final_res = evaluate_tts(
+            model,
+            test_ds,
+            vocos,
+            mvn,
+            device,
+            out_wav_dir=os.path.join(args.out_dir, "samples", "test_final"),
+            n_samples=min(12, args.eval_samples) if args.max_steps > 0 else max(50, args.eval_samples),
+            step_list=(1, 2, 8),
+            cfg_scale=args.eval_cfg_scale,
+            stop_threshold=args.stop_threshold,
+            whisper_eval=whisper_eval,
         )
-    print(f"[P0-2:{args.head_type}] FINAL SUMMARY -> {summary_path}\n{json.dumps(final_res, indent=2)}", flush=True)
+        summary_path = os.path.join(args.out_dir, "eval_summary.json")
+        with open(summary_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "head_type": args.head_type,
+                    "train_splits": splits,
+                    "patch_frames": args.patch_frames,
+                    "use_g2p": args.use_g2p,
+                    "enable_jepa": args.enable_jepa,
+                    "jepa_predictor_mode": args.jepa_predictor_mode,
+                    "world_size": dist_info.world_size,
+                    "test_clean": final_res,
+                },
+                f,
+                indent=2,
+            )
+        print(f"[P0-2:{args.head_type}] FINAL SUMMARY -> {summary_path}\n{json.dumps(final_res, indent=2)}", flush=True)
+    dist_barrier(dist_info)
 
 
 if __name__ == "__main__":

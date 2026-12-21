@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import glob
 import io
+import json
 import math
 import os
 import random
@@ -22,6 +23,7 @@ from torch.utils.data import Dataset, Sampler
 
 from .causal_mel import CausalMelExtractorNumPy, PerBinMVN
 from .config import AudioConfig
+from .dist_utils import shard_batches_for_rank
 
 
 def normalize_english_text(text: str) -> str:
@@ -81,6 +83,100 @@ class UtteranceItem:
     text: str
     utt_id: str
     byte_size: int = 0
+    start_sec: float = 0.0
+    dur_sec: float = 0.0  # <= 0.0 reads the entire file; > 0.0 uses O(1) seek crop
+
+    @property
+    def sort_length(self) -> int:
+        if self.dur_sec > 0.0:
+            return int(round(self.dur_sec * 32_000))
+        return self.byte_size
+
+
+def read_utterance_waveform(item: UtteranceItem) -> Tuple[np.ndarray, int]:
+    """Read full utterance or zero-copy `(start_sec, dur_sec)` seek slice from disk."""
+    if item.dur_sec <= 0.0 and item.start_sec <= 0.0:
+        try:
+            wav, sr = sf.read(item.audio_path, dtype="float32")
+            return wav, int(sr)
+        except Exception:
+            import torchaudio
+
+            t_wav, sr = torchaudio.load(item.audio_path)
+            return t_wav.mean(dim=0).numpy().astype(np.float32), int(sr)
+
+    try:
+        with sf.SoundFile(item.audio_path, "r") as f:
+            sr = int(f.samplerate)
+            total_frames = int(f.frames)
+            start_frame = max(0, min(total_frames, int(round(item.start_sec * sr))))
+            if item.dur_sec > 0.0:
+                n_frames = max(1, min(total_frames - start_frame, int(round(item.dur_sec * sr))))
+            else:
+                n_frames = max(1, total_frames - start_frame)
+            if n_frames <= 0 or start_frame >= total_frames:
+                return np.zeros(max(1, sr // 2), dtype=np.float32), sr
+            f.seek(start_frame)
+            wav = f.read(n_frames, dtype="float32")
+            return wav, sr
+    except Exception:
+        import torchaudio
+
+        info = torchaudio.info(item.audio_path)
+        sr = int(info.sample_rate)
+        start_frame = max(0, int(round(item.start_sec * sr)))
+        num_frames = int(round(item.dur_sec * sr)) if item.dur_sec > 0.0 else -1
+        t_wav, sr = torchaudio.load(item.audio_path, frame_offset=start_frame, num_frames=num_frames)
+        return t_wav.mean(dim=0).numpy().astype(np.float32), int(sr)
+
+
+def load_jsonl_manifest(manifest_path: str, strip_text: bool = False) -> List[UtteranceItem]:
+    """Load generic JSONL manifest `{audio_path, text, utt_id, start_sec?, dur_sec?, byte_size?}`."""
+    p = Path(manifest_path)
+    if not p.exists():
+        raise FileNotFoundError(f"JSONL manifest not found: {p}")
+    base_dir = p.parent
+    items: List[UtteranceItem] = []
+    with p.open("r", encoding="utf-8") as f:
+        for idx, line in enumerate(f):
+            line = line.strip()
+            if not line:
+                continue
+            d = json.loads(line)
+            apath = str(d["audio_path"])
+            if not os.path.isabs(apath):
+                apath = str((base_dir / apath).resolve())
+            raw_txt = "" if strip_text else normalize_english_text(str(d.get("text", "")))
+            uid = str(d.get("utt_id", f"{p.stem}_{idx:08d}"))
+            st_s = float(d.get("start_sec", 0.0))
+            dur_s = float(d.get("dur_sec", 0.0))
+            bsize = int(d.get("byte_size", 0))
+            if bsize <= 0 and dur_s > 0.0:
+                bsize = int(round(dur_s * 32_000))
+            elif bsize <= 0 and os.path.exists(apath):
+                bsize = os.path.getsize(apath)
+            items.append(
+                UtteranceItem(
+                    audio_path=apath,
+                    text=raw_txt,
+                    utt_id=uid,
+                    byte_size=bsize,
+                    start_sec=st_s,
+                    dur_sec=dur_s,
+                )
+            )
+    if not items:
+        raise RuntimeError(f"Loaded 0 items from JSONL manifest: {p}")
+    return items
+
+
+def load_jsonl_manifests(manifest_paths: List[str], strip_text: bool = False) -> List[UtteranceItem]:
+    all_items: List[UtteranceItem] = []
+    for mp in manifest_paths:
+        mp = mp.strip()
+        if mp:
+            all_items.extend(load_jsonl_manifest(mp, strip_text=strip_text))
+    return all_items
 
 
 def load_librispeech_manifest(librispeech_root: str, split: str) -> List[UtteranceItem]:
@@ -136,21 +232,33 @@ class LengthBucketBatchSampler(Sampler[List[int]]):
         drop_last: bool = True,
         mega_bucket_mult: int = 32,
         seed: int = 42,
+        rank: int = 0,
+        world_size: int = 1,
     ):
         self.lengths = lengths
         self.batch_size = batch_size
         self.drop_last = drop_last
         self.mega_bucket_size = max(batch_size * mega_bucket_mult, batch_size)
         self.seed = seed
+        self.rank = int(rank)
+        self.world_size = max(1, int(world_size))
         self.epoch = 0
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = epoch
 
-    def __len__(self) -> int:
+    def _total_batches(self) -> int:
         if self.drop_last:
             return len(self.lengths) // self.batch_size
         return (len(self.lengths) + self.batch_size - 1) // self.batch_size
+
+    def __len__(self) -> int:
+        tot = self._total_batches()
+        if self.world_size <= 1:
+            return tot
+        if self.drop_last and tot >= self.world_size:
+            return tot // self.world_size
+        return (tot + self.world_size - 1) // self.world_size
 
     def __iter__(self) -> Iterator[List[int]]:
         rng = random.Random(self.seed + self.epoch)
@@ -166,7 +274,7 @@ class LengthBucketBatchSampler(Sampler[List[int]]):
                 if len(b) == self.batch_size or not self.drop_last:
                     batches.append(b)
         rng.shuffle(batches)
-        yield from batches
+        yield from shard_batches_for_rank(batches, self.rank, self.world_size, drop_last=self.drop_last)
 
 
 class MusanNoisePool:
@@ -176,8 +284,16 @@ class MusanNoisePool:
     of decoding multi-minute WAV files, giving ~10x faster CPU DataLoader throughput.
     """
 
-    def __init__(self, musan_root: Optional[str], target_sr: int = 24_000):
+    def __init__(
+        self,
+        musan_root: Optional[str],
+        target_sr: int = 24_000,
+        split: str = "all",
+        eval_frac: float = 0.15,
+        split_seed: int = 2026,
+    ):
         self.target_sr = target_sr
+        self.split = split
         self.files: List[str] = []
         if musan_root is None:
             return
@@ -187,7 +303,20 @@ class MusanNoisePool:
         for sub in ("noise", "music"):
             sub_dir = root / sub
             if sub_dir.is_dir():
-                self.files.extend(sorted(str(p) for p in sub_dir.rglob("*.wav")))
+                sub_files = sorted(str(p) for p in sub_dir.rglob("*.wav"))
+                if split == "all" or len(sub_files) < 2:
+                    self.files.extend(sub_files)
+                else:
+                    order = list(range(len(sub_files)))
+                    random.Random(f"{split_seed}_{sub}").shuffle(order)
+                    n_eval = max(1, int(round(len(sub_files) * eval_frac)))
+                    eval_set = {order[i] for i in range(n_eval)}
+                    if split == "eval":
+                        self.files.extend(sub_files[i] for i in sorted(eval_set))
+                    elif split == "train":
+                        self.files.extend(sub_files[i] for i in range(len(sub_files)) if i not in eval_set)
+                    else:
+                        raise ValueError(f"Unsupported MusanNoisePool split '{split}' (expected all|train|eval)")
 
     def __len__(self) -> int:
         return len(self.files)
@@ -243,22 +372,48 @@ def fit_or_load_librispeech_mvn(
     num_samples: int = 512,
     seed: int = 42,
     min_std: float = 0.5,
+    vocos_dir: Optional[str] = None,
 ) -> PerBinMVN:
-    """Compute or reload shared global 80-bin MVN stats (with safe std floor)."""
+    """Compute or reload shared global Per-Bin MVN stats (supporting both CausalMel and VocosMel)."""
     if os.path.exists(mvn_path):
-        return stabilize_mvn(PerBinMVN.load(mvn_path), min_std=min_std)
+        loaded = PerBinMVN.load(mvn_path)
+        if loaded.mean.shape[0] == cfg.n_mels:
+            return stabilize_mvn(loaded, min_std=min_std)
+
+    if cfg.use_vocos_extractor and vocos_dir:
+        from .data_p0_tts import VocosMelHelper
+
+        os.makedirs(os.path.dirname(os.path.abspath(mvn_path)), exist_ok=True)
+        rng = random.Random(seed)
+        chosen = items if len(items) <= num_samples else rng.sample(items, num_samples)
+        helper = VocosMelHelper(vocos_dir, device=torch.device("cpu"), patch_frames=cfg.patch_frames)
+        max_t = max(120, int(round(20.0 * cfg.tick_hz)))
+        chunks: List[np.ndarray] = []
+        for item in chosen:
+            wav, sr = read_utterance_waveform(item)
+            wav = resample_to_24k(wav, sr, cfg.sample_rate)
+            patches = helper.wav_to_patches(wav, max_ticks=max_t)
+            chunks.append(patches.reshape(-1, cfg.n_mels).astype(np.float64))
+        stacked = np.concatenate(chunks, axis=0)
+        mvn = PerBinMVN(
+            mean=stacked.mean(axis=0).astype(np.float32),
+            std=np.maximum(stacked.std(axis=0), min_std).astype(np.float32),
+        )
+        mvn.save(mvn_path)
+        return mvn
 
     os.makedirs(os.path.dirname(os.path.abspath(mvn_path)), exist_ok=True)
     rng = random.Random(seed)
     chosen = items if len(items) <= num_samples else rng.sample(items, num_samples)
     ext = CausalMelExtractorNumPy(cfg)
+    max_t = max(120, int(round(20.0 * cfg.tick_hz)))
 
     mels: List[np.ndarray] = []
     masks: List[np.ndarray] = []
     for item in chosen:
-        wav, sr = sf.read(item.audio_path, dtype="float32")
+        wav, sr = read_utterance_waveform(item)
         wav = resample_to_24k(wav, sr, cfg.sample_rate)
-        wav = pad_or_trim_to_ticks(wav, cfg, max_ticks=250)
+        wav = pad_or_trim_to_ticks(wav, cfg, max_ticks=max_t)
         mel = ext.extract_patches(wav, normalize=False)
         vad = compute_tick_vad(wav, cfg)
         mels.append(mel)
@@ -270,7 +425,7 @@ def fit_or_load_librispeech_mvn(
 
 
 class P0ASRDataset(Dataset):
-    """LibriSpeech dataset yielding paired (noisy_mic_mel, clean_user_mel, clean_vad, text)."""
+    """ASR / Unlabeled-Audio dataset yielding paired (noisy_mic_mel, clean_user_mel, clean_vad, text)."""
 
     def __init__(
         self,
@@ -281,21 +436,26 @@ class P0ASRDataset(Dataset):
         p_noise: float = 0.0,
         snr_range: Tuple[float, float] = (0.0, 20.0),
         fixed_eval_snr_db: Optional[float] = None,
-        max_ticks: int = 250,
+        max_ticks: Optional[int] = None,
+        max_audio_sec: float = 20.0,
         mel_clip: float = 5.0,
         eval_seed: int = 1234,
         train_seed: int = 42,
         audio_mask_ratio: float = 0.0,
         audio_mask_max_span: int = 3,
+        vocos_dir: Optional[str] = None,
     ):
         self.items = items
         self.cfg = cfg
-        self.ext = CausalMelExtractorNumPy(cfg, mvn=stabilize_mvn(mvn))
+        self.mvn = stabilize_mvn(mvn, min_std=0.25 if cfg.use_vocos_extractor else 0.5)
+        self.ext = CausalMelExtractorNumPy(cfg, mvn=self.mvn)
+        self.vocos_dir = vocos_dir if (cfg.use_vocos_extractor and vocos_dir) else None
+        self._vocos_helper = None
         self.noise_pool = noise_pool
         self.p_noise = p_noise
         self.snr_range = snr_range
         self.fixed_eval_snr_db = fixed_eval_snr_db
-        self.max_ticks = max_ticks
+        self.max_ticks = int(max_ticks) if max_ticks is not None else max(64, int(round(max_audio_sec * cfg.tick_hz)))
         self.mel_clip = mel_clip
         self.eval_seed = eval_seed
         self.train_seed = int(train_seed)
@@ -306,23 +466,43 @@ class P0ASRDataset(Dataset):
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
 
+    def _get_vocos_helper(self):
+        if self._vocos_helper is None:
+            from .data_p0_tts import VocosMelHelper
+
+            assert self.vocos_dir is not None
+            self._vocos_helper = VocosMelHelper(
+                self.vocos_dir, device=torch.device("cpu"), patch_frames=self.cfg.patch_frames
+            )
+        return self._vocos_helper
+
     def _extract_clipped(self, wav: np.ndarray) -> np.ndarray:
-        mel = self.ext.extract_patches(wav, normalize=True)
+        if self.vocos_dir is not None:
+            raw = self._get_vocos_helper().wav_to_patches(wav, max_ticks=self.max_ticks)
+            mel = self.mvn.normalize(raw)
+        else:
+            mel = self.ext.extract_patches(wav, normalize=True)
         if self.mel_clip > 0:
             mel = np.clip(mel, -self.mel_clip, self.mel_clip)
-        return mel
+        return mel.astype(np.float32)
 
     def __len__(self) -> int:
         return len(self.items)
 
     def __getitem__(self, idx: int) -> Dict[str, object]:
         item = self.items[idx]
-        wav, sr = sf.read(item.audio_path, dtype="float32")
+        wav, sr = read_utterance_waveform(item)
         clean_wav = resample_to_24k(wav, sr, self.cfg.sample_rate)
         clean_wav = pad_or_trim_to_ticks(clean_wav, self.cfg, max_ticks=self.max_ticks)
 
         vad_ticks = compute_tick_vad(clean_wav, self.cfg)
         clean_mel = self._extract_clipped(clean_wav)
+        if vad_ticks.shape[0] != clean_mel.shape[0]:
+            k_m = clean_mel.shape[0]
+            if vad_ticks.shape[0] > k_m:
+                vad_ticks = vad_ticks[:k_m]
+            else:
+                vad_ticks = np.pad(vad_ticks, (0, k_m - vad_ticks.shape[0]), mode="edge")
         is_noisy = False
 
         if self.fixed_eval_snr_db is not None and self.noise_pool is not None:
@@ -419,6 +599,7 @@ def load_voicebench_subset(
     cfg: AudioConfig = AudioConfig(),
     max_items: Optional[int] = None,
     mel_clip: float = 5.0,
+    vocos_dir: Optional[str] = None,
 ) -> List[Dict[str, object]]:
     """Load VoiceBench Spoken QA parquet subset (e.g. `openbookqa`, `sd-qa`)."""
     parquet_files = sorted(glob.glob(os.path.join(voicebench_dir, subset, "*.parquet")))
@@ -429,7 +610,16 @@ def load_voicebench_subset(
     except ImportError:
         return []
 
-    ext = CausalMelExtractorNumPy(cfg, mvn=stabilize_mvn(mvn))
+    use_vocos = bool(cfg.use_vocos_extractor and vocos_dir)
+    mvn_s = stabilize_mvn(mvn, min_std=0.25 if use_vocos else 0.5)
+    ext = CausalMelExtractorNumPy(cfg, mvn=mvn_s)
+    vocos_helper = None
+    if use_vocos and vocos_dir:
+        from .data_p0_tts import VocosMelHelper
+
+        vocos_helper = VocosMelHelper(vocos_dir, device=torch.device("cpu"), patch_frames=cfg.patch_frames)
+    max_t = max(200, int(round(32.0 * cfg.tick_hz)))
+
     rows: List[Dict[str, object]] = []
     for pf in parquet_files:
         table = pq.read_table(pf)
@@ -440,8 +630,12 @@ def load_voicebench_subset(
                 continue
             wav, sr = sf.read(io.BytesIO(audio_obj["bytes"]), dtype="float32")
             wav = resample_to_24k(wav, sr, cfg.sample_rate)
-            wav = pad_or_trim_to_ticks(wav, cfg, max_ticks=400)
-            mel = np.clip(ext.extract_patches(wav, normalize=True), -mel_clip, mel_clip)
+            wav = pad_or_trim_to_ticks(wav, cfg, max_ticks=max_t)
+            if vocos_helper is not None:
+                raw_m = vocos_helper.wav_to_patches(wav, max_ticks=max_t)
+                mel = np.clip(mvn_s.normalize(raw_m), -mel_clip, mel_clip).astype(np.float32)
+            else:
+                mel = np.clip(ext.extract_patches(wav, normalize=True), -mel_clip, mel_clip)
             rows.append(
                 {
                     "user_mel": torch.from_numpy(mel),

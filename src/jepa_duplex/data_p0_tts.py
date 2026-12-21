@@ -83,6 +83,18 @@ def load_libritts_r_manifest(root_dir: str, split: str) -> List[LibriTTSRItem]:
     return items
 
 
+def load_libritts_r_splits(root_dir: str, splits: List[str]) -> List[LibriTTSRItem]:
+    """Concatenate one or more LibriTTS-R splits (e.g. `train-clean-100,train-clean-360,train-other-500` = 585h)."""
+    all_items: List[LibriTTSRItem] = []
+    for sp in splits:
+        sp = sp.strip()
+        if sp:
+            all_items.extend(load_libritts_r_manifest(root_dir, sp))
+    if not all_items:
+        raise RuntimeError(f"Loaded 0 LibriTTS-R items for splits={splits} under {root_dir}")
+    return all_items
+
+
 class VocosMelHelper:
     """Exact 24 kHz 100-bin Log-Mel extractor & waveform decoder matching charactr/vocos-mel-24khz."""
 
