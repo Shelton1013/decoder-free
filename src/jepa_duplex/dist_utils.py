@@ -32,13 +32,47 @@ class DistInfo:
         return self.rank == 0
 
 
+def _nvml_healthy() -> bool:
+    """Return False only if Linux `libnvidia-ml.so.1` fails `nvmlInit_v2()` (e.g. un-rebooted driver upgrade)."""
+    if os.name != "posix":
+        return True
+    try:
+        import ctypes
+
+        nvml = ctypes.CDLL("libnvidia-ml.so.1")
+        rc = int(nvml.nvmlInit_v2())
+        return rc == 0
+    except OSError:
+        return True
+    except Exception:
+        return True
+
+
 def init_distributed() -> DistInfo:
-    """Initialize NCCL/Gloo process group when launched via `torchrun`, else single-process."""
+    """Initialize NCCL/Gloo process group when launched via `torchrun`, else single-process.
+
+    Defaults to `nccl` on CUDA; automatically falls back to CPU-staged `gloo` (while keeping
+    models on CUDA) if `DIST_BACKEND=gloo` or if host NVML reports a driver/library mismatch.
+    """
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     if world_size > 1 and not dist.is_initialized():
-        backend = "nccl" if torch.cuda.is_available() else "gloo"
+        req_backend = os.environ.get("DIST_BACKEND", "").strip().lower()
+        if req_backend in ("nccl", "gloo"):
+            backend = req_backend
+        elif torch.cuda.is_available():
+            if _nvml_healthy():
+                backend = "nccl"
+            else:
+                backend = "gloo"
+                if rank == 0:
+                    print(
+                        "[DIST-WARN] Host NVML driver/library mismatch detected; auto-falling back from NCCL to Gloo-on-CUDA.",
+                        flush=True,
+                    )
+        else:
+            backend = "gloo"
         if torch.cuda.is_available():
             torch.cuda.set_device(local_rank)
         dist.init_process_group(
@@ -76,9 +110,16 @@ def broadcast_trainable_and_ema(model: torch.nn.Module, info: DistInfo) -> None:
     """Ensure rank-0 trainable parameters and shadow EMA weights match bit-for-bit across ranks."""
     if not info.distributed:
         return
+    use_cpu_stage = dist.get_backend() != "nccl"
     for name, p in model.named_parameters():
         if p.requires_grad or name.startswith("ema_"):
-            dist.broadcast(p.data, src=0)
+            if use_cpu_stage and p.is_cuda:
+                tmp = p.data.detach().cpu()
+                dist.broadcast(tmp, src=0)
+                if not info.is_main:
+                    p.data.copy_(tmp.to(device=p.device, dtype=p.dtype))
+            else:
+                dist.broadcast(p.data, src=0)
 
 
 @torch.no_grad()
@@ -109,7 +150,12 @@ def allreduce_trainable_grads(
         if not chunk_grads:
             return
         flat = torch.cat(chunk_grads, dim=0)
-        dist.all_reduce(flat, op=dist.ReduceOp.SUM)
+        if dist.get_backend() != "nccl" and flat.is_cuda:
+            flat_cpu = flat.cpu()
+            dist.all_reduce(flat_cpu, op=dist.ReduceOp.SUM)
+            flat = flat_cpu.to(device=flat.device)
+        else:
+            dist.all_reduce(flat, op=dist.ReduceOp.SUM)
         flat.mul_(1.0 / float(info.world_size))
         offset = 0
         for p_item in chunk_params:
