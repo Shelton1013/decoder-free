@@ -33,7 +33,16 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 
-_FORBIDDEN_SUBSTRINGS = ("audio_tower", "audio_embed", "visual", "vision_tower", "talker", "code2wav", "token2wav")
+_FORBIDDEN_SUBSTRINGS = (
+    "audio_tower",
+    "audio_embed",
+    "multi_modal_projector",
+    "visual",
+    "vision_tower",
+    "talker",
+    "code2wav",
+    "token2wav",
+)
 
 _TOKENIZER_FILES = (
     "tokenizer.json",
@@ -58,8 +67,9 @@ def _convert_omni_config(raw_cfg: Dict[str, object]) -> Dict[str, object]:
         raise ValueError(f"Expected Qwen-Omni config with `thinker_config.text_config`, got keys: {list(raw_cfg.keys())[:15]}")
 
     orig_mtype = str(text_cfg.get("model_type", "")).lower()
+    top_mtype = str(raw_cfg.get("model_type", "")).lower()
     has_moe = int(text_cfg.get("num_experts", 0) or 0) > 1 or "moe" in orig_mtype
-    if has_moe or "qwen3_omni" in str(raw_cfg.get("model_type", "")).lower():
+    if has_moe or "qwen3" in top_mtype or "qwen3" in orig_mtype:
         if has_moe:
             text_cfg["model_type"] = "qwen3_moe"
             text_cfg["architectures"] = ["Qwen3MoeForCausalLM"]
@@ -97,6 +107,7 @@ def _remap_key(k: str) -> str | None:
         ("thinker.lm_head.", "lm_head."),
         ("language_model.model.", "model."),
         ("language_model.lm_head.", "lm_head."),
+        ("model.language_model.", "model."),
     ):
         if k.startswith(prefix):
             return target + k[len(prefix) :]
