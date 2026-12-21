@@ -153,11 +153,19 @@ python3 scripts/build_large_scale_manifests.py \
 
 ---
 
-## 二、大规模双线并行实验运行指令（`torchrun` 多卡版）
+## 二、大规模双线并行实验运行指令（一键脚本 & `torchrun` 明细）
 
-> **卡数与批大小换算说明**：以下指令默认按单机 **8 张 GPU**（`--nproc_per_node=8, --batch-size 8, --grad-accum 2`，全局有效批大小 `8 × 8 × 2 = 128`）编写。
-> - 若为 **4 张 GPU**（单线分 4 卡并行）：改为 `--nproc_per_node=4 --batch-size 8 --grad-accum 4`（保持全局批大小 `128` 不变）；并用 `CUDA_VISIBLE_DEVICES=0,1,2,3` 跑主线 A、`CUDA_VISIBLE_DEVICES=4,5,6,7` 同时跑主线 B（注意两条 `torchrun` 指定不同 `--master_port`，如 `29501` 与 `29502`）。
-> - 若单卡显存为 80 GB（A100/H100/H800），可将 `--batch-size 16 --grad-accum 1` 提速，或将底座直接替换为 `${MODEL_ROOT}/Qwen2.5-7B-Instruct`。
+为了避免手动拼长命令，`scripts/` 目录下已为你封装好 **三支按实验编号命名的 4×H200 一键启动脚本**（底层分别调用 `scripts/run_p0_3_qwen_jepa.py` 与 `scripts/run_p0_2_qwen_tts.py`，默认参数已按 **4 × H200 [50% 共享显存安全线] + `Qwen2.5-Omni-7B-Thinker-NoEncoder`** 配好）：
+
+| 实验代号 | `scripts/` 一键启动脚本 | 底层 Python 入口 | 一行启动示例（支持 `GPUS=0,1,2,3` 选卡与 `STAGE=...` 单跑某步） |
+| :--- | :--- | :--- | :--- |
+| **主线 A1 ★**<br>(`100h` 标注 + `5,193h` 无标注) | **`scripts/exp_a1_100h_ll5k.sh`** | `scripts/run_p0_3_qwen_jepa.py` | `GPUS=0,1,2,3 DATA_ROOT=/data/jepa_duplex_data MODEL_ROOT=/data/models bash scripts/exp_a1_100h_ll5k.sh` |
+| **主线 A2**<br>(`960h` 标注 + `5,193h` 无标注) | **`scripts/exp_a2_960h_ll5k.sh`** | `scripts/run_p0_3_qwen_jepa.py` | `GPUS=0,1,2,3 DATA_ROOT=/data/jepa_duplex_data MODEL_ROOT=/data/models bash scripts/exp_a2_960h_ll5k.sh` |
+| **主线 B ★**<br>(`960h T0` → `585h` 抗漂移 TTS) | **`scripts/exp_b_tts585h.sh`** | `scripts/run_p0_2_qwen_tts.py`<br>+ `eval_p0_2_diagnostics.py` | `GPUS=0,1,2,3 DATA_ROOT=/data/jepa_duplex_data MODEL_ROOT=/data/models bash scripts/exp_b_tts585h.sh` |
+
+---
+
+> **以下为上述三支脚本展开后的底层 `torchrun` 明细命令**（默认按单机 8 卡展示；4 卡 H200 直接运行上表三支 `.sh` 脚本即可自动换算最佳 `batch_size` 与 `grad_accum`）：
 
 通用环境变量设置：
 
@@ -415,7 +423,11 @@ PYTHONPATH=src python3 scripts/eval_p0_2_diagnostics.py \
 │   ├── qwen_p0_asr.py                   # Encoder-Free Speech-LLM + 有监督/无标注纯音频 Clean-Target JEPA
 │   └── qwen_p0_tts.py                   # MELLE / Temporal-MeanFlow TTS + 统一热启动 + G2P + Scheduled Sampling + JEPA
 ├── scripts/
-│   ├── download_models.py               # 一键预下载 Qwen 底座、Vocos-24kHz、Whisper-large-v3 与 VoiceBench
+│   ├── exp_a1_100h_ll5k.sh              # ★ 主线 A1 (100h+5,193h) 4xH200 一键实验脚本 (自动串跑 s1 -> base -> jepa)
+│   ├── exp_a2_960h_ll5k.sh              # ★ 主线 A2 (960h+5,193h) 4xH200 一键实验脚本 (自动串跑 s1 -> base -> jepa)
+│   ├── exp_b_tts585h.sh                 # ★ 主线 B (960h T0 -> 585h TTS) 4xH200 一键实验脚本 (自动串跑 t0 -> t2 -> t3 -> diag)
+│   ├── extract_omni_backbone.py         # 物理剥离 Qwen3-Omni / Qwen2.5-Omni 编码器与 Talker 导出纯 Thinker 主干
+│   ├── download_models.py               # 一键预下载 Qwen-Omni 底座(含自动剥离)、Vocos-24kHz、Whisper-large-v3 与 VoiceBench
 │   ├── download_large_scale_datasets.sh # 一键多进程断点续传下载全套数据集并生成 Libri-Light 切片清单
 │   ├── build_large_scale_manifests.py   # Libri-Light (含官方 VAD JSON) 与 GigaSpeech 零拷贝 JSONL 生成器
 │   ├── run_p0_3_qwen_jepa.py            # 主线 A 多卡分布式训练与全集自动化评测入口
