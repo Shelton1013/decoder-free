@@ -471,7 +471,7 @@ def _run_tts_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
     metrics_file = Path(args.out_dir) / "metrics.jsonl"
 
     opt_step = 0
-    best_wer = 999.0
+    best_wer = float("inf")
     t_start = time.perf_counter()
 
     for epoch in range(1, args.epochs + 1):
@@ -636,9 +636,11 @@ def _run_tts_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
                     if k_mode.startswith("steps_1") and float(v["whisper_wer"]) >= 0  # type: ignore[index]
                 ]
                 s1_wer = min(cand_wers) if cand_wers else -1.0
-                if s1_wer >= 0 and s1_wer < best_wer:
-                    best_wer = s1_wer
-                    torch.save(model.export_state_dict(), os.path.join(args.out_dir, "best_tts.pt"))
+                best_tts_p = os.path.join(args.out_dir, "best_tts.pt")
+                if (s1_wer >= 0 and s1_wer < best_wer) or (not os.path.exists(best_tts_p)):
+                    if s1_wer >= 0 and s1_wer < best_wer:
+                        best_wer = s1_wer
+                    torch.save(model.export_state_dict(), best_tts_p)
         if dist_info.is_main:
             torch.save(model.export_state_dict(), os.path.join(args.out_dir, "last_tts.pt"))
         dist_barrier(dist_info)

@@ -698,7 +698,7 @@ def _run_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
             return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
 
         sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
-        best_dev_wer = 999.0
+        best_dev_wer = float("inf")
         opt_step = 0
         jepa_active_steps = 0
         start_epoch = 1
@@ -708,7 +708,7 @@ def _run_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
             opt_step = int(resume_payload["opt_step"])
             resumed_from_aux = str(resume_payload.get("aux_mode", "none"))
             jepa_active_steps = 0 if resumed_from_aux == "none" else int(resume_payload.get("jepa_active_steps", 0))
-            best_dev_wer = float(resume_payload.get("best_dev_wer", 999.0))
+            best_dev_wer = float(resume_payload.get("best_dev_wer", float("inf")))
             if args.aux_mode == "jepa":
                 jepa_ema_snapped = resume_has_ema or (start_epoch >= args.jepa_start_epoch)
             # Position LR scheduler at exact resumed opt_step along the full --epochs cosine curve
@@ -720,7 +720,7 @@ def _run_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
             if dist_info.is_main and not os.path.exists(os.path.join(args.out_dir, "best_inference.pt")):
                 torch.save(model.export_inference_state_dict(), os.path.join(args.out_dir, "best_inference.pt"))
             if dev_other_ds is not None and not os.path.exists(os.path.join(args.out_dir, "best_inference.pt")):
-                best_dev_wer = 999.0
+                best_dev_wer = float("inf")
             # Restore exact Stage-1 end-of-epoch CPU & CUDA RNG states on single-GPU; offset per-rank in DDP
             if not dist_info.distributed:
                 if "rng_cpu" in resume_payload and resume_payload["rng_cpu"] is not None:
@@ -1073,8 +1073,9 @@ def _run_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
                 )
                 sel_wer = 0.5 * (float(dev_res["wer"]) + float(dev_o_res["wer"]))
                 extra_dev = {"dev_other_wer": float(dev_o_res["wer"]), "dev_avg_wer": round(sel_wer, 2)}
-            is_new_best = sel_wer < best_dev_wer
-            if is_new_best:
+            best_ckpt_p = os.path.join(args.out_dir, "best_inference.pt")
+            is_new_best = (sel_wer < best_dev_wer) or (not os.path.exists(best_ckpt_p))
+            if sel_wer < best_dev_wer:
                 best_dev_wer = sel_wer
 
             if dist_info.is_main:
