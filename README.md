@@ -179,32 +179,34 @@ export TOKENIZERS_PARALLELISM=false
 
 #### 实验组 A1（核心主卖点表：`100h` 标注 + `5,193h` Libri-Light 无标注，1:52 高无标注比）
 
-**第 1 步 — 训练共享 Stage-1 音文对齐起点（跑完 Ep2 自动保存完整状态 `resume_state.pt` 供各组无损分叉）**：
+> **步数预算关键提示**：`100h` 仅约 2.85 万条语音，8 卡并行时务必用 `--batch-size 4 --grad-accum 1`（全局批大小 `32`，每轮保持 `891` 个优化步，速度比单卡快 8 倍），并用 **前 3 轮（约 `2,670` 步纯干净训练）作为共享 Stage-1 对齐起点**，确保新初始化的 `audio_proj` 先充分跨过音素对齐相变点（WER `< 50%`），再从第 4 轮接入 5,193h 无标注 JEPA 与加噪！
+
+**第 1 步 — 训练共享 Stage-1 音文对齐起点（跑完 Ep3 自动保存完整状态 `resume_state.pt` 供各组无损分叉）**：
 
 ```bash
 PYTHONPATH=src torchrun --nproc_per_node=8 --master_port=29501 scripts/run_p0_3_qwen_jepa.py \
   --model-path "${LLM_PATH}" --data-root "${DATA_ROOT}" \
   --audio-preset 16k_40ms --musan-split-mode disjoint --grad-checkpointing \
   --lora-rank 128 --lora-alpha 256 --train-splits train-clean-100 \
-  --aux-mode none --epochs 12 --stop-after-epoch 2 --skip-final-test \
-  --batch-size 8 --grad-accum 2 --lr-proj 8e-4 --lr-lora 2e-4 \
+  --aux-mode none --epochs 16 --stop-after-epoch 3 --skip-final-test \
+  --batch-size 4 --grad-accum 1 --lr-proj 8e-4 --lr-lora 2e-4 \
   --dev-max-samples 2703 --dev-other-max-samples 2864 \
-  --out-dir runs/a1_3b_100h_stage1
+  --out-dir runs/a1_omni_100h_stage1
 ```
 
 **第 2 步 — 从同一个 `resume_state.pt` 严格配对分叉三组核心对照**：
 
 ```bash
-# [A1-Baseline] 纯 Mel-LLM 基线（无法利用 5,193h 无标注音频，跑满 Ep3..12）
+# [A1-Baseline] 纯 Mel-LLM 基线（无法利用 5,193h 无标注音频，跑满 Ep4..16）
 PYTHONPATH=src torchrun --nproc_per_node=8 --master_port=29501 scripts/run_p0_3_qwen_jepa.py \
   --model-path "${LLM_PATH}" --data-root "${DATA_ROOT}" \
   --audio-preset 16k_40ms --musan-split-mode disjoint --grad-checkpointing \
   --lora-rank 128 --lora-alpha 256 --train-splits train-clean-100 \
-  --aux-mode none --epochs 12 --noise-start-epoch 3 --p-noise 0.5 \
-  --batch-size 8 --grad-accum 2 --lr-proj 8e-4 --lr-lora 2e-4 \
+  --aux-mode none --epochs 16 --noise-start-epoch 4 --p-noise 0.5 \
+  --batch-size 4 --grad-accum 1 --lr-proj 8e-4 --lr-lora 2e-4 \
   --dev-max-samples 2703 --dev-other-max-samples 2864 \
-  --resume-ckpt runs/a1_3b_100h_stage1/resume_state.pt \
-  --out-dir runs/a1_3b_100h_mel_llm_base
+  --resume-ckpt runs/a1_omni_100h_stage1/resume_state.pt \
+  --out-dir runs/a1_omni_100h_mel_llm_base
 
 # [A1-Joint5k ★] Align-First + Joint Libri-Light 5,193h 无标注 JEPA (Δ=0..4 + 20% 遮挡) + 80% 进度完全退出
 PYTHONPATH=src torchrun --nproc_per_node=8 --master_port=29501 scripts/run_p0_3_qwen_jepa.py \
@@ -214,14 +216,14 @@ PYTHONPATH=src torchrun --nproc_per_node=8 --master_port=29501 scripts/run_p0_3_
   --unlabeled-manifest "${DATA_ROOT}/manifests/librilight_medium_unlab.jsonl" \
   --aux-mode jepa --jepa-predictor-mode mid_linear --jepa-loss-type mse \
   --jepa-horizons 0,1,2,3,4 --jepa-ema-decay 0.998 --jepa-ema-align-prefix \
-  --jepa-start-epoch 3 --noise-start-epoch 3 --p-noise 0.5 \
+  --jepa-start-epoch 4 --noise-start-epoch 4 --p-noise 0.5 \
   --lambda-aux 0.2 --lambda-unlab 1.0 --unlab-steps-per-opt 2 \
   --unlab-p-noise 0.5 --unlab-mask-ratio 0.20 --unlab-var-reg 0.05 \
   --aux-warmup-steps 400 --aux-decay-start-frac 0.55 --aux-exit-frac 0.80 \
-  --epochs 12 --batch-size 8 --grad-accum 2 --lr-proj 8e-4 --lr-lora 2e-4 \
+  --epochs 16 --batch-size 4 --grad-accum 1 --lr-proj 8e-4 --lr-lora 2e-4 \
   --dev-max-samples 2703 --dev-other-max-samples 2864 \
-  --resume-ckpt runs/a1_3b_100h_stage1/resume_state.pt \
-  --out-dir runs/a1_3b_100h_joint_ll5k
+  --resume-ckpt runs/a1_omni_100h_stage1/resume_state.pt \
+  --out-dir runs/a1_omni_100h_joint_ll5k
 
 # [A1-Bridge5k] Align-First -> 0.5 Ep Libri-Light 5,193h 纯无标注桥接预训练（冻结高层）-> 纯 Mel-LLM CE 微调
 PYTHONPATH=src torchrun --nproc_per_node=8 --master_port=29501 scripts/run_p0_3_qwen_jepa.py \
@@ -233,11 +235,11 @@ PYTHONPATH=src torchrun --nproc_per_node=8 --master_port=29501 scripts/run_p0_3_
   --jepa-horizons 0,1,2,3,4 --jepa-ema-decay 0.998 --jepa-ema-align-prefix \
   --unlab-pretrain-epochs 0.5 --unlab-pretrain-only-jepa \
   --unlab-p-noise 0.5 --unlab-mask-ratio 0.20 --unlab-var-reg 0.05 \
-  --epochs 10 --noise-start-epoch 1 --p-noise 0.5 \
-  --batch-size 8 --grad-accum 2 --lr-proj 6e-4 --lr-lora 1.8e-4 \
+  --epochs 13 --noise-start-epoch 1 --p-noise 0.5 \
+  --batch-size 4 --grad-accum 1 --lr-proj 6e-4 --lr-lora 1.8e-4 \
   --dev-max-samples 2703 --dev-other-max-samples 2864 \
-  --ckpt runs/a1_3b_100h_stage1/last_inference.pt \
-  --out-dir runs/a1_3b_100h_bridge_ll5k
+  --ckpt runs/a1_omni_100h_stage1/best_inference.pt \
+  --out-dir runs/a1_omni_100h_bridge_ll5k
 ```
 
 *(可选机制对照 `A1-Cold5k`：将上一条 `Bridge5k` 命令去掉 `--ckpt runs/a1_3b_100h_stage1/last_inference.pt` 并设 `--epochs 12 --noise-start-epoch 3`，即可在 5,000h 大规模下验证冷启动无标注 JEPA 的正交子空间锁死现象。)*
