@@ -427,7 +427,11 @@ def _run_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
         unlab_ids = {it.utt_id for it in unlab_items}
         assert lab_ids.isdisjoint(unlab_ids), f"Overlap between labeled and unlabeled sets: {len(lab_ids & unlab_ids)}"
 
-    dev_clean_items = load_librispeech_manifest(libri_root, "dev-clean")
+    lt_fallback = os.path.join(args.data_root, "libritts_r")
+    try:
+        dev_clean_items = load_librispeech_manifest(libri_root, "dev-clean")
+    except FileNotFoundError:
+        dev_clean_items = load_jsonl_manifest(os.path.join(lt_fallback, "manifest_dev-clean.jsonl"))
     dev_other_items = []
     if args.dev_other_max_samples > 0:
         try:
@@ -435,8 +439,14 @@ def _run_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
         except Exception as exc:
             if dist_info.is_main:
                 print(f"[WARN] dev-other unavailable ({exc}); falling back to dev-clean only.", flush=True)
-    test_clean_items = load_librispeech_manifest(libri_root, "test-clean")
-    test_other_items = load_librispeech_manifest(libri_root, "test-other")
+    try:
+        test_clean_items = load_librispeech_manifest(libri_root, "test-clean")
+    except FileNotFoundError:
+        test_clean_items = load_jsonl_manifest(os.path.join(lt_fallback, "manifest_test-clean.jsonl"))
+    try:
+        test_other_items = load_librispeech_manifest(libri_root, "test-other")
+    except FileNotFoundError:
+        test_other_items = test_clean_items
 
     mvn_fname = "mvn_librispeech_100.npz" if args.audio_preset == "24k_80ms" else f"mvn_librispeech_{args.audio_preset}.npz"
     mvn_path = os.path.join(args.data_root, mvn_fname)

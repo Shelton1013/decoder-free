@@ -143,7 +143,10 @@ def load_jsonl_manifest(manifest_path: str, strip_text: bool = False) -> List[Ut
             if not line:
                 continue
             d = json.loads(line)
-            apath = str(d["audio_path"])
+            raw_ap = d.get("audio_path") or d.get("wav_path")
+            if not raw_ap:
+                raise KeyError(f"Manifest entry missing 'audio_path'/'wav_path': {d}")
+            apath = str(raw_ap)
             if not os.path.isabs(apath):
                 apath = str((base_dir / apath).resolve())
             raw_txt = "" if strip_text else normalize_english_text(str(d.get("text", "")))

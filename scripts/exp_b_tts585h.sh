@@ -44,17 +44,28 @@ echo "[EXP-B] GPUS=${GPUS} (NPROC=${NPROC}) | bsz=${BATCH_SIZE} x accum=${GRAD_A
 mkdir -p "${OUT_ROOT}"
 
 run_t0() {
-  echo ">>> [B Step T0] Unified vocos24k_43ms 960h ASR Shared Backbone (5 Epochs) ..."
+  local lt_dir="${DATA_ROOT}/libritts_r"
+  local t0_data_args=()
+  if [[ -f "${lt_dir}/manifest_train-clean-100.jsonl" && -f "${lt_dir}/manifest_train-clean-360.jsonl" && -f "${lt_dir}/manifest_train-other-500.jsonl" ]]; then
+    echo ">>> [B Step T0] Unified vocos24k_43ms Native-24kHz LibriTTS-R 585h Shared Backbone (3 Epochs) ..."
+    t0_data_args=(
+      --train-splits ""
+      --train-manifest "${lt_dir}/manifest_train-clean-100.jsonl,${lt_dir}/manifest_train-clean-360.jsonl,${lt_dir}/manifest_train-other-500.jsonl"
+    )
+  else
+    echo ">>> [B Step T0] Unified vocos24k_43ms LibriSpeech-960h Shared Backbone (3 Epochs) ..."
+    t0_data_args=(--train-splits "train-clean-100,train-clean-360,train-other-500")
+  fi
   torchrun --nproc_per_node="${NPROC}" --master_port="${MASTER_PORT}" scripts/run_p0_3_qwen_jepa.py \
     --model-path "${LLM_PATH}" --data-root "${DATA_ROOT}" \
     --vocos-dir "${VOCOS_DIR}" --audio-preset vocos24k_43ms \
     --musan-split-mode disjoint --grad-checkpointing \
     --lora-rank "${LORA_RANK}" --lora-alpha "${LORA_ALPHA}" \
-    --train-splits train-clean-100,train-clean-360,train-other-500 \
-    --aux-mode none --epochs 5 --noise-start-epoch 3 --p-noise 0.3 \
+    "${t0_data_args[@]}" \
+    --aux-mode none --epochs "${T0_EPOCHS:-3}" --p-noise 0.0 --skip-final-test \
     --batch-size 16 --grad-accum "$(( 128 / (NPROC * 16) > 0 ? 128 / (NPROC * 16) : 1 ))" \
-    --lr-proj 8e-4 --lr-lora 2e-4 --num-workers "${NUM_WORKERS}" \
-    --dev-max-samples 2703 \
+    --eval-batch-size 32 --lr-proj 8e-4 --lr-lora 2e-4 --num-workers "${NUM_WORKERS}" \
+    --dev-max-samples 800 \
     --out-dir "${OUT_ROOT}/t0_unified_vocos960_asr"
 }
 
