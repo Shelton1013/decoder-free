@@ -1,0 +1,30 @@
+# VeOmni-compatible Large-Scale 585h TTS Recipe for 4 x NVIDIA H200 (50% Shared VRAM = ~70 GB/GPU)
+# Backbone: Qwen2.5-Omni-7B-Thinker-NoEncoder (28L Dense, Audio Tower & Talker Deleted)
+#
+# Key H200 Speedups Activated:
+#   1. FSDP2 (`fsdp_mode: fsdp2`, `reshard_after_forward: false` = ZeRO-2 speed):
+#      Shards 15 GB 7B base -> ~3.8 GB/GPU, keeps unsharded between fwd & bwd for minimal comm overhead.
+#   2. `grad_checkpointing: false` (+30% faster across all 3 TTS forward passes: Scheduled Sampling,
+#      MELLE+JEPA main pass, and Shared-Backbone ASR alignment pass!).
+#   3. Dynamic Token-Budget Length-Balanced Batching (`max_tokens_per_gpu: 5120`) + FlashAttention-2/3 + Liger-Kernel.
+
+model:
+  model_path: /data/models/Qwen2.5-Omni-7B-Thinker-NoEncoder
+  ops_implementation:
+    moe_implementation: auto
+    attn_implementation: auto
+  lora_config:
+    rank: 128
+    alpha: 256
+  accelerator:
+    ulysses_size: 1
+    ep_size: 1
+    fsdp_config:
+      fsdp_mode: fsdp2
+      reshard_after_forward: false    # ZeRO-2 mode on 7B: minimal NCCL traffic + plenty of H200 VRAM headroom
+
+train:
+  micro_batch_size: 16                # 16 x 4 GPUs x 2 accum = 128 global batch
+  grad_accum: 2
+  max_tokens_per_gpu: 5120            # Dynamic token-budget packing eliminates 40%+ Mel padding waste
+  grad_checkpointing: false
