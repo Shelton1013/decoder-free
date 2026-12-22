@@ -139,13 +139,21 @@ def evaluate_tts(
     cfg_scale: float = 1.0,
     stop_threshold: float = 0.5,
     whisper_eval: Optional[WhisperEvaluator] = None,
+    dist_info: Optional[DistInfo] = None,
 ) -> Dict[str, object]:
     model.eval()
-    os.makedirs(out_wav_dir, exist_ok=True)
+    if dist_info is None or dist_info.is_main:
+        os.makedirs(out_wav_dir, exist_ok=True)
+    if dist_info is not None and dist_info.distributed:
+        dist_barrier(dist_info)
     mvn_mean = torch.from_numpy(mvn.mean).to(device)
     mvn_std = torch.from_numpy(mvn.std).to(device)
 
-    indices = list(range(min(n_samples, len(eval_ds))))
+    all_indices = list(range(min(n_samples, len(eval_ds))))
+    if dist_info is not None and dist_info.distributed:
+        local_indices = all_indices[dist_info.rank :: dist_info.world_size]
+    else:
+        local_indices = all_indices
     pf = model.cfg.patch_frames
     tick_sec = (pf * 256.0) / 24_000.0
     scale = 8.0 / float(pf)
@@ -165,8 +173,9 @@ def evaluate_tts(
     results: Dict[str, object] = {}
 
     for mode_key, ns, cs, smp_temp in eval_modes:
-        refs, wavs_np, jump_ratios, tick_ms, gen_ticks, gt_secs, hit_max_flags = [], [], [], [], [], [], []
-        for rank_i, idx in enumerate(indices):
+        local_wavs: List[np.ndarray] = []
+        local_meta: List[tuple] = []
+        for idx in local_indices:
             sample = eval_ds[idx]
             ref_mel = sample["ref_mel"].to(device)
             gt_sec = float(sample["target_mel"].shape[0]) * tick_sec
@@ -187,36 +196,72 @@ def evaluate_tts(
             wav_t = vocos.patches_to_wav(mel_raw).cpu().numpy()
             wav_t = np.clip(wav_t, -0.99, 0.99).astype(np.float32)
 
-            refs.append(str(sample["norm_text"]))
-            wavs_np.append(wav_t)
-            jump_ratios.append(st["seam_jump_ratio"])
-            tick_ms.append(st["median_tick_ms"])
-            gen_ticks.append(st["gen_ticks"])
-            gt_secs.append(gt_sec)
-            hit_max_flags.append(1 if int(st["gen_ticks"]) >= max_t else 0)
+            local_wavs.append(wav_t)
+            local_meta.append(
+                (
+                    idx,
+                    str(sample["norm_text"]),
+                    float(st["seam_jump_ratio"]),
+                    float(st["median_tick_ms"]),
+                    int(st["gen_ticks"]),
+                    gt_sec,
+                    1 if int(st["gen_ticks"]) >= max_t else 0,
+                )
+            )
+            if idx < 6:
+                sf.write(os.path.join(out_wav_dir, f"sample{idx:02d}_{mode_key}_{sample['utt_id']}.wav"), wav_t, 24_000)
 
-            if rank_i < 6:
-                sf.write(os.path.join(out_wav_dir, f"sample{rank_i:02d}_{mode_key}_{sample['utt_id']}.wav"), wav_t, 24_000)
+        local_hyps = whisper_eval.transcribe_batch(local_wavs) if (whisper_eval is not None and local_wavs) else [""] * len(local_wavs)
+        local_records = [
+            (m[0], m[1], hyp, m[2], m[3], m[4], m[5], m[6])
+            for m, hyp in zip(local_meta, local_hyps)
+        ]
+        if dist_info is not None and dist_info.distributed:
+            all_records = gather_list_across_ranks(local_records, dist_info)
+            all_records.sort(key=lambda r: r[0])
+        else:
+            all_records = local_records
 
-        hyps = whisper_eval.transcribe_batch(wavs_np) if whisper_eval is not None else []
-        wer = round(compute_wer_list(refs, hyps) * 100.0, 2) if hyps and any(hyps) else -1.0
+        refs = [r[1] for r in all_records]
+        hyps = [r[2] for r in all_records]
+        jump_ratios = [r[3] for r in all_records]
+        tick_ms = [r[4] for r in all_records]
+        gen_ticks = [r[5] for r in all_records]
+        gt_secs = [r[6] for r in all_records]
+        hit_max_flags = [r[7] for r in all_records]
+
+        has_hyps = bool(hyps and any(hyps))
+        wer = round(compute_wer_list(refs, hyps) * 100.0, 2) if has_hyps else -1.0
+        wer_4_10s = -1.0
+        n_4_10s = 0
         buckets: Dict[str, Dict[str, object]] = {}
-        if hyps and any(hyps):
-            for bname, lo_s, hi_s in (("0_5s", 0.0, 5.0), ("5_10s", 5.0, 10.0), ("10_20s", 10.0, 999.0)):
+        if has_hyps:
+            for bname, lo_s, hi_s in (
+                ("0_5s", 0.0, 5.0),
+                ("5_10s", 5.0, 10.0),
+                ("10_20s", 10.0, 999.0),
+                ("mel_llm_4_10s", 4.0, 10.0),
+            ):
                 b_idx = [i for i, gs in enumerate(gt_secs) if lo_s <= gs < hi_s]
                 if b_idx:
                     b_refs = [refs[i] for i in b_idx]
                     b_hyps = [hyps[i] for i in b_idx]
-                    buckets[bname] = {"wer": round(compute_wer_list(b_refs, b_hyps) * 100.0, 2), "n": len(b_idx)}
+                    b_wer = round(compute_wer_list(b_refs, b_hyps) * 100.0, 2)
+                    buckets[bname] = {"wer": b_wer, "n": len(b_idx)}
+                    if bname == "mel_llm_4_10s":
+                        wer_4_10s = b_wer
+                        n_4_10s = len(b_idx)
         results[mode_key] = {
             "whisper_wer": wer,
+            "wer_4_10s": wer_4_10s,
+            "n_4_10s": n_4_10s,
             "hit_max_ticks_rate": round(100.0 * sum(hit_max_flags) / max(1, len(hit_max_flags)), 2),
-            "rep_4gram_rate": compute_4gram_rep_rate(hyps) if hyps else 0.0,
+            "rep_4gram_rate": compute_4gram_rep_rate(hyps) if has_hyps else 0.0,
             "length_buckets": buckets,
-            "mean_seam_jump_ratio": round(float(np.mean(jump_ratios)), 3),
-            "median_tick_ms": round(float(np.median(tick_ms)), 2),
-            "mean_gen_ticks": round(float(np.mean(gen_ticks)), 1),
-            "preview": [{"ref": refs[i], "hyp": hyps[i] if hyps else ""} for i in range(min(3, len(refs)))],
+            "mean_seam_jump_ratio": round(float(np.mean(jump_ratios)), 3) if jump_ratios else 0.0,
+            "median_tick_ms": round(float(np.median(tick_ms)), 2) if tick_ms else 0.0,
+            "mean_gen_ticks": round(float(np.mean(gen_ticks)), 1) if gen_ticks else 0.0,
+            "preview": [{"ref": refs[i], "hyp": hyps[i] if has_hyps else ""} for i in range(min(3, len(refs)))],
         }
     return results
 
@@ -290,7 +335,11 @@ def main() -> None:
     parser.add_argument("--lambda-jepa", type=float, default=0.2)
     parser.add_argument("--jepa-warmup-steps", type=int, default=200)
     parser.add_argument("--jepa-cosine-decay", action="store_true")
+    parser.add_argument("--jepa-decay-start-frac", type=float, default=0.0, help="Progress fraction where TTS JEPA cosine phase-out begins")
+    parser.add_argument("--jepa-exit-frac", type=float, default=0.0, help="Progress fraction where TTS JEPA reaches exact 0.0 and disables EMA")
     parser.add_argument("--eval-samples", type=int, default=24)
+    parser.add_argument("--final-eval-samples", type=int, default=200, help="Number of test-clean utterances evaluated on best checkpoint")
+    parser.add_argument("--eval-every-epochs", type=int, default=2, help="Run dev TTS generation eval every N epochs (plus ep 1 & final)")
     parser.add_argument(
         "--init-asr-lora-ckpt",
         type=str,
@@ -391,10 +440,10 @@ def _run_tts_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
             )
     broadcast_trainable_and_ema(model, dist_info)
     set_seed(args.seed + 1000 + dist_info.rank)
-    vocos = VocosMelHelper(args.vocos_dir, device=device, patch_frames=args.patch_frames) if dist_info.is_main else None
+    vocos = VocosMelHelper(args.vocos_dir, device=device, patch_frames=args.patch_frames)
 
     whisper_snap = None
-    if dist_info.is_main and args.whisper_dir and os.path.isdir(args.whisper_dir):
+    if args.whisper_dir and os.path.isdir(args.whisper_dir):
         if os.path.isfile(os.path.join(args.whisper_dir, "config.json")):
             whisper_snap = args.whisper_dir
         else:
@@ -403,7 +452,7 @@ def _run_tts_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
             )
             if snaps:
                 whisper_snap = str(snaps[0])
-    whisper_eval = WhisperEvaluator(whisper_snap, device=device) if (dist_info.is_main and whisper_snap) else None
+    whisper_eval = WhisperEvaluator(whisper_snap, device=device) if whisper_snap else None
 
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
     if dist_info.is_main:
@@ -490,10 +539,18 @@ def _run_tts_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
 
         for batch in loader:
             if args.enable_jepa:
-                jepa_scale = min(1.0, float(opt_step + 1) / float(max(1, args.jepa_warmup_steps)))
-                if args.jepa_cosine_decay and opt_step > total_opt_steps // 2:
-                    prog = float(opt_step - total_opt_steps // 2) / float(max(1, total_opt_steps - total_opt_steps // 2))
-                    jepa_scale *= 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+                g_prog_j = float(opt_step) / float(max(1, total_opt_steps))
+                if args.jepa_exit_frac > 0.0 and g_prog_j >= args.jepa_exit_frac:
+                    jepa_scale = 0.0
+                else:
+                    jepa_scale = min(1.0, float(opt_step + 1) / float(max(1, args.jepa_warmup_steps)))
+                    if args.jepa_exit_frac > 0.0 and g_prog_j > args.jepa_decay_start_frac:
+                        denom = max(1e-6, args.jepa_exit_frac - args.jepa_decay_start_frac)
+                        t_p = min(1.0, (g_prog_j - args.jepa_decay_start_frac) / denom)
+                        jepa_scale *= 0.5 * (1.0 + math.cos(math.pi * t_p))
+                    elif args.jepa_cosine_decay and opt_step > total_opt_steps // 2:
+                        prog = float(opt_step - total_opt_steps // 2) / float(max(1, total_opt_steps - total_opt_steps // 2))
+                        jepa_scale *= 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
             else:
                 jepa_scale = 0.0
 
@@ -558,7 +615,8 @@ def _run_tts_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
                 opt.step()
                 sched.step()
                 opt.zero_grad(set_to_none=True)
-                model.update_jepa_ema()
+                if args.enable_jepa and jepa_scale > 0.0:
+                    model.update_jepa_ema()
                 opt_step += 1
 
                 if dist_info.is_main and (opt_step == 1 or opt_step % 50 == 0 or opt_step == total_opt_steps):
@@ -600,23 +658,24 @@ def _run_tts_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
                 if args.max_steps > 0 and opt_step >= args.max_steps:
                     break
 
-        # Evaluate every 2 epochs (and epoch 1 / final epoch) on rank 0
-        if epoch == 1 or epoch % 2 == 0 or epoch == args.epochs or (args.max_steps > 0 and opt_step >= args.max_steps):
+        # Evaluate across all DDP ranks in parallel
+        ev_every = max(1, int(args.eval_every_epochs))
+        if epoch == 1 or epoch % ev_every == 0 or epoch == args.epochs or (args.max_steps > 0 and opt_step >= args.max_steps):
+            wav_dir = os.path.join(args.out_dir, "samples", f"ep{epoch:02d}")
+            eval_res = evaluate_tts(
+                model,
+                dev_ds,
+                vocos,
+                mvn,
+                device,
+                out_wav_dir=wav_dir,
+                n_samples=min(8, args.eval_samples) if args.max_steps > 0 else args.eval_samples,
+                cfg_scale=args.eval_cfg_scale,
+                stop_threshold=args.stop_threshold,
+                whisper_eval=whisper_eval,
+                dist_info=dist_info,
+            )
             if dist_info.is_main:
-                assert vocos is not None
-                wav_dir = os.path.join(args.out_dir, "samples", f"ep{epoch:02d}")
-                eval_res = evaluate_tts(
-                    model,
-                    dev_ds,
-                    vocos,
-                    mvn,
-                    device,
-                    out_wav_dir=wav_dir,
-                    n_samples=min(8, args.eval_samples) if args.max_steps > 0 else args.eval_samples,
-                    cfg_scale=args.eval_cfg_scale,
-                    stop_threshold=args.stop_threshold,
-                    whisper_eval=whisper_eval,
-                )
                 rec = {
                     "type": "dev_eval",
                     "head_type": args.head_type,
@@ -648,25 +707,26 @@ def _run_tts_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
         if args.max_steps > 0 and opt_step >= args.max_steps:
             break
 
-    # Final test-clean evaluation on best checkpoint (rank 0)
+    # Final test-clean evaluation on best checkpoint sharded across all DDP ranks
+    best_p = os.path.join(args.out_dir, "best_tts.pt")
+    if os.path.exists(best_p):
+        model.load_state_dict(torch.load(best_p, map_location=device), strict=False)
+    dist_barrier(dist_info)
+    final_res = evaluate_tts(
+        model,
+        test_ds,
+        vocos,
+        mvn,
+        device,
+        out_wav_dir=os.path.join(args.out_dir, "samples", "test_final"),
+        n_samples=min(12, args.eval_samples) if args.max_steps > 0 else max(args.final_eval_samples, args.eval_samples),
+        step_list=(1, 2, 8),
+        cfg_scale=args.eval_cfg_scale,
+        stop_threshold=args.stop_threshold,
+        whisper_eval=whisper_eval,
+        dist_info=dist_info,
+    )
     if dist_info.is_main:
-        assert vocos is not None
-        best_p = os.path.join(args.out_dir, "best_tts.pt")
-        if os.path.exists(best_p):
-            model.load_state_dict(torch.load(best_p, map_location=device), strict=False)
-        final_res = evaluate_tts(
-            model,
-            test_ds,
-            vocos,
-            mvn,
-            device,
-            out_wav_dir=os.path.join(args.out_dir, "samples", "test_final"),
-            n_samples=min(12, args.eval_samples) if args.max_steps > 0 else max(50, args.eval_samples),
-            step_list=(1, 2, 8),
-            cfg_scale=args.eval_cfg_scale,
-            stop_threshold=args.stop_threshold,
-            whisper_eval=whisper_eval,
-        )
         summary_path = os.path.join(args.out_dir, "eval_summary.json")
         with open(summary_path, "w", encoding="utf-8") as f:
             json.dump(

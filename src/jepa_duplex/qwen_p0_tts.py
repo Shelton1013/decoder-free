@@ -1173,7 +1173,7 @@ class QwenCodecFreeTTSModel(nn.Module):
             attention_mask[i, :L] = 1
 
         self._captured_h_mid = None
-        self._capture_mid = bool(self.cfg.enable_jepa and not self._jepa_from_top)
+        self._capture_mid = bool(self.cfg.enable_jepa and jepa_weight_scale > 0.0 and not self._jepa_from_top)
         try:
             out = inner(inputs_embeds=inputs_embeds, attention_mask=attention_mask, use_cache=False)
         finally:
@@ -1368,7 +1368,7 @@ class QwenCodecFreeTTSModel(nn.Module):
         loss_jepa = zero
         jepa_cos = zero
         jepa_std = zero
-        if self.cfg.enable_jepa and self.jepa_predictor is not None:
+        if self.cfg.enable_jepa and jepa_weight_scale > 0.0 and self.jepa_predictor is not None:
             max_k = target_mel.size(1)
             if self._jepa_from_top:
                 h_src_audio = hidden.new_zeros((bsz, max_k, self.hidden_dim), dtype=torch.float32)

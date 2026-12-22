@@ -80,9 +80,10 @@ TTS_COMMON=(
   --prompt-order melle_icl --stop-tail-ticks 2
   --lambda-asr 0.25 --enable-ctc --ctc-upsample 2 --lambda-ctc 0.25
   --init-asr-lora-ckpt "${OUT_ROOT}/t0_unified_vocos960_asr/best_inference.pt"
-  --epochs 12 --batch-size "${BATCH_SIZE}" --grad-accum "${GRAD_ACCUM}"
+  --epochs "${TTS_EPOCHS:-10}" --batch-size "${BATCH_SIZE}" --grad-accum "${GRAD_ACCUM}"
   --lr-head 4e-4 --lr-lora 1.5e-4 --num-workers "${NUM_WORKERS}"
-  --eval-samples 50
+  --eval-samples "${EVAL_SAMPLES:-60}" --final-eval-samples "${FINAL_EVAL_SAMPLES:-200}"
+  --eval-every-epochs "${EVAL_EVERY_EPOCHS:-1}"
 )
 
 run_t1() {
@@ -106,7 +107,8 @@ run_t3() {
     "${TTS_COMMON[@]}" \
     --use-g2p --ar-input-mode haar_coarse --sched-samp-prob 0.25 --sched-samp-start-frac 0.15 \
     --enable-jepa --jepa-predictor-mode mid_linear --jepa-horizons 0,1,2,4,8 \
-    --jepa-ema-decay 0.998 --lambda-jepa 0.20 --jepa-warmup-steps 400 --jepa-cosine-decay \
+    --jepa-ema-decay 0.998 --lambda-jepa 0.20 --jepa-warmup-steps 400 \
+    --jepa-decay-start-frac 0.55 --jepa-exit-frac 0.80 \
     --out-dir "${OUT_ROOT}/t3_585h_antidrift_jepa"
 }
 
