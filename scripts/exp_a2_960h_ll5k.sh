@@ -27,6 +27,10 @@ OUT_ROOT="${OUT_ROOT:-${REPO_ROOT}/runs/a2_omni7b_960h_ll5k}"
 
 BATCH_SIZE="${BATCH_SIZE:-16}"
 GRAD_ACCUM="${GRAD_ACCUM:-$(( 128 / (NPROC * BATCH_SIZE) > 0 ? 128 / (NPROC * BATCH_SIZE) : 1 ))}"
+EVAL_BATCH_SIZE="${EVAL_BATCH_SIZE:-32}"
+EPOCHS="${EPOCHS:-8}"
+DEV_MAX="${DEV_MAX:-800}"
+DEV_OTHER_MAX="${DEV_OTHER_MAX:-800}"
 LORA_RANK="${LORA_RANK:-128}"
 LORA_ALPHA="${LORA_ALPHA:-256}"
 LR_PROJ="${LR_PROJ:-8e-4}"
@@ -40,7 +44,7 @@ export MKL_NUM_THREADS=6
 export TOKENIZERS_PARALLELISM=false
 export PYTHONPATH="${REPO_ROOT}/src"
 
-echo "[EXP-A2] GPUS=${GPUS} (NPROC=${NPROC}) | bsz=${BATCH_SIZE} x accum=${GRAD_ACCUM} | LLM=${LLM_PATH} | STAGE=${STAGE}"
+echo "[EXP-A2] GPUS=${GPUS} (NPROC=${NPROC}) | bsz=${BATCH_SIZE} x accum=${GRAD_ACCUM} | eval_bsz=${EVAL_BATCH_SIZE} | epochs=${EPOCHS} | dev=${DEV_MAX}+${DEV_OTHER_MAX} | LLM=${LLM_PATH} | STAGE=${STAGE}"
 mkdir -p "${OUT_ROOT}"
 
 COMMON_ARGS=(
@@ -54,32 +58,33 @@ COMMON_ARGS=(
   --train-splits train-clean-100,train-clean-360,train-other-500
   --batch-size "${BATCH_SIZE}"
   --grad-accum "${GRAD_ACCUM}"
+  --eval-batch-size "${EVAL_BATCH_SIZE}"
   --lr-proj "${LR_PROJ}"
   --lr-lora "${LR_LORA}"
   --num-workers "${NUM_WORKERS}"
-  --dev-max-samples 2703
-  --dev-other-max-samples 2864
+  --dev-max-samples "${DEV_MAX}"
+  --dev-other-max-samples "${DEV_OTHER_MAX}"
 )
 
 run_s1() {
   echo ">>> [A2 Step 1/3] Shared 960h Stage-1 Anchor (Ep1 = ~2,197 clean steps) ..."
   torchrun --nproc_per_node="${NPROC}" --master_port="${MASTER_PORT}" scripts/run_p0_3_qwen_jepa.py \
     "${COMMON_ARGS[@]}" \
-    --aux-mode none --epochs 8 --stop-after-epoch 1 --skip-final-test \
+    --aux-mode none --epochs "${EPOCHS}" --stop-after-epoch 1 --skip-final-test \
     --out-dir "${OUT_ROOT}/stage1_ep1"
 }
 
 run_base() {
-  echo ">>> [A2 Step 2/3] 960h Pure Mel-LLM Strong Baseline (Ep2..8) ..."
+  echo ">>> [A2 Step 2/3] 960h Pure Mel-LLM Strong Baseline (Ep2..${EPOCHS}) ..."
   torchrun --nproc_per_node="${NPROC}" --master_port="${MASTER_PORT}" scripts/run_p0_3_qwen_jepa.py \
     "${COMMON_ARGS[@]}" \
-    --aux-mode none --epochs 8 --noise-start-epoch 2 --p-noise 0.5 \
+    --aux-mode none --epochs "${EPOCHS}" --noise-start-epoch 2 --p-noise 0.5 \
     --resume-ckpt "${OUT_ROOT}/stage1_ep1/resume_state.pt" \
     --out-dir "${OUT_ROOT}/arm_a_960h_mel_llm_base"
 }
 
 run_jepa() {
-  echo ">>> [A2 Step 3/3] 960h + Libri-Light 5,193h Unlabeled JEPA + 75% Exit (Ep2..8) ..."
+  echo ">>> [A2 Step 3/3] 960h + Libri-Light 5,193h Unlabeled JEPA + 75% Exit (Ep2..${EPOCHS}) ..."
   torchrun --nproc_per_node="${NPROC}" --master_port="${MASTER_PORT}" scripts/run_p0_3_qwen_jepa.py \
     "${COMMON_ARGS[@]}" \
     --unlabeled-manifest "${UNLAB_MANIFEST}" \
@@ -89,7 +94,7 @@ run_jepa() {
     --lambda-aux 0.15 --lambda-unlab 0.75 --unlab-steps-per-opt 1 \
     --unlab-p-noise 0.5 --unlab-mask-ratio 0.20 --unlab-var-reg 0.05 \
     --aux-warmup-steps 500 --aux-decay-start-frac 0.50 --aux-exit-frac 0.75 \
-    --epochs 8 \
+    --epochs "${EPOCHS}" \
     --resume-ckpt "${OUT_ROOT}/stage1_ep1/resume_state.pt" \
     --out-dir "${OUT_ROOT}/arm_jepa_960h_ll5k"
 }

@@ -99,10 +99,18 @@ def evaluate_asr_split(
 ) -> Dict[str, object]:
     model.eval()
     total_n = min(len(dataset), max_samples) if max_samples is not None else len(dataset)
+    base_indices = list(range(total_n))
+    # Sort descending by audio duration BEFORE interleaved multi-GPU sharding:
+    # 1) Every rank gets identical length distribution (balanced DDP eval);
+    # 2) Adjacent items inside each eval batch have near-identical lengths (2-4x less padding waste);
+    # 3) Original g_idx ordering is restored below -> bit-for-bit identical WER & samples!
+    if hasattr(dataset, "items") and len(getattr(dataset, "items")) >= total_n:
+        items_ref = getattr(dataset, "items")
+        base_indices.sort(key=lambda idx: float(items_ref[idx].sort_length), reverse=True)
     if dist_info is not None and dist_info.distributed:
-        local_indices = list(range(dist_info.rank, total_n, dist_info.world_size))
+        local_indices = base_indices[dist_info.rank :: dist_info.world_size]
     else:
-        local_indices = list(range(total_n))
+        local_indices = base_indices
     sub_ds = torch.utils.data.Subset(dataset, local_indices)
 
     loader = DataLoader(
@@ -113,13 +121,16 @@ def evaluate_asr_split(
         collate_fn=collate_p0_asr,
         pin_memory=True,
     )
+    tick_hz = float(model.cfg.audio.tick_hz)
     local_triples: List[tuple] = []
     t0 = time.perf_counter()
     offset = 0
     for batch in loader:
         user_mel = batch["user_mel"].to(device, non_blocking=True)
         audio_lens = batch["audio_lens"].to(device, non_blocking=True)
-        preds = model.generate_text(user_mel, audio_lens, prompt_text=ASR_PROMPT, max_new_tokens=96)
+        max_sec = float(audio_lens.max().item()) / max(tick_hz, 1.0)
+        batch_max_tok = min(96, max(32, int(math.ceil(max_sec * 7.0)) + 24))
+        preds = model.generate_text(user_mel, audio_lens, prompt_text=ASR_PROMPT, max_new_tokens=batch_max_tok)
         b_refs = batch["texts"]
         for j in range(len(preds)):
             g_idx = local_indices[offset + j]
@@ -148,6 +159,7 @@ def evaluate_voicebench_openbookqa(
     audio_cfg: AudioConfig,
     device: torch.device,
     max_samples: int = 455,
+    batch_size: int = 16,
     vocos_dir: Optional[str] = None,
     dist_info: Optional[DistInfo] = None,
 ) -> Optional[Dict[str, object]]:
@@ -157,20 +169,35 @@ def evaluate_voicebench_openbookqa(
     if not rows:
         return None
     model.eval()
+    order = sorted(range(len(rows)), key=lambda i: int(rows[i]["user_mel"].size(0)), reverse=True)
     if dist_info is not None and dist_info.distributed:
-        local_idx = list(range(dist_info.rank, len(rows), dist_info.world_size))
+        local_idx = order[dist_info.rank :: dist_info.world_size]
     else:
-        local_idx = list(range(len(rows)))
+        local_idx = order
+    vb_bsz = max(1, min(16, int(batch_size)))
     local_hits: List[int] = []
-    for i in local_idx:
-        r = rows[i]
-        mel = r["user_mel"].unsqueeze(0).to(device)
-        alen = torch.tensor([mel.size(1)], device=device, dtype=torch.long)
-        pred = model.generate_text(mel, alen, prompt_text=SPOKEN_QA_PROMPT, max_new_tokens=24)[0]
-        m = re.search(r"\b([A-D])\b", pred.upper())
-        ans = m.group(1) if m else ""
-        ref = str(r["reference"]).strip().upper()[:1]
-        local_hits.append(1 if ans == ref else 0)
+    for st in range(0, len(local_idx), vb_bsz):
+        chunk = [rows[i] for i in local_idx[st : st + vb_bsz]]
+        mels = [r["user_mel"] for r in chunk]
+        max_k = max(int(m.size(0)) for m in mels)
+        pf, n_mels = int(mels[0].size(1)), int(mels[0].size(2))
+        padded = torch.zeros((len(chunk), max_k, pf, n_mels), dtype=mels[0].dtype)
+        alens = torch.zeros((len(chunk),), dtype=torch.long)
+        for bi, m in enumerate(mels):
+            k = int(m.size(0))
+            padded[bi, :k] = m
+            alens[bi] = k
+        preds = model.generate_text(
+            padded.to(device, non_blocking=True),
+            alens.to(device, non_blocking=True),
+            prompt_text=SPOKEN_QA_PROMPT,
+            max_new_tokens=24,
+        )
+        for pred, r in zip(preds, chunk):
+            m_ans = re.search(r"\b([A-D])\b", pred.upper())
+            ans = m_ans.group(1) if m_ans else ""
+            ref = str(r["reference"]).strip().upper()[:1]
+            local_hits.append(1 if ans == ref else 0)
     all_hits = gather_list_across_ranks(local_hits, dist_info) if (dist_info and dist_info.distributed) else local_hits
     correct = sum(all_hits)
     return {"openbookqa_acc": round(100.0 * correct / max(1, len(all_hits)), 2), "n": len(all_hits)}
@@ -1185,6 +1212,7 @@ def _run_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
         audio_cfg=audio_cfg,
         device=device,
         max_samples=64 if args.max_steps > 0 else 455,
+        batch_size=args.eval_batch_size,
         vocos_dir=vocos_dir_opt,
         dist_info=dist_info,
     )

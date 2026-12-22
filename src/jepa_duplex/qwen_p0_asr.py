@@ -728,15 +728,20 @@ class QwenEncoderFreeModel(nn.Module):
             attention_mask[i, max_len - L :] = 1
 
         self.llm.config.use_cache = True
-        gen_ids = self.llm.generate(
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-            pad_token_id=self.tokenizer.pad_token_id,
-            eos_token_id=self.tokenizer.eos_token_id,
-        )
-        self.llm.config.use_cache = False
+        inner.config.use_cache = True
+        try:
+            gen_ids = self.llm.generate(
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                use_cache=True,
+                pad_token_id=self.tokenizer.pad_token_id,
+                eos_token_id=self.tokenizer.eos_token_id,
+            )
+        finally:
+            self.llm.config.use_cache = False
+            inner.config.use_cache = False
         return [self.tokenizer.decode(ids, skip_special_tokens=True).strip() for ids in gen_ids]
 
     def layer_lora_norm_summary(self) -> Dict[str, float]:
