@@ -22,10 +22,18 @@ STAGE="${STAGE:-all}"  # all | t0 | t1 | t2 | t3 | diag
 
 DATA_ROOT="${DATA_ROOT:-/data/jepa_duplex_data}"
 MODEL_ROOT="${MODEL_ROOT:-/data/models}"
-LLM_PATH="${LLM_PATH:-${MODEL_ROOT}/Qwen2.5-Omni-7B-Thinker-NoEncoder}"
+if [[ -z "${LLM_PATH:-}" ]]; then
+  if [[ -d "${MODEL_ROOT}/Qwen3-Omni-30B-A3B-Instruct-Thinker-NoEncoder" ]]; then
+    LLM_PATH="${MODEL_ROOT}/Qwen3-Omni-30B-A3B-Instruct-Thinker-NoEncoder"
+  elif [[ -d "${MODEL_ROOT}/Qwen3-Omni-30B-A3B-Thinker-NoEncoder" ]]; then
+    LLM_PATH="${MODEL_ROOT}/Qwen3-Omni-30B-A3B-Thinker-NoEncoder"
+  else
+    LLM_PATH="${MODEL_ROOT}/Qwen3-Omni-30B-A3B-Instruct-Thinker-NoEncoder"
+  fi
+fi
 VOCOS_DIR="${VOCOS_DIR:-${DATA_ROOT}/vocos_24khz}"
 WHISPER_DIR="${WHISPER_DIR:-${MODEL_ROOT}/whisper-large-v3}"
-OUT_ROOT="${OUT_ROOT:-${REPO_ROOT}/runs/b_omni7b_tts585h}"
+OUT_ROOT="${OUT_ROOT:-${REPO_ROOT}/runs/b_omni30b_tts585h}"
 
 BATCH_SIZE="${BATCH_SIZE:-8}"
 GRAD_ACCUM="${GRAD_ACCUM:-$(( 128 / (NPROC * BATCH_SIZE) > 0 ? 128 / (NPROC * BATCH_SIZE) : 1 ))}"

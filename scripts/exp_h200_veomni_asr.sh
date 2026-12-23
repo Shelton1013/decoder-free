@@ -30,7 +30,15 @@ STAGE="${STAGE:-all}"  # all | s1 | base | sup_jepa | jepa | bridge | cold
 
 DATA_ROOT="${DATA_ROOT:-/data/jepa_duplex_data}"
 MODEL_ROOT="${MODEL_ROOT:-/data/models}"
-LLM_PATH="${LLM_PATH:-${MODEL_ROOT}/Qwen3-Omni-30B-A3B-Thinker-NoEncoder}"
+if [[ -z "${LLM_PATH:-}" ]]; then
+  if [[ -d "${MODEL_ROOT}/Qwen3-Omni-30B-A3B-Instruct-Thinker-NoEncoder" ]]; then
+    LLM_PATH="${MODEL_ROOT}/Qwen3-Omni-30B-A3B-Instruct-Thinker-NoEncoder"
+  elif [[ -d "${MODEL_ROOT}/Qwen3-Omni-30B-A3B-Thinker-NoEncoder" ]]; then
+    LLM_PATH="${MODEL_ROOT}/Qwen3-Omni-30B-A3B-Thinker-NoEncoder"
+  else
+    LLM_PATH="${MODEL_ROOT}/Qwen3-Omni-30B-A3B-Instruct-Thinker-NoEncoder"
+  fi
+fi
 TRAIN_SPLITS="${TRAIN_SPLITS:-train-clean-100}"
 UNLAB_MANIFEST="${UNLAB_MANIFEST:-${DATA_ROOT}/manifests/librilight_medium_unlab.jsonl}"
 OUT_ROOT="${OUT_ROOT:-${REPO_ROOT}/runs/a_veomni_omni30b}"

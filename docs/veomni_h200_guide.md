@@ -42,27 +42,30 @@ pip install --no-index --find-links=/data/offline_wheels --no-deps liger-kernel
 
 ## 三、`4 × H200` 一键启动指令
 
-### 1. 最高优先级：`Qwen2.5-Omni-7B` 全量 **585h LibriTTS-R Zero-Shot TTS**
-对应配置：`configs/veomni/h200_4gpu_qwen25_omni_7b_tts.yaml`（FSDP2 ZeRO-2 + 关闭重算 + `max_tokens_per_gpu=5120`）：
+### 1. 最高优先级：`Qwen3-Omni-30B-A3B` 全量 **585h LibriTTS-R Zero-Shot TTS**
+对应默认配置：`configs/veomni/h200_4gpu_qwen3_omni_30b_tts.yaml`（FSDP2 ZeRO-3 将 61 GB 30B 主干压至 `~15.2 GB/卡` + 128 专家融合算子 + 关闭重算 + `max_tokens_per_gpu=3200`；脚本会自动匹配 `${MODEL_ROOT}/Qwen3-Omni-30B-A3B-Instruct-Thinker-NoEncoder` 或 `Qwen3-Omni-30B-A3B-Thinker-NoEncoder`）：
 
 ```bash
-# 方式 1：4 张 H200 全力串行跑完 T0 (2 Ep) -> T2 (无 JEPA, 6 Ep) -> T3 (Mid-JEPA + 80% 退出, 6 Ep) -> Diagnostics
+# 方式 1（推荐，显存最宽裕）：4 张 H200 全开分片，依次跑完 T0 (2 Ep) -> T2 (无 JEPA, 6 Ep) -> T3 (Mid-JEPA + 80% 退出, 6 Ep) -> Diagnostics
+# 单卡峰值显存仅 ~36-42 GB（远低于 50% 共享的 ~70 GB 限制！）
 GPUS=0,1,2,3 \
 DATA_ROOT=/data/jepa_duplex_data \
 MODEL_ROOT=/data/models \
-LLM_PATH=/data/models/Qwen2.5-Omni-7B-Thinker-NoEncoder \
 bash scripts/exp_h200_veomni_tts585h.sh
 ```
 
 ```bash
-# 方式 2（更快看对比）：先用 4 卡快速跑完 T0，然后拆成 2×H200 (T2) vs 2×H200 (T3) 同时并行对决！
+# 方式 2（双路同时并行对决）：先用 4 卡快速跑完 T0，然后拆成 2×H200 (T2) vs 2×H200 (T3) 同时跑
+# （注：2 卡分片 30B 时每卡基座约 ~30.5 GB，若每卡可用显存 ~70 GB，建议加 BATCH_SIZE=8 MAX_TOKENS_PER_GPU=2400 保稳）
 GPUS=0,1,2,3 STAGE=t0 DATA_ROOT=/data/jepa_duplex_data MODEL_ROOT=/data/models bash scripts/exp_h200_veomni_tts585h.sh
 
-nohup env GPUS=0,1 MASTER_PORT=29611 STAGE=t2 DATA_ROOT=/data/jepa_duplex_data MODEL_ROOT=/data/models \
-  bash scripts/exp_h200_veomni_tts585h.sh > tts7b_t2.log 2>&1 &
+nohup env GPUS=0,1 MASTER_PORT=29611 STAGE=t2 BATCH_SIZE=8 MAX_TOKENS_PER_GPU=2400 \
+  DATA_ROOT=/data/jepa_duplex_data MODEL_ROOT=/data/models \
+  bash scripts/exp_h200_veomni_tts585h.sh > tts30b_t2.log 2>&1 &
 
-nohup env GPUS=2,3 MASTER_PORT=29612 STAGE=t3 DATA_ROOT=/data/jepa_duplex_data MODEL_ROOT=/data/models \
-  bash scripts/exp_h200_veomni_tts585h.sh > tts7b_t3.log 2>&1 &
+nohup env GPUS=2,3 MASTER_PORT=29612 STAGE=t3 BATCH_SIZE=8 MAX_TOKENS_PER_GPU=2400 \
+  DATA_ROOT=/data/jepa_duplex_data MODEL_ROOT=/data/models \
+  bash scripts/exp_h200_veomni_tts585h.sh > tts30b_t3.log 2>&1 &
 ```
 
 ### 2. `Qwen3-Omni-30B-A3B` 大规模 ASR + Clean-Target JEPA

@@ -727,17 +727,25 @@ def main() -> None:
     model = QwenCodecFreeTTSModel(cfg).to(device)
     sd = torch.load(args.ckpt, map_location=device)
     missing, unexpected = model.load_state_dict(sd, strict=False)
-    print(f"[Diag:{args.head_type}] Loaded {args.ckpt} (unexpected={len(unexpected)})")
+    try:
+        from jepa_duplex.veomni_accel import patch_qwen3_moe_fused_experts
+
+        n_moe, moe_bk = patch_qwen3_moe_fused_experts(model, "auto", device)
+    except Exception:
+        n_moe, moe_bk = 0, "eager"
+    print(f"[Diag:{args.head_type}] Loaded {args.ckpt} (unexpected={len(unexpected)}, fused_moe={n_moe}:{moe_bk})")
     model.eval()
 
+    # When >=2 GPUs are visible (e.g. 61 GB 30B-A3B on 50%-shared H200), place Whisper & WavLM on cuda:1!
+    aux_device = torch.device("cuda:1") if (device.type == "cuda" and torch.cuda.device_count() > 1) else device
     vocos = VocosMelHelper(args.vocos_dir, device=device, patch_frames=args.patch_frames)
     whisper_path = args.whisper_dir
     if os.path.isdir(whisper_path) and not os.path.exists(os.path.join(whisper_path, "config.json")):
         snaps = [os.path.join(whisper_path, d) for d in os.listdir(whisper_path) if not d.startswith(".")]
         if snaps:
             whisper_path = sorted(snaps)[0]
-    asr = LocalWhisperASR(whisper_path, device=device)
-    spk_sim = LocalSpeakerSimEvaluator(args.hf_cache, device=device)
+    asr = LocalWhisperASR(whisper_path, device=aux_device)
+    spk_sim = LocalSpeakerSimEvaluator(args.hf_cache, device=aux_device)
 
     report: Dict[str, object] = {"head_type": args.head_type, "ckpt": args.ckpt}
     print("[1/3] Running Experiment A: Text Reliance Test...")

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # VeOmni 加速版 · 主线 B 一键实验脚本（专为 4 × H200 50% 共享显存 ~70GB/卡 定制）
-# 主干默认：Qwen2.5-Omni-7B-Thinker-NoEncoder（同样支持切换 Qwen3-Omni-30B-A3B-Thinker-NoEncoder）
+# 主干默认：Qwen3-Omni-30B-A3B-Instruct-Thinker-NoEncoder（48 层 128 专家 Top-8 MoE 无编码器主干）
 #
 # 启用加速项：
-#   1. VeOmni / FSDP2 权重分片（7B 基座仅占 ~3.8 GB/卡，自动关闭 grad_checkpointing 提速 ~30%）
-#   2. 动态 Token 预算长度分桶采样（max_tokens_per_gpu=5120，消除 40%+ Mel Padding 空算）
-#   3. 自动探测启用 FlashAttention-3 / FlashAttention-2 + Liger-Kernel 融合算子
-#   4. 若为 30B MoE 主干，自动启用 Hopper cuBLAS / VeOmni Triton 128 专家融合算子
+#   1. VeOmni / FSDP2 权重分片（30B 基座从 61 GB 压至 ~15.2 GB/卡，自动关闭 grad_checkpointing 提速 ~30%）
+#   2. Hopper cuBLAS `torch._grouped_mm` / VeOmni Triton 128 专家融合算子（消灭每步上万次 CPU-GPU 同步阻塞）
+#   3. 动态 Token 预算长度分桶采样（max_tokens_per_gpu=3200，消除 40%+ Mel Padding 空算）
+#   4. 自动探测启用 FlashAttention-3 / FlashAttention-2 + Liger-Kernel 融合算子
 #
 # 用法：
 #   # 一键跑完 T0 -> T2 (无 JEPA) -> T3 (Mid-JEPA + 80% 退出) -> Diagnostics
@@ -35,16 +35,24 @@ STAGE="${STAGE:-all}"  # all | t0 | t1 | t2 | t3 | diag
 
 DATA_ROOT="${DATA_ROOT:-/data/jepa_duplex_data}"
 MODEL_ROOT="${MODEL_ROOT:-/data/models}"
-LLM_PATH="${LLM_PATH:-${MODEL_ROOT}/Qwen2.5-Omni-7B-Thinker-NoEncoder}"
+if [[ -z "${LLM_PATH:-}" ]]; then
+  if [[ -d "${MODEL_ROOT}/Qwen3-Omni-30B-A3B-Instruct-Thinker-NoEncoder" ]]; then
+    LLM_PATH="${MODEL_ROOT}/Qwen3-Omni-30B-A3B-Instruct-Thinker-NoEncoder"
+  elif [[ -d "${MODEL_ROOT}/Qwen3-Omni-30B-A3B-Thinker-NoEncoder" ]]; then
+    LLM_PATH="${MODEL_ROOT}/Qwen3-Omni-30B-A3B-Thinker-NoEncoder"
+  else
+    LLM_PATH="${MODEL_ROOT}/Qwen3-Omni-30B-A3B-Instruct-Thinker-NoEncoder"
+  fi
+fi
 VOCOS_DIR="${VOCOS_DIR:-${DATA_ROOT}/vocos_24khz}"
 WHISPER_DIR="${WHISPER_DIR:-${MODEL_ROOT}/whisper-large-v3}"
-OUT_ROOT="${OUT_ROOT:-${REPO_ROOT}/runs/b_veomni_omni7b_tts585h}"
-VEOMNI_CFG="${VEOMNI_CFG:-${REPO_ROOT}/configs/veomni/h200_4gpu_qwen25_omni_7b_tts.yaml}"
+OUT_ROOT="${OUT_ROOT:-${REPO_ROOT}/runs/b_veomni_omni30b_tts585h}"
+VEOMNI_CFG="${VEOMNI_CFG:-${REPO_ROOT}/configs/veomni/h200_4gpu_qwen3_omni_30b_tts.yaml}"
 VEOMNI_SRC="${VEOMNI_SRC:-}"
 
-BATCH_SIZE="${BATCH_SIZE:-16}"
-GRAD_ACCUM="${GRAD_ACCUM:-$(( 128 / (NPROC * BATCH_SIZE) > 0 ? 128 / (NPROC * BATCH_SIZE) : 1 ))}"
-MAX_TOKENS_PER_GPU="${MAX_TOKENS_PER_GPU:-5120}"
+BATCH_SIZE="${BATCH_SIZE:-12}"
+GRAD_ACCUM="${GRAD_ACCUM:-$(( 96 / (NPROC * BATCH_SIZE) > 0 ? 96 / (NPROC * BATCH_SIZE) : 1 ))}"
+MAX_TOKENS_PER_GPU="${MAX_TOKENS_PER_GPU:-3200}"
 LORA_RANK="${LORA_RANK:-128}"
 LORA_ALPHA="${LORA_ALPHA:-256}"
 NUM_WORKERS="${NUM_WORKERS:-6}"
@@ -84,7 +92,7 @@ run_t0() {
     --lora-rank "${LORA_RANK}" --lora-alpha "${LORA_ALPHA}" \
     "${t0_data_args[@]}" \
     --aux-mode none --epochs "${T0_EPOCHS:-2}" --p-noise 0.0 --skip-final-test \
-    --batch-size 24 --grad-accum 1 --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU}" \
+    --batch-size 16 --grad-accum 1 --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU}" \
     --eval-batch-size 32 --lr-proj 8e-4 --lr-lora 2e-4 --num-workers "${NUM_WORKERS}" \
     --dev-max-samples 800 --dev-other-max-samples 0 \
     --out-dir "${OUT_ROOT}/t0_vocos585h_asr"
@@ -140,7 +148,7 @@ run_diag() {
   echo ">>> [VeOmni-B Step T-Diag] 4D Zero-Cost TTS Diagnostics on T2 vs T3 ..."
   for arm in t2_585h_antidrift_nojepa t3_585h_antidrift_midjepa; do
     if [[ -f "${OUT_ROOT}/${arm}/best_tts.pt" ]]; then
-      CUDA_VISIBLE_DEVICES="${_GPU_ARR[0]}" python3 scripts/eval_p0_2_diagnostics.py \
+      CUDA_VISIBLE_DEVICES="${GPUS}" python3 scripts/eval_p0_2_diagnostics.py \
         --model-path "${LLM_PATH}" --data-root "${DATA_ROOT}/libritts_r" \
         --vocos-dir "${VOCOS_DIR}" --whisper-dir "${WHISPER_DIR}" \
         --head-type melle --patch-frames 4 --sys-proj-type mlp2 \
