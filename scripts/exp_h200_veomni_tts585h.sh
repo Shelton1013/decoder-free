@@ -106,7 +106,7 @@ TTS_COMMON=(
   --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU}"
   --lr-head 4e-4 --lr-lora 1.5e-4 --num-workers "${NUM_WORKERS}"
   --eval-samples "${EVAL_SAMPLES:-80}" --final-eval-samples "${FINAL_EVAL_SAMPLES:-250}"
-  --eval-every-epochs "${EVAL_EVERY_EPOCHS:-1}"
+  --eval-every-epochs "${EVAL_EVERY_EPOCHS:-1}" --eval-every-steps "${EVAL_EVERY_STEPS:-1500}"
 )
 
 run_t1() {

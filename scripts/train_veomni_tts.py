@@ -452,6 +452,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--eval-samples", type=int, default=80)
     parser.add_argument("--final-eval-samples", type=int, default=250)
     parser.add_argument("--eval-every-epochs", type=int, default=1)
+    parser.add_argument("--eval-every-steps", type=int, default=0, help="Optional mid-epoch dev TTS eval every N optimizer steps")
     parser.add_argument("--init-asr-lora-ckpt", type=str, default="")
     parser.add_argument("--num-workers", type=int, default=6)
     parser.add_argument("--seed", type=int, default=42)
@@ -757,6 +758,62 @@ def _run_tts_main(args: argparse.Namespace, vo_cfg, dist_info: DistInfo) -> None
                         mf.write(json.dumps(rec) + "\n")
                 a_sp = a_spec = a_stop = a_kl = a_asr = a_ctc = a_ctcb = a_mctc = a_mctcb = a_jepa = a_cos = a_std = 0.0
                 mc = 0
+
+                if opt_step % 500 == 0:
+                    mid_sd = model.export_state_dict()
+                    if dist_info.is_main:
+                        ckpt_tmp = os.path.join(args.out_dir, "last_tts.pt.tmp")
+                        torch.save(mid_sd, ckpt_tmp)
+                        os.replace(ckpt_tmp, os.path.join(args.out_dir, "last_tts.pt"))
+                    del mid_sd
+
+                if args.eval_every_steps > 0 and (opt_step % args.eval_every_steps == 0) and (opt_step % steps_per_epoch != 0):
+                    dist_barrier(dist_info)
+                    mid_wav_dir = os.path.join(args.out_dir, "samples", f"step{opt_step:05d}")
+                    mid_res = evaluate_tts_veomni(
+                        model,
+                        accel,
+                        dev_ds,
+                        vocos,
+                        mvn,
+                        device,
+                        out_wav_dir=mid_wav_dir,
+                        n_samples=args.eval_samples,
+                        cfg_scale=args.eval_cfg_scale,
+                        stop_threshold=args.stop_threshold,
+                        whisper_eval=whisper_eval,
+                        dist_info=dist_info,
+                    )
+                    mid_sd2 = model.export_state_dict()
+                    if dist_info.is_main:
+                        mrec = {
+                            "type": "dev_eval_step",
+                            "engine": "veomni",
+                            "head_type": args.head_type,
+                            "enable_jepa": args.enable_jepa,
+                            "jepa_predictor_mode": args.jepa_predictor_mode,
+                            "epoch": epoch,
+                            "step": opt_step,
+                            **mid_res,
+                        }
+                        print(json.dumps(mrec), flush=True)
+                        with metrics_file.open("a", encoding="utf-8") as mf:
+                            mf.write(json.dumps(mrec) + "\n")
+                        mcand = [
+                            float(v["whisper_wer"])  # type: ignore[index]
+                            for k_m, v in mid_res.items()
+                            if k_m.startswith("steps_1") and float(v["whisper_wer"]) >= 0  # type: ignore[index]
+                        ]
+                        ms1 = min(mcand) if mcand else -1.0
+                        best_tts_p = os.path.join(args.out_dir, "best_tts.pt")
+                        if (ms1 >= 0 and ms1 < best_wer) or (not os.path.exists(best_tts_p)):
+                            if ms1 >= 0 and ms1 < best_wer:
+                                best_wer = ms1
+                            torch.save(mid_sd2, best_tts_p)
+                    del mid_sd2
+                    dist_barrier(dist_info)
+                    model.train()
+
                 if args.max_steps > 0 and opt_step >= args.max_steps:
                     break
 

@@ -160,7 +160,8 @@ python3 scripts/build_large_scale_manifests.py \
 | 实验代号 | `scripts/` 一键启动脚本 | 底层 Python 入口 | 一行启动示例（支持 `GPUS=0,1,2,3` 选卡与 `STAGE=...` 单跑某步） |
 | :--- | :--- | :--- | :--- |
 | **主线 B · VeOmni 加速版 ★★**<br>(`4×H200` 585h 抗漂移 TTS, FSDP2 + 动态打包) | **`scripts/exp_h200_veomni_tts585h.sh`** | `scripts/train_veomni_tts.py`<br>+ `train_veomni_asr.py` | `GPUS=0,1,2,3 DATA_ROOT=/data/jepa_duplex_data MODEL_ROOT=/data/models bash scripts/exp_h200_veomni_tts585h.sh` |
-| **主线 A · VeOmni 加速版 ★★**<br>(`4×H200` `30B-A3B` FSDP2 + 128 专家融合算子) | **`scripts/exp_h200_veomni_asr.sh`** | `scripts/train_veomni_asr.py` | `GPUS=0,1,2,3 DATA_ROOT=/data/jepa_duplex_data MODEL_ROOT=/data/models bash scripts/exp_h200_veomni_asr.sh` |
+| **主线 A1 · VeOmni 加速版 ★★**<br>(`4×H200` `30B-A3B` 100h + 5kh 无标注 JEPA) | **`scripts/exp_h200_veomni_asr.sh`** | `scripts/train_veomni_asr.py` | `GPUS=0,1,2,3 DATA_ROOT=/data/jepa_duplex_data MODEL_ROOT=/data/models bash scripts/exp_h200_veomni_asr.sh` |
+| **主线 A2 · VeOmni 加速版 ★★**<br>(`4×H200` `30B-A3B` 960h + 5kh 无标注 JEPA) | **`scripts/exp_h200_veomni_a2_960h.sh`** | `scripts/train_veomni_asr.py` | `GPUS=0,1,2,3 DATA_ROOT=/data/jepa_duplex_data MODEL_ROOT=/data/models bash scripts/exp_h200_veomni_a2_960h.sh` |
 | **主线 A1（标准 DDP 版）**<br>(`100h` 标注 + `5,193h` 无标注) | **`scripts/exp_a1_100h_ll5k.sh`** | `scripts/run_p0_3_qwen_jepa.py` | `GPUS=0,1,2,3 DATA_ROOT=/data/jepa_duplex_data MODEL_ROOT=/data/models bash scripts/exp_a1_100h_ll5k.sh` |
 | **主线 A2（标准 DDP 版）**<br>(`960h` 标注 + `5,193h` 无标注) | **`scripts/exp_a2_960h_ll5k.sh`** | `scripts/run_p0_3_qwen_jepa.py` | `GPUS=0,1,2,3 DATA_ROOT=/data/jepa_duplex_data MODEL_ROOT=/data/models bash scripts/exp_a2_960h_ll5k.sh` |
 | **主线 B（标准 DDP 版）**<br>(`585h/960h T0` → `585h` 抗漂移 TTS) | **`scripts/exp_b_tts585h.sh`** | `scripts/run_p0_2_qwen_tts.py`<br>+ `eval_p0_2_diagnostics.py` | `GPUS=0,1,2,3 DATA_ROOT=/data/jepa_duplex_data MODEL_ROOT=/data/models bash scripts/exp_b_tts585h.sh` |
