@@ -44,6 +44,7 @@ from jepa_duplex.dist_utils import (
     broadcast_trainable_and_ema,
     cleanup_distributed,
     dist_barrier,
+    gather_list_across_ranks,
     init_distributed,
 )
 from jepa_duplex.qwen_p0_tts import QwenCodecFreeTTSModel, QwenTTSConfig
@@ -340,6 +341,7 @@ def main() -> None:
     parser.add_argument("--eval-samples", type=int, default=24)
     parser.add_argument("--final-eval-samples", type=int, default=200, help="Number of test-clean utterances evaluated on best checkpoint")
     parser.add_argument("--eval-every-epochs", type=int, default=2, help="Run dev TTS generation eval every N epochs (plus ep 1 & final)")
+    parser.add_argument("--eval-every-steps", type=int, default=0, help="Optional mid-epoch dev TTS eval every N optimizer steps (0 = epoch-end only)")
     parser.add_argument(
         "--init-asr-lora-ckpt",
         type=str,
@@ -655,8 +657,63 @@ def _run_tts_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
                 a_sp = a_spec = a_stop = a_kl = a_asr = a_ctc = a_ctcb = a_mctc = a_mctcb = a_jepa = a_cos = a_std = 0.0
                 mc = 0
 
+                if dist_info.is_main and opt_step % 500 == 0:
+                    ckpt_tmp = os.path.join(args.out_dir, "last_tts.pt.tmp")
+                    torch.save(model.export_state_dict(), ckpt_tmp)
+                    os.replace(ckpt_tmp, os.path.join(args.out_dir, "last_tts.pt"))
+
+                if args.eval_every_steps > 0 and (opt_step % args.eval_every_steps == 0) and (opt_step % steps_per_epoch != 0):
+                    dist_barrier(dist_info)
+                    mid_wav_dir = os.path.join(args.out_dir, "samples", f"step{opt_step:05d}")
+                    mid_res = evaluate_tts(
+                        model,
+                        dev_ds,
+                        vocos,
+                        mvn,
+                        device,
+                        out_wav_dir=mid_wav_dir,
+                        n_samples=args.eval_samples,
+                        cfg_scale=args.eval_cfg_scale,
+                        stop_threshold=args.stop_threshold,
+                        whisper_eval=whisper_eval,
+                        dist_info=dist_info,
+                    )
+                    if dist_info.is_main:
+                        mrec = {
+                            "type": "dev_eval_step",
+                            "head_type": args.head_type,
+                            "enable_jepa": args.enable_jepa,
+                            "jepa_predictor_mode": args.jepa_predictor_mode,
+                            "epoch": epoch,
+                            "step": opt_step,
+                            **mid_res,
+                        }
+                        print(json.dumps(mrec), flush=True)
+                        with metrics_file.open("a", encoding="utf-8") as mf:
+                            mf.write(json.dumps(mrec) + "\n")
+                        mcand = [
+                            float(v["whisper_wer"])  # type: ignore[index]
+                            for k_m, v in mid_res.items()
+                            if k_m.startswith("steps_1") and float(v["whisper_wer"]) >= 0  # type: ignore[index]
+                        ]
+                        ms1 = min(mcand) if mcand else -1.0
+                        best_tts_p = os.path.join(args.out_dir, "best_tts.pt")
+                        if (ms1 >= 0 and ms1 < best_wer) or (not os.path.exists(best_tts_p)):
+                            if ms1 >= 0 and ms1 < best_wer:
+                                best_wer = ms1
+                            torch.save(model.export_state_dict(), best_tts_p)
+                    dist_barrier(dist_info)
+                    model.train()
+
                 if args.max_steps > 0 and opt_step >= args.max_steps:
                     break
+
+        # Always persist epoch checkpoint BEFORE distributed evaluation so weights are safe on disk!
+        if dist_info.is_main:
+            ckpt_tmp = os.path.join(args.out_dir, "last_tts.pt.tmp")
+            torch.save(model.export_state_dict(), ckpt_tmp)
+            os.replace(ckpt_tmp, os.path.join(args.out_dir, "last_tts.pt"))
+        dist_barrier(dist_info)
 
         # Evaluate across all DDP ranks in parallel
         ev_every = max(1, int(args.eval_every_epochs))

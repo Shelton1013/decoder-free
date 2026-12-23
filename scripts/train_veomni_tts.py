@@ -760,6 +760,14 @@ def _run_tts_main(args: argparse.Namespace, vo_cfg, dist_info: DistInfo) -> None
                 if args.max_steps > 0 and opt_step >= args.max_steps:
                     break
 
+        # Collective DTensor export BEFORE evaluation so epoch weights are always safely persisted first!
+        tts_sd = model.export_state_dict()
+        if dist_info.is_main:
+            ckpt_tmp = os.path.join(args.out_dir, "last_tts.pt.tmp")
+            torch.save(tts_sd, ckpt_tmp)
+            os.replace(ckpt_tmp, os.path.join(args.out_dir, "last_tts.pt"))
+        dist_barrier(dist_info)
+
         ev_every = max(1, int(args.eval_every_epochs))
         did_eval = False
         eval_res: Dict[str, object] = {}
@@ -781,36 +789,32 @@ def _run_tts_main(args: argparse.Namespace, vo_cfg, dist_info: DistInfo) -> None
                 dist_info=dist_info,
             )
 
-        # Collective DTensor export across ALL ranks, save on rank 0
-        tts_sd = model.export_state_dict()
-        if dist_info.is_main:
-            if did_eval:
-                rec = {
-                    "type": "dev_eval",
-                    "engine": "veomni",
-                    "head_type": args.head_type,
-                    "enable_jepa": args.enable_jepa,
-                    "jepa_predictor_mode": args.jepa_predictor_mode,
-                    "epoch": epoch,
-                    "step": opt_step,
-                    **eval_res,
-                }
-                print(json.dumps(rec), flush=True)
-                with metrics_file.open("a", encoding="utf-8") as mf:
-                    mf.write(json.dumps(rec) + "\n")
+        if dist_info.is_main and did_eval:
+            rec = {
+                "type": "dev_eval",
+                "engine": "veomni",
+                "head_type": args.head_type,
+                "enable_jepa": args.enable_jepa,
+                "jepa_predictor_mode": args.jepa_predictor_mode,
+                "epoch": epoch,
+                "step": opt_step,
+                **eval_res,
+            }
+            print(json.dumps(rec), flush=True)
+            with metrics_file.open("a", encoding="utf-8") as mf:
+                mf.write(json.dumps(rec) + "\n")
 
-                cand_wers = [
-                    float(v["whisper_wer"])  # type: ignore[index]
-                    for k_mode, v in eval_res.items()
-                    if k_mode.startswith("steps_1") and float(v["whisper_wer"]) >= 0  # type: ignore[index]
-                ]
-                s1_wer = min(cand_wers) if cand_wers else -1.0
-                best_tts_p = os.path.join(args.out_dir, "best_tts.pt")
-                if (s1_wer >= 0 and s1_wer < best_wer) or (not os.path.exists(best_tts_p)):
-                    if s1_wer >= 0 and s1_wer < best_wer:
-                        best_wer = s1_wer
-                    torch.save(tts_sd, best_tts_p)
-            torch.save(tts_sd, os.path.join(args.out_dir, "last_tts.pt"))
+            cand_wers = [
+                float(v["whisper_wer"])  # type: ignore[index]
+                for k_mode, v in eval_res.items()
+                if k_mode.startswith("steps_1") and float(v["whisper_wer"]) >= 0  # type: ignore[index]
+            ]
+            s1_wer = min(cand_wers) if cand_wers else -1.0
+            best_tts_p = os.path.join(args.out_dir, "best_tts.pt")
+            if (s1_wer >= 0 and s1_wer < best_wer) or (not os.path.exists(best_tts_p)):
+                if s1_wer >= 0 and s1_wer < best_wer:
+                    best_wer = s1_wer
+                torch.save(tts_sd, best_tts_p)
         del tts_sd
         dist_barrier(dist_info)
 
