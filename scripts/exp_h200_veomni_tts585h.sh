@@ -74,6 +74,18 @@ mkdir -p "${OUT_ROOT}"
 run_t0() {
   local lt_dir="${DATA_ROOT}/libritts_r"
   local t0_data_args=()
+  # Auto-index freshly extracted LibriTTS-R directories into manifest_*.jsonl if not yet built
+  python3 - "${lt_dir}" << 'PY' || true
+import os, sys
+from jepa_duplex.data_p0_tts import load_libritts_r_manifest
+lt = sys.argv[1]
+if os.path.isdir(lt):
+    for sp in ("train-clean-100", "train-clean-360", "train-other-500", "dev-clean", "test-clean"):
+        try:
+            load_libritts_r_manifest(lt, sp)
+        except Exception:
+            pass
+PY
   if [[ -f "${lt_dir}/manifest_train-clean-100.jsonl" && -f "${lt_dir}/manifest_train-clean-360.jsonl" && -f "${lt_dir}/manifest_train-other-500.jsonl" ]]; then
     echo ">>> [VeOmni-B Step T0] Native-24kHz LibriTTS-R 585h Shared Backbone (${T0_EPOCHS:-2} Epochs) ..."
     t0_data_args=(

@@ -42,6 +42,23 @@ pip install --no-index --find-links=/data/offline_wheels --no-deps liger-kernel
 
 ## 三、`4 × H200` 一键启动指令
 
+### 0. 先做全链路快速打通验证：仅用 `train_clean_100` 子集（`~18 GB`，无需等全量 585h 传完！）
+只需先把 `train_clean_100.tar.gz`、`dev_clean.tar.gz`、`test_clean.tar.gz` 三个小包放到 `${DATA_ROOT}/libritts_r/`（甚至不用手动解压，脚本会自动检测解压并生成 JSONL 索引）：
+
+```bash
+# 第一步（强烈推荐，仅需 5~8 分钟）：20 步极速全链路冒烟验证 (T0 -> T2 -> T3 + 真实合成 wav + Whisper 评测)
+SMOKE=1 GPUS=0,1,2,3 \
+DATA_ROOT=/data/jepa_duplex_data \
+MODEL_ROOT=/data/models \
+bash scripts/exp_h200_veomni_tts100h_pilot.sh
+
+# 第二步（可选）：直接用 train-clean-100 (53.8h) 跑完整小规模 T2 vs T3 收敛对比
+GPUS=0,1,2,3 \
+DATA_ROOT=/data/jepa_duplex_data \
+MODEL_ROOT=/data/models \
+bash scripts/exp_h200_veomni_tts100h_pilot.sh
+```
+
 ### 1. 最高优先级：`Qwen3-Omni-30B-A3B` 全量 **585h LibriTTS-R Zero-Shot TTS**
 对应默认配置：`configs/veomni/h200_4gpu_qwen3_omni_30b_tts.yaml`（FSDP2 ZeRO-3 将 61 GB 30B 主干压至 `~15.2 GB/卡` + 128 专家融合算子 + 关闭重算 + `max_tokens_per_gpu=3200`；脚本会自动匹配 `${MODEL_ROOT}/Qwen3-Omni-30B-A3B-Instruct-Thinker-NoEncoder` 或 `Qwen3-Omni-30B-A3B-Thinker-NoEncoder`）：
 
