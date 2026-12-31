@@ -25,7 +25,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from .data_p0 import normalize_english_text
 from .meanflow import AdaLNResBlock, SinusoidalTimeEmbed, TemporalAdaLNBlock
 from .mel_ctc_ear import MelCTCEar
-from .qwen_p0_asr import build_jepa_probe, resolve_lora_target_modules
+from .qwen_p0_asr import ASR_PROMPT, build_jepa_probe, resolve_lora_target_modules
 
 _CTC_ALPHABET = " abcdefghijklmnopqrstuvwxyz'"
 _CTC_CHAR2IDX = {c: idx + 1 for idx, c in enumerate(_CTC_ALPHABET)}
@@ -190,6 +190,11 @@ class QwenTTSConfig:
     jepa_ema_decay: float = 0.996
     lambda_jepa: float = 0.2
     jepa_warmup_steps: int = 200
+    # Unified Single-Checkpoint Dual-Task (Mode 2: Merge Stage-A ASR LoRA -> Base + Fresh Shared LoRA_2)
+    init_asr_lora_ckpt: str = ""
+    merge_asr_lora_init: bool = False
+    merge_asr_lora_alpha: int = 0
+    asr_loss_verbatim: bool = False
     dtype: str = "bfloat16"
 
     @property
@@ -695,6 +700,48 @@ class QwenCodecFreeTTSModel(nn.Module):
             else (is_moe_backbone or total_base_params >= 2_500_000_000)
         )
 
+        # Mode-2 Unified Dual-Task Init: Permanently fuse Stage-A ASR LoRA into frozen base_llm
+        # (`W_1 = W_0 + B_asr @ A_asr`) BEFORE attaching fresh zero-initialized Stage-B shared LoRA_2!
+        self._asr_lora_already_merged: bool = False
+        self._merged_asr_lora_tensors: int = 0
+        self._last_asr_init_proj_tensors: int = 0
+        pending_asr_state: Optional[Dict[str, torch.Tensor]] = None
+        if cfg.merge_asr_lora_init and cfg.init_asr_lora_ckpt:
+            raw_asr = torch.load(cfg.init_asr_lora_ckpt, map_location="cpu")
+            st_asr = raw_asr["weights"] if isinstance(raw_asr, dict) and "weights" in raw_asr else raw_asr
+            stage_a_lora: Dict[str, torch.Tensor] = {}
+            r_stage_a = 0
+            for k, v in st_asr.items():
+                if ("lora_" in k) and (not k.startswith("ema_")) and (".ema." not in k):
+                    sub_k = k[len("llm.") :] if k.startswith("llm.") else k
+                    stage_a_lora[sub_k] = v
+                    if r_stage_a == 0 and "lora_A" in sub_k and v.ndim == 2:
+                        r_stage_a = int(v.shape[0])
+            if not stage_a_lora or r_stage_a <= 0:
+                raise RuntimeError(f"No valid Stage-A LoRA tensors found in {cfg.init_asr_lora_ckpt}")
+            alpha_stage_a = cfg.merge_asr_lora_alpha if cfg.merge_asr_lora_alpha > 0 else (2 * r_stage_a)
+            stage_a_cfg = LoraConfig(
+                r=r_stage_a,
+                lora_alpha=alpha_stage_a,
+                lora_dropout=0.0,
+                bias="none",
+                target_modules=self._lora_targets,
+            )
+            peft_stage_a = get_peft_model(base_llm, stage_a_cfg)
+            peft_sd_keys = set(peft_stage_a.state_dict().keys())
+            missing_stage_a = [k for k in stage_a_lora if k not in peft_sd_keys]
+            if missing_stage_a:
+                raise RuntimeError(f"Stage-A LoRA key mismatch during merge: {missing_stage_a[:5]}")
+            _, unexp_a = peft_stage_a.load_state_dict(stage_a_lora, strict=False)
+            if unexp_a:
+                raise RuntimeError(f"Unexpected Stage-A LoRA keys during merge: {unexp_a[:5]}")
+            base_llm = peft_stage_a.merge_and_unload()
+            for p in base_llm.parameters():
+                p.requires_grad = False
+            self._asr_lora_already_merged = True
+            self._merged_asr_lora_tensors = len(stage_a_lora)
+            pending_asr_state = st_asr
+
         lora_cfg = LoraConfig(
             r=cfg.lora_rank,
             lora_alpha=cfg.lora_alpha,
@@ -737,6 +784,24 @@ class QwenCodecFreeTTSModel(nn.Module):
             )
         self.sys_norm = nn.LayerNorm(self.hidden_dim)
         self.sys_scale = nn.Parameter(torch.tensor(self.min_audio_scale * 1.5, dtype=torch.float32))
+        if pending_asr_state is not None:
+            own_sd = self.state_dict()
+            proj_load: Dict[str, torch.Tensor] = {}
+            for k, v in pending_asr_state.items():
+                if k.startswith("audio_proj."):
+                    dst = "sys_proj." + k[len("audio_proj.") :]
+                elif k.startswith("audio_norm."):
+                    dst = "sys_norm." + k[len("audio_norm.") :]
+                elif k == "audio_scale":
+                    dst = "sys_scale"
+                else:
+                    continue
+                if dst in own_sd and own_sd[dst].shape == v.shape:
+                    proj_load[dst] = v
+            if proj_load:
+                self.load_state_dict(proj_load, strict=False)
+                self._last_asr_init_proj_tensors = len(proj_load)
+            pending_asr_state = None
         self.bos_audio_embed = nn.Parameter(torch.randn(1, self.hidden_dim) * self.min_audio_scale)
         self.mask_audio_embed: Optional[nn.Parameter] = (
             nn.Parameter(torch.randn(1, self.hidden_dim) * self.min_audio_scale)
@@ -921,7 +986,8 @@ class QwenCodecFreeTTSModel(nn.Module):
         return x
 
     def _inner_transformer(self) -> nn.Module:
-        return self.llm.get_base_model().model
+        base = self.llm.get_base_model() if hasattr(self.llm, "get_base_model") else self.llm
+        return base.model
 
     def project_mel(self, mel: torch.Tensor, apply_dropout: bool = True) -> torch.Tensor:
         """[B, K, pf, 100] -> [B, K, d] matched to LLM embedding dtype & scale."""
@@ -1473,12 +1539,15 @@ class QwenCodecFreeTTSModel(nn.Module):
             return None
 
         audio_emb = self.project_mel(target_mel, apply_dropout=False)  # [B, max_K, d]
-        asr_label = (
-            "Transcribe the following speech into phonemes:\n"
-            if self._g2p is not None
-            else "Transcribe the following speech verbatim:\n"
-        )
-        p_emb = self._embed_str(f"<|im_start|>user\n{asr_label}", device)
+        if self.cfg.asr_loss_verbatim:
+            p_emb = self._embed_str(f"<|im_start|>user\n{ASR_PROMPT}\n", device)
+        else:
+            asr_label = (
+                "Transcribe the following speech into phonemes:\n"
+                if self._g2p is not None
+                else "Transcribe the following speech verbatim:\n"
+            )
+            p_emb = self._embed_str(f"<|im_start|>user\n{asr_label}", device)
         s_emb = self._embed_str("<|im_end|>\n<|im_start|>assistant\n", device)
         p_len, s_len = p_emb.size(0), s_emb.size(0)
         eos_id = self.tokenizer.eos_token_id
@@ -1489,7 +1558,12 @@ class QwenCodecFreeTTSModel(nn.Module):
         lens: List[int] = []
         for i in valid_indices:
             k_len = int(target_lens[i].item())
-            target_str = self._format_tts_text(texts[i].strip())
+            if self.cfg.asr_loss_verbatim:
+                target_str = normalize_english_text(texts[i].strip())
+            else:
+                target_str = self._format_tts_text(texts[i].strip())
+            if not target_str:
+                continue
             t_ids = self.tokenizer.encode(target_str, add_special_tokens=False) + [eos_id]
             t_t = torch.tensor(t_ids, device=device, dtype=torch.long)
             seq_i = torch.cat([p_emb, audio_emb[i, :k_len], s_emb, embed_fn(t_t)], dim=0)
@@ -1498,6 +1572,9 @@ class QwenCodecFreeTTSModel(nn.Module):
             seqs.append(seq_i)
             labs.append(lab_i)
             lens.append(seq_i.size(0))
+
+        if not seqs:
+            return None
 
         bv = len(seqs)
         max_l = max(lens)
@@ -1516,6 +1593,76 @@ class QwenCodecFreeTTSModel(nn.Module):
         finally:
             self._capture_mid = prev_cap
         return out.loss
+
+    @torch.no_grad()
+    def generate_asr_text(
+        self,
+        user_mel: torch.Tensor,
+        audio_lens: torch.Tensor,
+        prompt_text: str = ASR_PROMPT,
+        max_new_tokens: int = 96,
+    ) -> List[str]:
+        """Single-checkpoint greedy KV-cache ASR decoding via Shared `sys_proj` + Shared LLM + Frozen `lm_head`."""
+        device = user_mel.device
+        inner = self._inner_transformer()
+        embed_fn = inner.embed_tokens
+        llm_dtype = embed_fn.weight.dtype
+        bsz = user_mel.size(0)
+
+        p_emb = self._embed_str(f"<|im_start|>user\n{prompt_text}\n", device)
+        s_emb = self._embed_str("<|im_end|>\n<|im_start|>assistant\n", device)
+        pad_emb = embed_fn(torch.tensor([self.tokenizer.pad_token_id], device=device, dtype=torch.long))[0]
+        audio_emb = self.project_mel(user_mel, apply_dropout=False)
+
+        seqs: List[torch.Tensor] = []
+        for i in range(bsz):
+            a_len = int(audio_lens[i].item())
+            seqs.append(torch.cat([p_emb, audio_emb[i, :a_len], s_emb], dim=0))
+
+        max_len = max(s.size(0) for s in seqs)
+        inputs_embeds = pad_emb[None, None, :].expand(bsz, max_len, -1).clone().to(llm_dtype)
+        attention_mask = torch.zeros((bsz, max_len), device=device, dtype=torch.long)
+        for i, s in enumerate(seqs):
+            L = s.size(0)
+            inputs_embeds[i, max_len - L :] = s
+            attention_mask[i, max_len - L :] = 1
+
+        prev_cap = self._capture_mid
+        self._capture_mid = False
+        self.llm.config.use_cache = True
+        inner.config.use_cache = True
+        try:
+            gen_ids = self.llm.generate(
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                use_cache=True,
+                pad_token_id=self.tokenizer.pad_token_id,
+                eos_token_id=self.tokenizer.eos_token_id,
+            )
+        finally:
+            self._capture_mid = prev_cap
+            self.llm.config.use_cache = False
+            inner.config.use_cache = False
+        return [self.tokenizer.decode(ids, skip_special_tokens=True).strip() for ids in gen_ids]
+
+    @torch.no_grad()
+    def merge_for_single_weight_inference(self) -> None:
+        """Fuse Stage-B LoRA_2 into base_llm (`W_final = W_0 + LoRA_ASR + LoRA_2`) and delete all training-only heads."""
+        if hasattr(self.llm, "set_adapter"):
+            self.llm.set_adapter("default")
+        if hasattr(self.llm, "delete_adapter") and hasattr(self.llm, "peft_config") and "ema" in self.llm.peft_config:
+            self.llm.delete_adapter("ema")
+        if hasattr(self.llm, "merge_and_unload"):
+            self.llm = self.llm.merge_and_unload()
+        self.jepa_predictor = None
+        self.ema_sys_proj = None
+        self.ema_sys_norm = None
+        self.ema_sys_scale = None
+        self.ema_shallow_layers = None
+        self.ctc_head = None
+        self.mel_ctc_ear = None
 
     @torch.no_grad()
     def synthesize_mel(
@@ -1645,10 +1792,11 @@ class QwenCodecFreeTTSModel(nn.Module):
     def load_asr_lora_init(self, ckpt_path: str, transfer_proj: bool = True) -> int:
         """Warm-start Qwen LLM LoRA layers (and unified `audio_proj -> sys_proj` when shapes match!) from ASR ckpt.
 
-        When ASR was trained with `--audio-preset vocos24k_43ms` (`patch_dim=400`) and TTS uses
-        `--patch-frames 4 --sys-proj-type mlp2`, BOTH the input projector (`audio_proj/norm/scale`)
-        AND all 100% of LLM LoRA tensors transfer with zero frame-rate or feature mismatch!
+        When `cfg.merge_asr_lora_init=True`, Stage-A LoRA was ALREADY permanently merged into `base_llm`
+        and `audio_proj -> sys_proj` transferred in `__init__`, leaving Stage-B `LoRA_2` cleanly zero-initialized!
         """
+        if getattr(self, "_asr_lora_already_merged", False):
+            return int(self._merged_asr_lora_tensors + self._last_asr_init_proj_tensors)
         raw = torch.load(ckpt_path, map_location="cpu")
         state = raw["weights"] if isinstance(raw, dict) and "weights" in raw else raw
         load_map: Dict[str, torch.Tensor] = {

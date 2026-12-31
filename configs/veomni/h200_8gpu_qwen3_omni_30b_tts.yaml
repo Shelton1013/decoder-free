@@ -1,0 +1,31 @@
+# VeOmni Single-Node 8 x NVIDIA H200 Recipe for 585h & Libriheavy 50,000h Codec-Free TTS
+# Backbone: Qwen3-Omni-30B-A3B-Instruct-Thinker-NoEncoder (48L, 128-Expert Top-8 MoE, Audio Tower/Talker/MTP Deleted)
+#
+# Tuned specifically for 1-node 8 x H200 stability & throughput:
+#   1. FSDP2 ZeRO-3 (`fsdp_mode: fsdp2`, `reshard_after_forward: true`) across 8 GPUs:
+#      Shards 61 GB frozen 30B MoE base to ~7.6 GB/GPU.
+#   2. `grad_checkpointing: true`:
+#      Eliminates OOM spikes on long ICL reference+phoneme prefixes during 2-pass 25% Scheduled Sampling + Mid-JEPA.
+#   3. Divisible 8-GPU batching (`micro_batch_size: 12`, `grad_accum: 1` -> 96 global utterances/step)
+#      with Dynamic Token-Budget Length-Balanced Packing (`max_tokens_per_gpu: 3200`) + Hopper Grouped-GEMM MoE.
+
+model:
+  model_path: /data/models/Qwen3-Omni-30B-A3B-Instruct-Thinker-NoEncoder
+  ops_implementation:
+    moe_implementation: auto          # auto -> veomni_triton -> hopper_grouped_mm (H200 sm_90) -> triton_grouped_mm
+    attn_implementation: auto         # auto -> flash_attention_3 -> flash_attention_2 -> sdpa
+  lora_config:
+    rank: 128
+    alpha: 256
+  accelerator:
+    ulysses_size: 1
+    ep_size: 1
+    fsdp_config:
+      fsdp_mode: fsdp2
+      reshard_after_forward: true
+
+train:
+  micro_batch_size: 12                # 12 x 8 GPUs x 1 accum = 96 global batch (cleanly divisible across 8 GPUs)
+  grad_accum: 1
+  max_tokens_per_gpu: 3200
+  grad_checkpointing: true

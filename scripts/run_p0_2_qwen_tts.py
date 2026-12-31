@@ -29,7 +29,16 @@ import soundfile as sf
 import torch
 from torch.utils.data import DataLoader
 
-from jepa_duplex.data_p0 import LengthBucketBatchSampler, normalize_english_text, resample_to_24k
+from jepa_duplex.config import AudioConfig
+from jepa_duplex.data_p0 import (
+    LengthBucketBatchSampler,
+    MusanNoisePool,
+    P0ASRDataset,
+    collate_p0_asr,
+    load_librispeech_splits,
+    normalize_english_text,
+    resample_to_24k,
+)
 from jepa_duplex.data_p0_tts import (
     P0TTSDataset,
     VocosMelHelper,
@@ -348,6 +357,20 @@ def main() -> None:
         default="",
         help="Optional trained ASR checkpoint (e.g. 460h best_inference.pt) to warm-start all Qwen LoRA layers",
     )
+    parser.add_argument(
+        "--merge-asr-lora-init",
+        action="store_true",
+        help="Mode-2 Unified Dual-Task: merge Stage-A ASR LoRA into frozen base LLM and attach fresh shared LoRA_2",
+    )
+    parser.add_argument("--merge-asr-lora-alpha", type=int, default=0)
+    parser.add_argument(
+        "--asr-loss-verbatim",
+        action="store_true",
+        help="Supervise compute_asr_loss on verbatim lowercase English words (ASR_PROMPT) even when TTS uses --use-g2p",
+    )
+    parser.add_argument("--asr-mix-librispeech-root", type=str, default="", help="Optional data_root containing librispeech/ & musan/ for 16k+24k ASR replay")
+    parser.add_argument("--asr-mix-librispeech-splits", type=str, default="", help="Optional LibriSpeech splits (e.g. train-clean-100) mixed 50/50 into L_ASR")
+    parser.add_argument("--asr-mix-p-noise", type=float, default=0.4, help="MUSAN noise prob on LibriSpeech ASR replay batches")
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -430,14 +453,19 @@ def _run_tts_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
         jepa_horizons=horizons_tuple,
         lambda_jepa=args.lambda_jepa,
         jepa_warmup_steps=args.jepa_warmup_steps,
+        init_asr_lora_ckpt=args.init_asr_lora_ckpt,
+        merge_asr_lora_init=args.merge_asr_lora_init,
+        merge_asr_lora_alpha=args.merge_asr_lora_alpha,
+        asr_loss_verbatim=args.asr_loss_verbatim,
     )
     model = QwenCodecFreeTTSModel(cfg).to(device)
     if args.init_asr_lora_ckpt:
         n_loaded = model.load_asr_lora_init(args.init_asr_lora_ckpt)
         n_proj = getattr(model, "_last_asr_init_proj_tensors", 0)
+        mode_tag = "MERGED-INTO-BASE + FRESH-LORA2 (Mode-2)" if args.merge_asr_lora_init else "IN-PLACE-LORA (Mode-1)"
         if dist_info.is_main:
             print(
-                f"[P0-2:{args.head_type}] Warm-started {n_loaded} tensors (proj_tensors={n_proj}) from ASR ckpt: {args.init_asr_lora_ckpt}",
+                f"[P0-2:{args.head_type}] Warm-started {n_loaded} tensors (proj_tensors={n_proj}, mode={mode_tag}) from ASR ckpt: {args.init_asr_lora_ckpt}",
                 flush=True,
             )
     broadcast_trainable_and_ema(model, dist_info)
@@ -505,6 +533,48 @@ def _run_tts_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
         rank=dist_info.rank,
         world_size=dist_info.world_size,
     )
+    asr_replay_loader: Optional[DataLoader] = None
+    asr_replay_sampler: Optional[LengthBucketBatchSampler] = None
+    asr_replay_iter = None
+    asr_replay_epoch = 1
+    if args.asr_mix_librispeech_root.strip() and args.asr_mix_librispeech_splits.strip() and args.lambda_asr > 0.0:
+        ls_splits = [s.strip() for s in args.asr_mix_librispeech_splits.split(",") if s.strip()]
+        ls_items = load_librispeech_splits(os.path.join(args.asr_mix_librispeech_root, "librispeech"), ls_splits)
+        musan_p = os.path.join(args.asr_mix_librispeech_root, "musan")
+        ls_noise = MusanNoisePool(musan_p, target_sr=24_000, split="train") if os.path.isdir(musan_p) else None
+        ls_audio_cfg = AudioConfig.from_preset("vocos24k_43ms")
+        ls_ds = P0ASRDataset(
+            ls_items,
+            mvn=mvn,
+            cfg=ls_audio_cfg,
+            noise_pool=ls_noise,
+            p_noise=args.asr_mix_p_noise,
+            snr_range=(0.0, 20.0),
+            train_seed=args.seed + 77,
+            vocos_dir=args.vocos_dir,
+        )
+        asr_replay_sampler = LengthBucketBatchSampler(
+            lengths=[it.byte_size for it in ls_items],
+            batch_size=args.batch_size,
+            drop_last=True,
+            seed=args.seed + 77,
+            rank=dist_info.rank,
+            world_size=dist_info.world_size,
+        )
+        asr_replay_sampler.set_epoch(asr_replay_epoch)
+        asr_replay_loader = DataLoader(
+            ls_ds,
+            batch_sampler=asr_replay_sampler,
+            num_workers=max(1, args.num_workers // 2),
+            collate_fn=collate_p0_asr,
+            pin_memory=True,
+        )
+        asr_replay_iter = iter(asr_replay_loader)
+        if dist_info.is_main:
+            print(
+                f"[P0-2:DualTask-ASR-Replay] Enabled 50/50 16k+24k ASR replay on {len(ls_items)} LibriSpeech items (p_noise={args.asr_mix_p_noise})",
+                flush=True,
+            )
     steps_per_epoch = max(1, len(sampler) // args.grad_accum)
     total_opt_steps = args.max_steps if args.max_steps > 0 else steps_per_epoch * args.epochs
     warmup_steps = max(50, int(0.05 * total_opt_steps))
@@ -587,12 +657,29 @@ def _run_tts_main(args: argparse.Namespace, dist_info: DistInfo) -> None:
             if args.lambda_asr > 0.0:
                 do_asr_micro = (args.grad_accum < 2) or (mc % 2 == 0)
                 if do_asr_micro:
-                    asr_loss = model.compute_asr_loss(
-                        target_mel=tgt_mel_d,
-                        target_lens=tgt_lens_d,
-                        texts=batch["texts"],
-                        target_truncated=tgt_trunc_d,
-                    )
+                    use_ls_replay = (asr_replay_iter is not None) and ((opt_step + mc) % 2 == 1)
+                    if use_ls_replay:
+                        try:
+                            ls_b = next(asr_replay_iter)  # type: ignore[arg-type]
+                        except StopIteration:
+                            if asr_replay_sampler is not None:
+                                asr_replay_epoch += 1
+                                asr_replay_sampler.set_epoch(asr_replay_epoch)
+                            asr_replay_iter = iter(asr_replay_loader)  # type: ignore[arg-type]
+                            ls_b = next(asr_replay_iter)
+                        asr_loss = model.compute_asr_loss(
+                            target_mel=ls_b["user_mel"].to(device, non_blocking=True),
+                            target_lens=ls_b["audio_lens"].to(device, non_blocking=True),
+                            texts=ls_b["texts"],
+                            target_truncated=None,
+                        )
+                    else:
+                        asr_loss = model.compute_asr_loss(
+                            target_mel=tgt_mel_d,
+                            target_lens=tgt_lens_d,
+                            texts=batch["texts"],
+                            target_truncated=tgt_trunc_d,
+                        )
                     if asr_loss is not None and torch.isfinite(asr_loss):
                         asr_mult = 2.0 if args.grad_accum >= 2 else 1.0
                         (args.lambda_asr * asr_mult * asr_loss / float(args.grad_accum)).backward()

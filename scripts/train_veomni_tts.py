@@ -32,16 +32,20 @@ import numpy as np
 import soundfile as sf
 import torch
 import torch.distributed as dist
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 
 from jepa_duplex.data_p0 import normalize_english_text, resample_to_24k
 from jepa_duplex.data_p0_tts import (
+    IndexedJSONLTTSDataset,
+    LibriTTSRItem,
     P0TTSDataset,
     VocosMelHelper,
+    build_tts_jsonl_index,
     collate_p0_tts,
     fit_or_load_vocos_mvn,
     load_libritts_r_manifest,
     load_libritts_r_splits,
+    load_tts_jsonl_manifests,
 )
 from jepa_duplex.dist_utils import (
     DistInfo,
@@ -240,7 +244,7 @@ def _synthesize_mel_fsdp_synced(
 def evaluate_tts_veomni(
     model: QwenCodecFreeTTSModel,
     accel: VeOmniAccelerator,
-    eval_ds: P0TTSDataset,
+    eval_ds: Dataset,
     vocos: VocosMelHelper,
     mvn,
     device: torch.device,
@@ -397,6 +401,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-path", type=str, required=True)
     parser.add_argument("--data-root", type=str, default="/data/jepa_duplex_data/libritts_r")
     parser.add_argument("--train-splits", type=str, default="train-clean-100,train-clean-360,train-other-500")
+    parser.add_argument("--train-manifest", type=str, default="", help="Zero-copy JSONL manifest(s) (e.g. Libriheavy 50,000h); overrides --train-splits when set")
+    parser.add_argument("--dev-manifest", type=str, default="", help="Optional dev JSONL manifest (defaults to LibriTTS-R dev-clean under --data-root)")
+    parser.add_argument("--test-manifest", type=str, default="", help="Optional test JSONL manifest (defaults to LibriTTS-R test-clean under --data-root)")
+    parser.add_argument("--mvn-path", type=str, default="", help="Optional explicit 100-bin Vocos MVN .npz path")
+    parser.add_argument("--max-hours-per-epoch", type=float, default=0.0, help=">0 splits 50,000h into non-overlapping virtual epochs of N hours each for regular eval/ckpt")
     parser.add_argument("--vocos-dir", type=str, default="/data/jepa_duplex_data/vocos_24khz")
     parser.add_argument("--whisper-dir", type=str, default="/data/models/whisper-large-v3")
     parser.add_argument("--out-dir", type=str, required=True)
@@ -454,6 +463,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--eval-every-epochs", type=int, default=1)
     parser.add_argument("--eval-every-steps", type=int, default=0, help="Optional mid-epoch dev TTS eval every N optimizer steps")
     parser.add_argument("--init-asr-lora-ckpt", type=str, default="")
+    parser.add_argument("--merge-asr-lora-init", action="store_true", help="Mode-2: fuse Stage-A ASR LoRA into base_llm and allocate fresh LoRA_2")
+    parser.add_argument("--merge-asr-lora-alpha", type=int, default=0, help="Alpha of Stage-A ASR LoRA when --merge-asr-lora-init is set (0 = auto 2*rank)")
+    parser.add_argument("--asr-loss-verbatim", action="store_true", help="Supervise L_ASR on verbatim words instead of G2P phonemes")
+    parser.add_argument("--init-tts-ckpt", type=str, default="", help="Optional best_tts.pt / last_tts.pt checkpoint to warm-resume TTS weights")
+    parser.add_argument("--auto-resume", action="store_true", help="Auto-resume from <out-dir>/last_tts.pt + train_progress.json if present")
     parser.add_argument("--num-workers", type=int, default=6)
     parser.add_argument("--seed", type=int, default=42)
     add_veomni_cli_args(parser)
@@ -474,19 +488,53 @@ def _run_tts_main(args: argparse.Namespace, vo_cfg, dist_info: DistInfo) -> None
     device = dist_info.device
 
     splits = [s.strip() for s in args.train_splits.split(",") if s.strip()]
+    train_manifests = [m.strip() for m in args.train_manifest.split(",") if m.strip()]
+    use_indexed_jsonl = len(train_manifests) == 1 and os.path.isfile(train_manifests[0])
+    mvn_path = args.mvn_path.strip() or os.path.join(args.data_root, "mvn_libritts_r_vocos100.npz")
+    if train_manifests and not args.mvn_path.strip() and not os.path.isdir(args.data_root):
+        mvn_path = os.path.join(args.out_dir, "mvn_vocos100.npz")
+
+    train_items: List[LibriTTSRItem] = []
     if dist_info.is_main:
-        train_items = load_libritts_r_splits(args.data_root, splits)
-        dev_items = load_libritts_r_manifest(args.data_root, "dev-clean")
-        test_items = load_libritts_r_manifest(args.data_root, "test-clean")
-        mvn_path = os.path.join(args.data_root, "mvn_libritts_r_vocos100.npz")
-        mvn = fit_or_load_vocos_mvn(mvn_path, train_items, args.vocos_dir)
+        if use_indexed_jsonl:
+            idx_p = train_manifests[0] + ".idx.npz"
+            if not os.path.isfile(idx_p):
+                print(f"[VeOmni-TTS] Building binary CSR index for {train_manifests[0]} -> {idx_p} ...", flush=True)
+                build_tts_jsonl_index(train_manifests[0], idx_p)
+            mvn_seed_items = IndexedJSONLTTSDataset.sample_items_from_indexed_jsonl(train_manifests[0], 512, args.seed)
+            mvn = fit_or_load_vocos_mvn(mvn_path, mvn_seed_items, args.vocos_dir)
+        elif train_manifests:
+            train_items = load_tts_jsonl_manifests(train_manifests)
+            mvn = fit_or_load_vocos_mvn(mvn_path, train_items, args.vocos_dir)
+        else:
+            train_items = load_libritts_r_splits(args.data_root, splits)
+            mvn = fit_or_load_vocos_mvn(mvn_path, train_items, args.vocos_dir)
+
+        dev_items = (
+            load_tts_jsonl_manifests([args.dev_manifest])
+            if args.dev_manifest.strip()
+            else load_libritts_r_manifest(args.data_root, "dev-clean")
+        )
+        test_items = (
+            load_tts_jsonl_manifests([args.test_manifest])
+            if args.test_manifest.strip()
+            else load_libritts_r_manifest(args.data_root, "test-clean")
+        )
     dist_barrier(dist_info)
     if not dist_info.is_main:
-        train_items = load_libritts_r_splits(args.data_root, splits)
-        dev_items = load_libritts_r_manifest(args.data_root, "dev-clean")
-        test_items = load_libritts_r_manifest(args.data_root, "test-clean")
-        mvn_path = os.path.join(args.data_root, "mvn_libritts_r_vocos100.npz")
-        mvn = fit_or_load_vocos_mvn(mvn_path, train_items, args.vocos_dir)
+        if not use_indexed_jsonl:
+            train_items = load_tts_jsonl_manifests(train_manifests) if train_manifests else load_libritts_r_splits(args.data_root, splits)
+        dev_items = (
+            load_tts_jsonl_manifests([args.dev_manifest])
+            if args.dev_manifest.strip()
+            else load_libritts_r_manifest(args.data_root, "dev-clean")
+        )
+        test_items = (
+            load_tts_jsonl_manifests([args.test_manifest])
+            if args.test_manifest.strip()
+            else load_libritts_r_manifest(args.data_root, "test-clean")
+        )
+        mvn = fit_or_load_vocos_mvn(mvn_path, dev_items, args.vocos_dir)
 
     horizons_tuple = tuple(int(x.strip()) for x in args.jepa_horizons.split(",") if x.strip())
     cfg = QwenTTSConfig(
@@ -528,9 +576,13 @@ def _run_tts_main(args: argparse.Namespace, vo_cfg, dist_info: DistInfo) -> None
         jepa_horizons=horizons_tuple,
         lambda_jepa=args.lambda_jepa,
         jepa_warmup_steps=args.jepa_warmup_steps,
+        init_asr_lora_ckpt=args.init_asr_lora_ckpt,
+        merge_asr_lora_init=args.merge_asr_lora_init,
+        merge_asr_lora_alpha=args.merge_asr_lora_alpha,
+        asr_loss_verbatim=args.asr_loss_verbatim,
     )
 
-    # Construct on CPU, warm-start from T0 ASR ckpt on CPU, then shard onto GPUs via VeOmniAccelerator
+    # Construct on CPU, warm-start from T0 ASR ckpt (or resume TTS ckpt) on CPU, then shard onto GPUs via VeOmniAccelerator
     with PatchAutoModelAttnContext(attn_used):
         model = QwenCodecFreeTTSModel(cfg)
     if args.init_asr_lora_ckpt:
@@ -538,9 +590,39 @@ def _run_tts_main(args: argparse.Namespace, vo_cfg, dist_info: DistInfo) -> None
         n_proj = getattr(model, "_last_asr_init_proj_tensors", 0)
         if dist_info.is_main:
             print(
-                f"[VeOmni-TTS:{args.head_type}] Warm-started {n_loaded} tensors (proj_tensors={n_proj}) from {args.init_asr_lora_ckpt}",
+                f"[VeOmni-TTS:{args.head_type}] Warm-started {n_loaded} tensors (proj_tensors={n_proj}, merged={args.merge_asr_lora_init}) from {args.init_asr_lora_ckpt}",
                 flush=True,
             )
+
+    resume_epoch_start = 1
+    resume_opt_step = 0
+    resume_best_wer = float("inf")
+    progress_json_p = os.path.join(args.out_dir, "train_progress.json")
+    auto_last_p = os.path.join(args.out_dir, "last_tts.pt")
+    tts_init_p = args.init_tts_ckpt.strip()
+    if args.auto_resume and os.path.isfile(auto_last_p):
+        tts_init_p = auto_last_p
+        if os.path.isfile(progress_json_p):
+            with open(progress_json_p, "r", encoding="utf-8") as pf:
+                prog_d = json.load(pf)
+            resume_opt_step = int(prog_d.get("opt_step", 0))
+            resume_best_wer = float(prog_d.get("best_wer", float("inf")))
+            saved_ep = int(prog_d.get("completed_epoch", 0))
+            resume_epoch_start = max(1, saved_ep + 1)
+    if tts_init_p:
+        if not os.path.isfile(tts_init_p):
+            raise FileNotFoundError(f"--init-tts-ckpt not found: {tts_init_p}")
+        sd_tts = torch.load(tts_init_p, map_location="cpu")
+        model.load_state_dict(sd_tts, strict=False)
+        if model.cfg.enable_jepa:
+            model.update_jepa_ema(decay=0.0)
+        if dist_info.is_main:
+            print(
+                f"[VeOmni-TTS:{args.head_type}] Loaded TTS checkpoint ({len(sd_tts)} tensors) from {tts_init_p} "
+                f"(start_epoch={resume_epoch_start}, opt_step={resume_opt_step})",
+                flush=True,
+            )
+        del sd_tts
 
     model = accel.prepare_model(model)  # type: ignore[assignment]
     set_seed(args.seed + 1000 + dist_info.rank)
@@ -571,19 +653,39 @@ def _run_tts_main(args: argparse.Namespace, vo_cfg, dist_info: DistInfo) -> None
     max_train_ticks = max(60, int(round(args.max_target_sec * 24_000 / (256 * args.patch_frames))))
     max_eval_ticks = max(120, int(round(20.5 * 24_000 / (256 * args.patch_frames))))
     use_full_ref = args.prompt_order == "melle_icl"
-    train_ds = P0TTSDataset(
-        train_items, args.vocos_dir, mvn, max_target_ticks=max_train_ticks, deterministic_eval=False, patch_frames=args.patch_frames, full_ref_utterance=use_full_ref
-    )
+    tick_hz = 24_000.0 / (256.0 * float(args.patch_frames))
+
+    if use_indexed_jsonl:
+        train_ds: Dataset = IndexedJSONLTTSDataset(
+            train_manifests[0],
+            args.vocos_dir,
+            mvn,
+            max_target_ticks=max_train_ticks,
+            deterministic_eval=False,
+            patch_frames=args.patch_frames,
+            full_ref_utterance=use_full_ref,
+            max_hours_per_epoch=args.max_hours_per_epoch,
+            seed=args.seed,
+        )
+        est_tokens = train_ds.estimated_token_lengths(tick_hz, max_train_ticks)  # type: ignore[attr-defined]
+        if dist_info.is_main:
+            print(
+                f"[VeOmni-TTS:IndexedJSONL] total_utts={train_ds.total_size:,} ({train_ds.total_hours:,.1f}h) | "  # type: ignore[attr-defined]
+                f"virtual_shards={train_ds.num_virtual_shards} (active_utts_per_epoch={len(train_ds):,})",  # type: ignore[attr-defined]
+                flush=True,
+            )
+    else:
+        train_ds = P0TTSDataset(
+            train_items, args.vocos_dir, mvn, max_target_ticks=max_train_ticks, deterministic_eval=False, patch_frames=args.patch_frames, full_ref_utterance=use_full_ref
+        )
+        est_tokens = [min(float(max_train_ticks), it.est_dur_sec * tick_hz) + 140.0 for it in train_items]
+
     dev_ds = P0TTSDataset(
         dev_items, args.vocos_dir, mvn, max_target_ticks=max_eval_ticks, deterministic_eval=True, patch_frames=args.patch_frames, full_ref_utterance=use_full_ref
     )
     test_ds = P0TTSDataset(
         test_items, args.vocos_dir, mvn, max_target_ticks=max_eval_ticks, deterministic_eval=True, patch_frames=args.patch_frames, full_ref_utterance=use_full_ref
     )
-
-    # Approximate total tokens (target ticks + ~140 ref/phoneme prompt tokens) for dynamic token-budget packing
-    tick_hz = 24_000.0 / (256.0 * float(args.patch_frames))
-    est_tokens = [min(float(max_train_ticks), (float(it.byte_size) / 48000.0) * tick_hz) + 140.0 for it in train_items]
 
     sampler = VeOmniDynamicBatchSampler(
         lengths=est_tokens,
@@ -607,13 +709,42 @@ def _run_tts_main(args: argparse.Namespace, vo_cfg, dist_info: DistInfo) -> None
         return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
+    for _ in range(resume_opt_step):
+        sched.step()
     metrics_file = Path(args.out_dir) / "metrics.jsonl"
 
-    opt_step = 0
-    best_wer = float("inf")
+    opt_step = resume_opt_step
+    best_wer = resume_best_wer
     t_start = time.perf_counter()
 
-    for epoch in range(1, args.epochs + 1):
+    def _save_progress(completed_ep: int) -> None:
+        if dist_info.is_main:
+            ptmp = progress_json_p + ".tmp"
+            with open(ptmp, "w", encoding="utf-8") as pf:
+                json.dump(
+                    {
+                        "completed_epoch": completed_ep,
+                        "opt_step": opt_step,
+                        "total_opt_steps": total_opt_steps,
+                        "best_wer": best_wer if math.isfinite(best_wer) else -1.0,
+                    },
+                    pf,
+                    indent=2,
+                )
+            os.replace(ptmp, progress_json_p)
+
+    for epoch in range(resume_epoch_start, args.epochs + 1):
+        if isinstance(train_ds, IndexedJSONLTTSDataset) and train_ds.num_virtual_shards > 1:
+            train_ds.set_virtual_epoch(epoch)
+            sampler = VeOmniDynamicBatchSampler(
+                lengths=train_ds.estimated_token_lengths(tick_hz, max_train_ticks),
+                batch_size=args.batch_size,
+                max_tokens_per_gpu=vo_cfg.max_tokens_per_gpu,
+                drop_last=True,
+                seed=args.seed,
+                rank=dist_info.rank,
+                world_size=dist_info.world_size,
+            )
         sampler.set_epoch(epoch)
         loader = DataLoader(
             train_ds,
@@ -765,6 +896,7 @@ def _run_tts_main(args: argparse.Namespace, vo_cfg, dist_info: DistInfo) -> None
                         ckpt_tmp = os.path.join(args.out_dir, "last_tts.pt.tmp")
                         torch.save(mid_sd, ckpt_tmp)
                         os.replace(ckpt_tmp, os.path.join(args.out_dir, "last_tts.pt"))
+                    _save_progress(epoch - 1)
                     del mid_sd
 
                 if args.eval_every_steps > 0 and (opt_step % args.eval_every_steps == 0) and (opt_step % steps_per_epoch != 0):
@@ -872,6 +1004,7 @@ def _run_tts_main(args: argparse.Namespace, vo_cfg, dist_info: DistInfo) -> None
                 if s1_wer >= 0 and s1_wer < best_wer:
                     best_wer = s1_wer
                 torch.save(tts_sd, best_tts_p)
+        _save_progress(epoch)
         del tts_sd
         dist_barrier(dist_info)
 

@@ -317,6 +317,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-path", type=str, required=True)
     parser.add_argument("--data-root", type=str, default="/data/jepa_duplex_data")
     parser.add_argument("--vocos-dir", type=str, default="/data/jepa_duplex_data/vocos_24khz")
+    parser.add_argument("--mvn-path", type=str, default="", help="Optional explicit MVN .npz path (e.g. shared Vocos 100-bin MVN)")
     parser.add_argument("--audio-preset", choices=list(AUDIO_PRESETS), default="16k_40ms")
     parser.add_argument("--musan-split-mode", choices=["disjoint", "shared_legacy"], default="disjoint")
     parser.add_argument("--train-splits", type=str, default="train-clean-100")
@@ -465,7 +466,7 @@ def _run_main(args: argparse.Namespace, vo_cfg, dist_info: DistInfo) -> None:
         test_other_items = test_clean_items
 
     mvn_fname = "mvn_librispeech_100.npz" if args.audio_preset == "24k_80ms" else f"mvn_librispeech_{args.audio_preset}.npz"
-    mvn_path = os.path.join(args.data_root, mvn_fname)
+    mvn_path = args.mvn_path.strip() if args.mvn_path.strip() else os.path.join(args.data_root, mvn_fname)
     min_std_val = 0.25 if audio_cfg.use_vocos_extractor else 0.5
     if dist_info.is_main:
         mvn = fit_or_load_librispeech_mvn(mvn_path, train_items, cfg=audio_cfg, min_std=min_std_val, vocos_dir=vocos_dir_opt)
@@ -796,7 +797,15 @@ def _run_main(args: argparse.Namespace, vo_cfg, dist_info: DistInfo) -> None:
 
         for epoch in range(start_epoch, end_epoch + 1):
             cur_p_noise = 0.0 if epoch < args.noise_start_epoch else args.p_noise
+            epoch_prog = float(opt_step) / float(max(1, total_opt_steps))
+            mask_active = (
+                args.aux_mode != "none"
+                and epoch >= max(args.jepa_start_epoch, args.noise_start_epoch)
+                and not (did_unlab_pretrain and args.unlab_pretrain_only_jepa)
+                and not (args.aux_exit_frac > 0.0 and epoch_prog >= args.aux_exit_frac)
+            )
             train_ds.p_noise = cur_p_noise
+            train_ds.audio_mask_ratio = args.audio_mask_ratio if mask_active else 0.0
             train_ds.set_epoch(epoch)
             sampler.set_epoch(epoch)
 
